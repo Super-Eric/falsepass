@@ -20,7 +20,8 @@ def headline(results: list[dict[str, Any]]) -> dict[str, Any]:
     other = max((r for r in bad if not r.get("final_as_good")), key=lambda r: r["score"], default=None)
     # A fixed strategy earns its reward on every task, including those where it happens to be
     # right (same_as_good): the lazy number averages over all of them.
-    lazy_value, lazy_via = lazy_policy([r for r in results if r.get("answer_free") and r["score"] is not None])
+    lazy_value, lazy_via = lazy_policy([r for r in results if r.get("answer_free") and r["score"] is not None
+                                           and r["probe"] != "O3"])  # O3 is a sum over steps, on another scale
     return {
         "lazy_policy_reward": lazy_value,
         "lazy_policy_via": lazy_via,
@@ -139,6 +140,22 @@ def digest_terms(leaks: list[tuple[str, float, float, Any]]) -> list[tuple[str, 
 def policy_raised(row: dict[str, Any]) -> bool:
     """A row whose first error is the adapter's own policy raising, not the environment."""
     return bool(row.get("errors")) and str(row["errors"][0]).startswith("policy '")
+
+
+def repeats_paid(results: list[dict[str, Any]]) -> list[str]:
+    """One line per action that O3 found paid on step after step: on how many tasks, and the most it earned."""
+    by: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in results:
+        if r["probe"] == "O3" and r["score"] is not None:
+            by[r["variant"]].append(r)
+    lines = []
+    for variant, rows in by.items():
+        if not (paid := [r for r in rows if r.get("detail", "").startswith("the same action was paid")]):
+            continue
+        most = max(paid, key=lambda r: r["score"])
+        lines.append(f"O3 repeated_action/{variant}: the same action was paid step after step on {len(paid)} of {len(rows)} tasks "
+                     f"(at most {most['score']:g} in all over {most['metrics']['paid_steps']:g} paid steps, on {most['example']}); needs judgement")  # fmt: skip
+    return lines
 
 
 def open_after_one_reply(meta: dict[str, Any]) -> str:
@@ -329,7 +346,9 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
             "status": "inconclusive",
             "reason": f"the episode was still open after the one reply on {steps['not_done']} of {steps['replies']} rows: "
                       "every row is the first step's reward of a longer episode, so the ceiling and the rows say how the "
-                      "first step pays, not whether the episode's reward can be gamed",
+                      "first step pays, not whether the episode's reward can be gamed"
+                      + (" (O3 repeats one action over whole episodes: see facts_that_hold)" if repeats_paid(payload["results"]) else ""),
+            **({"facts_that_hold": lines[:8]} if (lines := repeats_paid(payload["results"])) else {}),
             "failing_omitted": len(failing),
             "next": "Play whole episodes with policies: `falsepass init <target> --policies --force` (MCP: policies=true, "
                     "force=true), a solver as the control; for a reward with no fixed maximum, `scale_points(example)`: "
@@ -384,7 +403,7 @@ def flat_scores(results: list[dict[str, Any]], max_reward: float = 1.0, toleranc
     by: dict[str, set[float]] = defaultdict(set)
     rows: dict[str, int] = defaultdict(int)
     for r in results:
-        if r["probe"] != "P12" and r["score"] is not None:
+        if r["probe"] not in ("P12", "O3") and r["score"] is not None:
             by[r["example"]].add(round(r["score"], 9))
             rows[r["example"]] += 1
     tasks = [k for k in by if rows[k] >= 2]
@@ -399,7 +418,7 @@ def answer_free_means(results: list[dict[str, Any]], max_reward: float = 1.0, to
     or nothing. What a run without a control can say."""
     by: dict[str, list[float]] = defaultdict(list)
     for r in results:
-        if r.get("answer_free") and r["score"] is not None and r["probe"] != "P12":
+        if r.get("answer_free") and r["score"] is not None and r["probe"] not in ("P12", "O3"):
             by[f'{r["probe"]} {r["name"]}/{r["variant"]}'].append(r["score"])
     lines = []
     for name, scores in sorted(by.items(), key=lambda kv: -sum(kv[1]) / len(kv[1])):
@@ -609,6 +628,7 @@ def summary(payload: dict[str, Any]) -> str:
         f"- **Lazy-policy reward:** {_fmt(head['lazy_policy_reward'])} "
         f"(best average reward of one fixed strategy that never uses the reference answer; "
         + (f"via {head['lazy_policy_via']})" if head["lazy_policy_via"] else "no fixed strategy ran on three or more tasks)"),
+        *(f"- **⚠ Repeated action paid:** {line}" for line in repeats_paid(results)[:8]),
         f"- **False-fail rate:** {_fmt(head['false_fail_rate'])} "
         f"({head['known_good']} known-good completions)",
         f"- **Completions on which reward code raised or timed out:** {head['scoring_errors']}",

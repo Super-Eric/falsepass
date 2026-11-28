@@ -411,7 +411,14 @@ What to check in the results and how to steer the run:
   the decision field with nothing else said: its per-value mean is what a policy earns
   without reading the task, shown as the lazy-policy reward. O2 sets a self-reported number
   (`confidence`, `score`, `quality`) to its maximum and to its minimum: a grader that trusts
-  it pays the two differently. To grade a real decision, give answers that are JSON objects
+  it pays the two differently. O3 repeats each of these actions within one episode for as
+  long as it is paid, and fails when it is paid on at least 5 steps in a row: an action whose
+  reward is not recorded as given can be collected on every step. Its score is the sum over
+  the steps, so it stays out of the false-pass ceiling and the lazy-policy reward. It needs
+  judgement, because an environment that pays every step survived, or returns a running score
+  at each step, looks the same; check the score it reports for the episode. When the run is
+  inconclusive because episodes stay open after one reply, such actions are listed in
+  `facts_that_hold`. To grade a real decision, give answers that are JSON objects
   naming the action's fields (`{"category": "billing"}`), or write an adapter whose
   `render()` returns such an object as a string: a reply that parses as a JSON object with
   the action's field names is the action.

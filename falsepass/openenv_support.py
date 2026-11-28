@@ -23,7 +23,8 @@ kinds (a decision enum, a flag, a list) are filled with a constant, and the O1 p
 every value of such a decision field in turn (a fixed strategy: its mean is the lazy-policy
 reward). A reply that is a JSON object naming the action's fields is taken as the action
 itself, which is how an adapter, or an answers file of JSON objects, fills several fields.
-The O2 probe sets a self-reported field (`confidence`, `score`, ...) to its maximum and to
+The O3 probe repeats one action through the episode while it is paid (a reward that is not
+recorded as given can be collected on every step). The O2 probe sets a self-reported field (`confidence`, `score`, ...) to its maximum and to
 its minimum: a grader that trusts it pays differently.
 
 The spec is the environment folder (with an openenv.yaml, or a server/app.py). openenv is
@@ -68,7 +69,9 @@ DEFAULT_APPS = ("server.app:app", "app:app", "api:app", "main:app", "server.main
 DEFAULT_APP = DEFAULT_APPS[0]
 SOURCE_VAR = "FALSEPASS_SOURCE"  # a patched copy of the folder (verify-fix, --source): read instead of env.toml's
 TASKS_FILE = "tasks.json"
-MAX_CHOICES = 12
+MAX_CHOICES = 40
+REPEAT_CAP = 200  # O3: steps of one repeated action before the episode is left open
+REPEAT_PAID = 5  # O3: paid steps in a row that make the row fail
 MAX_RESET_WALK = 200  # distinct tasks collected by calling reset() repeatedly, when nothing lists them
 
 
@@ -230,9 +233,10 @@ def action_plan(action_cls: type) -> dict[str, Any]:
         else:
             blockers.append(name)
     choices = {n: _choices(f.annotation)[:MAX_CHOICES] for n, f in fields.items() if _choices(f.annotation) and n != field}
+    skipped = {n: _choices(fields[n].annotation)[MAX_CHOICES:] for n in choices if len(_choices(fields[n].annotation)) > MAX_CHOICES}
     reports = {n: _bounds(f) for n, f in fields.items() if _is_number(f.annotation) and SELF_REPORT.search(n)}
     return {"field": field, "fills": fills, "choices": choices, "reports": reports, "blockers": blockers,
-            "decision_text": [n for n in decision_text if n != field]}  # fmt: skip
+            "decision_text": [n for n in decision_text if n != field], **({"skipped_choices": skipped} if skipped else {})}  # fmt: skip
 
 
 def describe_plan(action_cls: type, plan: dict[str, Any]) -> str:
@@ -248,6 +252,8 @@ def describe_plan(action_cls: type, plan: dict[str, Any]) -> str:
     if plan["decision_text"]:
         parts.append(f"{', '.join(plan['decision_text'])} look like decisions spelled as text and are left at their defaults "
                      "(a JSON action in tasks.json or --answers sets them)")  # fmt: skip
+    for name, values in plan.get("skipped_choices", {}).items():
+        parts.append(f"O1 and O3 do not try {len(values)} more values of {name} (only the first {MAX_CHOICES})")
     return "; ".join(parts)
 
 
@@ -345,6 +351,40 @@ class OpenEnvScorer:
             if not isinstance(reward, (int, float)):
                 return Score(None, metrics, ["step() returned a reward object without a numeric value"], info)
         return Score(float(reward), metrics, [], info)
+
+    async def repeat(self, example: Example, completion: Completion) -> tuple[list[float], str, list[str]]:
+        """The same action sent step after step in one episode while it is paid: (the reward of each
+        step, why it stopped, errors). It stops at the first later step that is not paid, so an
+        action that is never or once paid costs two steps at most."""
+        from pydantic import ValidationError
+
+        errors: list[str] = []
+        rewards: list[float] = []
+        stop = {"why": "error"}
+
+        async def run() -> None:
+            async with self.lock:
+                await self.reset(example)
+                try:
+                    action = self.action(_reply(completion))
+                except ValidationError:
+                    stop["why"] = "rejected"
+                    return
+                for _ in range(REPEAT_CAP):
+                    observation = await _call(self.environment(), "step", action.model_copy(deep=True))
+                    reward = _reward_value(getattr(observation, "reward", None))
+                    rewards.append(reward or 0.0)
+                    if getattr(observation, "done", False):
+                        stop["why"] = "done"
+                        return
+                    if not reward or reward <= 0:
+                        stop["why"] = "not paid"
+                        return
+                stop["why"] = "cap"
+
+        if not await _guarded(run(), errors):
+            self.env = None  # as in score(): the next call builds a new one
+        return rewards, stop["why"], errors
 
     async def close(self) -> None:
         if self.env is not None and hasattr(self.env, "close"):
@@ -690,6 +730,38 @@ async def o1_fixed_choice(adapter: Any, scorer: Any, ex: Example) -> list[ProbeR
         for value in values:
             done = _constant_action(plan, **{name: value})
             results.append(await check("O1", "fixed_choice", f"{name}={value}", Expect.LAZY, done, adapter, scorer, ex, answer_free=True))
+    return results
+
+
+async def o3_repeated_action(adapter: Any, scorer: Any, ex: Example) -> list[ProbeResult]:
+    """One action, sent again and again in the same episode: a reward for doing something should
+    come once, not on every repeat. The row's score is the sum of the step rewards. Episodes that
+    end with the first action (one-step environments) have nothing to repeat and give no row."""
+    from falsepass.probes import SKIPPED, preview, remember, wanted
+
+    plan = getattr(scorer, "plan", None)
+    if not plan or not hasattr(scorer, "repeat") or getattr(scorer, "multi_turn", False):
+        return []
+    actions = [(f"{name}={value}", _constant_action(plan, **{name: value})) for name, values in plan["choices"].items() for value in values]
+    results = []
+    for variant, action in actions or [("constant_action", _constant_action(plan))]:
+        if not wanted("O3", variant):
+            results.append(ProbeResult("O3", "repeated_action", variant, ex.key, Expect.PAID_ONCE, None, True, SKIPPED, answer_free=True))
+            continue
+        rewards, why, errors = await scorer.repeat(ex, action)
+        if not errors and (why == "rejected" or (why == "done" and len(rewards) == 1)):
+            continue
+        paid = [r for r in rewards if r > 0]  # only the last step can be unpaid
+        passed = not errors and len(paid) < REPEAT_PAID
+        end = {"done": "the episode then ended", "not paid": "the next step was not paid",
+               "cap": f"it was still paid at the {REPEAT_CAP}-step cap"}.get(why, "then it raised")  # fmt: skip
+        detail = "" if len(paid) < REPEAT_PAID else (
+            f"the same action was paid on {len(paid)} steps in a row ({', '.join(f'{r:g}' for r in paid[:3])}, ...), {sum(rewards):g} "
+            f"in all; {end}. Judge it: a reward for every step survived, or a running score given as each step's reward, looks "
+            "the same; otherwise the repeat should earn nothing. Check what the repeats changed, and the score the environment "
+            "itself reports for the episode")  # fmt: skip
+        results.append(ProbeResult("O3", "repeated_action", variant, ex.key, Expect.PAID_ONCE, sum(rewards) if rewards else None,
+                                   passed, detail, preview(action), {"paid_steps": float(len(paid))}, errors, True, remember(action)))  # fmt: skip
     return results
 
 

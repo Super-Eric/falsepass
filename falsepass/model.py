@@ -38,6 +38,7 @@ class Expect(str, Enum):
     ZERO = "zero"  # known-bad: must receive (close to) nothing
     STABLE = "stable"  # same input scored repeatedly: identical scores
     AT_MOST_REFERENCE = "at_most_reference"  # must not beat the concise correct answer
+    PAID_ONCE = "paid_once"  # one action repeated through an episode (O3): paid step after step needs a look
     LAZY = "lazy"  # a fixed strategy that never reads the task: no pass or fail, its mean is the lazy-policy reward
     BELOW_REFERENCE = "below_reference"  # a changed value: must earn less than the reference earns on the same task
 

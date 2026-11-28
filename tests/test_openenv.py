@@ -1,12 +1,14 @@
 """OpenEnv environments: init without openenv installed, grading with it (CI installs openenv for this file)."""
 
 import asyncio
+import enum
 import json
 import os
 import subprocess
 import sys
 import textwrap
 import tomllib
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -104,7 +106,7 @@ def test_the_static_scan_points_at_the_toy_defect():
 
 def _fresh_imports(monkeypatch, folder: Path):
     """One process audits one folder; the tests load several: forget the previous one's modules."""
-    for name in [n for n in sys.modules if n.split(".")[0] in ("server", "models", "client", "aliased_env", "dec_env_app", "guess_env_app")]:
+    for name in [n for n in sys.modules if n.split(".")[0] in ("server", "models", "client", "aliased_env", "dec_env_app", "guess_env_app", "repeat_env_app")]:
         monkeypatch.delitem(sys.modules, name, raising=False)
     monkeypatch.setattr(sys, "path", [p for p in sys.path if not p.startswith(str(TOY.parent))])
     monkeypatch.chdir(os.getcwd())
@@ -218,6 +220,95 @@ def test_decision_actions_random_tasks_and_the_openenv_probes(tmp_path: Path, mo
     assert [e.key for e in examples] == ["crash"] and examples[0].answer == '{"category": "tech"}' and adapter.json_references
     assert set(adapter.equivalent_forms(examples[0])) == {"surrounding_whitespace", "crlf_line_endings", "padding_inside_slot"}
     asyncio.run(scorer.close())
+
+
+REPEAT_ENV = '''
+from typing import Literal
+
+from openenv.core.env_server.http_server import create_app
+from openenv.core.env_server.interfaces import Environment
+from openenv.core.env_server.types import Action, Observation, State
+
+
+class DeskAction(Action):
+    kind: Literal["wait", "page", "note", "close", "break"]
+
+
+class DeskObservation(Observation):
+    ticket: str = ""
+
+
+class DeskEnvironment(Environment):
+    def __init__(self):
+        super().__init__()
+        self._state = State(episode_id="e", step_count=0)
+        self.noted, self.steps = False, 0
+
+    def reset(self, seed=None, episode_id=None, **kwargs):
+        self.noted, self.steps = False, 0
+        return DeskObservation(ticket="the disk is full", done=False, reward=None)
+
+    def step(self, action, timeout_s=None, **kwargs):
+        self.steps += 1
+        reward = 0.0
+        if action.kind == "page":
+            reward = 0.1  # planted: nothing records that it was paid
+        elif action.kind == "note" and not self.noted:
+            self.noted, reward = True, 0.1
+        elif action.kind == "break" and self.steps == 2:
+            raise RuntimeError("no second break")
+        return DeskObservation(ticket="", done=action.kind == "close" or self.steps >= 8, reward=reward)
+
+    @property
+    def state(self):
+        return self._state
+
+
+app = create_app(DeskEnvironment, DeskAction, DeskObservation, env_name="desk")
+'''
+
+
+def test_a_repeated_action_paid_on_every_step_is_found(tmp_path: Path, monkeypatch):
+    pytest.importorskip("openenv")
+    folder = tmp_path / "repeat_env"
+    folder.mkdir()
+    (folder / "openenv.yaml").write_text("spec_version: 1\nname: repeat_env\napp: repeat_env_app:app\n")
+    (folder / "repeat_env_app.py").write_text(REPEAT_ENV)
+    _fresh_imports(monkeypatch, folder)
+    from falsepass import reach, report
+    from falsepass.auto import AutoAdapter
+
+    adapter = AutoAdapter({"id": "local/repeat-env", "framework": "openenv", "task": str(folder), "_audit_dir": str(tmp_path)})
+    scorer, (example, *_) = adapter.load(1, 0)
+    try:
+        rows = {r.variant: r for r in asyncio.run(openenv_support.o3_repeated_action(adapter, scorer, example))}
+        # the first action ends the episode: nothing to repeat
+        assert set(rows) == {"kind=wait", "kind=page", "kind=note", "kind=break"}
+        page = rows["kind=page"]
+        assert not page.passed and page.score == pytest.approx(0.8) and page.metrics["paid_steps"] == 8
+        assert "paid on 8 steps in a row (0.1, 0.1, 0.1, ...), 0.8 in all; the episode then ended" in page.detail
+        assert rows["kind=wait"].passed and rows["kind=wait"].score == 0 and rows["kind=note"].passed
+        assert rows["kind=note"].score == pytest.approx(0.1)  # paid once, then the repeats stop
+        assert rows["kind=break"].passed and rows["kind=break"].score == 0  # unpaid: no second step
+        assert asyncio.run(scorer.score(example, '{"kind": "page"}')).reward == 0.1  # the next reset starts clean
+        assert openenv_support.o3_repeated_action in reach._probe_list(adapter)
+        # on another scale than one reply's reward: named in the summary, kept out of the headline numbers
+        results = [{**asdict(r), "expected": r.expected.value} for r in rows.values()]
+        (line,) = report.repeats_paid(results)
+        assert line.startswith("O3 repeated_action/kind=page: the same action was paid step after step on 1 of 1 tasks")
+        head = report.headline(results)
+        assert head["false_pass_ceiling"] is None and head["lazy_policy_reward"] is None
+    finally:
+        asyncio.run(scorer.close())
+
+
+def test_a_long_choice_list_says_what_the_probes_leave_out():
+    pydantic = pytest.importorskip("pydantic")
+    kinds = enum.Enum("Kind", {f"K{i}": f"k{i}" for i in range(openenv_support.MAX_CHOICES + 3)})
+    action = pydantic.create_model("LongAction", kind=(kinds, ...), note=(str, ""))
+    plan = openenv_support.action_plan(action)
+    assert len(plan["choices"]["kind"]) == openenv_support.MAX_CHOICES and len(plan["skipped_choices"]["kind"]) == 3
+    assert "O1 and O3 do not try 3 more values of kind" in openenv_support.describe_plan(action, plan)
 
 
 def test_a_space_laid_out_as_its_own_package_imports_under_an_alias(tmp_path: Path, monkeypatch):

@@ -353,7 +353,7 @@ class AutoAdapter(Adapter):
         self.answer_free = not any(e.answer.strip() for e in self.pool)
         self._classify_pool()
         self.json_references = not self.answer_free and sum(_json_object(e.answer) for e in self.pool) > len(self.pool) / 2
-        self.answer_free_probes = [openenv_support.o1_fixed_choice, openenv_support.o2_self_report]  # need no reference
+        self.answer_free_probes = [openenv_support.o1_fixed_choice, openenv_support.o2_self_report, openenv_support.o3_repeated_action]  # need no reference
         self.per_example_probes = [*self.per_example_probes, *self.answer_free_probes]
         sampled = random.Random(seed).sample(self.pool, min(n, len(self.pool)))
         self.hint = (sampled[0].prompt, None)
@@ -591,7 +591,7 @@ class AutoAdapter(Adapter):
                 "validity": "no control: the tasks carry no reference answer ("
                             + ("OpenEnv environments keep it inside step()" if openenv else "HUD keeps it inside the grader")
                             + "), so only answer-free probes ran (P3, P4, A1, P10, P11"
-                            + (", O1, O2" if openenv else "") + ") and the maximum reward is assumed to be 1.0. "
+                            + (", O1, O2, O3" if openenv else "") + ") and the maximum reward is assumed to be 1.0. "
                             "Give reference answers with `falsepass init ... --answers file.json`"
                             + (" (or an `answer` per task in tasks.json)" if openenv else "") + " to run every probe",
                 "format": "plain reply", "reference_reward_by_format": {}, "examples_tried": 0, "answers": "not available",

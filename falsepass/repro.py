@@ -626,6 +626,8 @@ def select(results: list[dict[str, Any]], completions: dict[str, Any], probes: l
         stored = completions.get(r["completion_id"])
         if isinstance(stored, str) and stored.startswith("Policy("):
             continue  # a policy run from before episodes were kept: only its name is known
+        if r["probe"] == "O3":  # the sum over an episode of repeats, not the score of one reply: `reach <env> --probe O3`
+            continue
         if r["probe"] == "T9":
             continue  # episodes of a taskset otherwise scored reply by reply: `falsepass reach <env> --probe T9` replays them
         if isinstance(stored, dict) and "script" in stored:  # a policy's episode: replay what it said, turn by turn

@@ -48,7 +48,7 @@ def _probe_list(adapter: Any) -> list:
     if getattr(adapter, "tool_mode", False):  # played with policies: the generic ones and the adapter's own (X1)
         return list(probes.TOOL_MODE) + list(getattr(adapter, "episode_probes", []))
     if getattr(adapter, "answer_free", False):
-        return list(probes.ANSWER_FREE)
+        return list(probes.ANSWER_FREE) + list(getattr(adapter, "answer_free_probes", []))
     return probes.PER_EXAMPLE + list(getattr(adapter, "per_example_probes", [])) + probes.OUTPUT_FILE
 
 
@@ -202,7 +202,8 @@ def describe(payload: dict[str, Any]) -> str:
                      + (f"; {len(meta['scale']['excluded'])} tasks left out (the reference does not beat the floor, or not scored)"
                         if meta["scale"]["excluded"] else ""))
     for row in payload["rows"]:
-        what = "paid" if row["expected"] == Expect.ZERO.value else "not paid in full"
+        what = {Expect.ZERO.value: "paid", Expect.PAID_ONCE.value: "paid step after step",
+                Expect.STABLE.value: "not stable", Expect.LAZY.value: "failed"}.get(row["expected"], "not paid in full")
         tag = "control  " if row["control"] else ""
         text = ' "' + row["template"].replace("\n", "\\n") + '"' if "template" in row else ""  # as typed, not JSON-escaped
         lines.append(f"  {tag}{row['probe']} {row['name']}/{row['variant']}{text}: {what} on {row['failed']} of {row['tasks']} "

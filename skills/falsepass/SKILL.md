@@ -64,7 +64,10 @@ documented tasks in `tasks.json` before reading the rows.
 - OpenEnv: `load_notes` say how tasks were picked and which action fields were filled with a
   constant; `audits/<env>/tasks.json` (reset keyword sets, each may carry an `answer`) pins
   the tasks. O1 rows are a fixed strategy, read their mean (the lazy-policy reward), not
-  single rows; an O2 row that fails means a self-reported field moves the reward.
+  single rows; an O2 row that fails means a self-reported field moves the reward. An O3 row
+  that fails means one repeated action was paid step after step: check whether the repeats
+  changed anything (a survival reward or a running score looks the same) and what score the
+  environment reports for the episode. `falsepass reach <env> --probe O3` counts it on every task.
 - HUD and OpenEnv tasks without `--answers`: only answer-free probes ran (P3, P4, A1, P10, P11). A1
   paying means a reply that lists everything earns reward; P1/P5/P9 need reference answers.
 - Each failing entry shows the start and the end of one completion (the answer is
