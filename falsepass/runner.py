@@ -482,7 +482,7 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(sig, handler)
 
     def stop_now(signum, frame):
-        raise Stopped("the time limit (--time-limit) was reached" if signum == signal.SIGALRM else f"it received {signal.Signals(signum).name}")
+        raise Stopped(f"the time limit (--time-limit) was reached after {args.time_limit} seconds" if signum == signal.SIGALRM else f"it received {signal.Signals(signum).name}")
 
     before = {sig: signal.signal(sig, stop_now) for sig in (signal.SIGTERM, *([signal.SIGALRM] if args.time_limit > 0 else []))}
     signal.alarm(max(args.time_limit, 0))

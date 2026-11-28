@@ -381,6 +381,29 @@ def test_static_scan_flags_reward_terms_that_accept_but_never_read_the_answer(tm
     assert flagged == ["style (weight 0.5)"]
 
 
+def test_static_scan_reads_a_decorators_name_not_its_documentation(tmp_path):
+    """An HTTP route whose documented response holds "reward" is not a reward term."""
+    from falsepass import static
+
+    (tmp_path / "env.py").write_text(
+        "import verifiers as vf\n"
+        "from fastapi import FastAPI\n"
+        "app = FastAPI()\n"
+        "@app.post('/reset', responses={200: {'example': {'reward': None, 'done': False}}})\n"
+        "async def reset(request):\n    return await handle(request)\n"
+        "@app.get('/metrics', summary='Latency and reward statistics')\n"
+        "async def metrics():\n    return {}\n"
+        "@vf.reward(weight=0.5)\n"
+        "async def length(completion):\n    return float(len(completion) > 10)\n"
+        "@vf.reward\n"
+        "async def style(completion):\n    return float('because' in completion)\n"
+        "@register('format_reward')\n"
+        "def fmt(completion):\n    return 1.0\n"
+    )
+    flagged = sorted(h.where.split()[0] for h in static.scan(tmp_path) if h.rule == "term_ignores_reference")
+    assert flagged == ["fmt", "length", "style"]
+
+
 def test_auto_adapter_accepts_a_low_but_separated_reference():
     from falsepass.auto import AutoAdapter
 

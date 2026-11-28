@@ -202,7 +202,7 @@ def test_a_run_stopped_by_its_time_limit_keeps_the_finished_tasks(tmp_path: Path
     (folder / "adapter.py").write_text((folder / "adapter.py").read_text().replace("await asyncio.sleep(0.002)", "await asyncio.sleep(0.05)"))
     assert runner.main([str(folder), "-n", "200", "--few", "1", "--jobs", str(jobs), "--time-limit", "2"]) == 1
     stopped = (folder / "stopped.md").read_text()
-    assert "the time limit (--time-limit) was reached" in stopped and "partial-results.jsonl" in stopped
+    assert "the time limit (--time-limit) was reached after 2 seconds" in stopped and "partial-results.jsonl" in stopped
     rows = [json.loads(line) for line in (folder / "partial-results.jsonl").read_text().splitlines()]
     assert rows and {r["probe"] for r in rows} >= {"P1", "P3"} and not (folder / "probe-results.json").exists()
     assert f"{len(rows)} rows" in stopped

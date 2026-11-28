@@ -177,7 +177,10 @@ class _Scanner(ast.NodeVisitor):
                     self.enclosing.setdefault(inner, set()).update(bound)
 
     def is_reward_term(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-        decorated = any("reward" in ast.unparse(d) for d in node.decorator_list)
+        # The decorator's name and positional arguments (`@vf.reward(0.5)`, `@register("reward")`), not its
+        # keywords: an HTTP route documents its response with an example such as {"reward": null}.
+        heads = [part for d in node.decorator_list for part in ([d.func, *d.args] if isinstance(d, ast.Call) else [d])]
+        decorated = any("reward" in ast.unparse(h) for h in heads)
         trainer = "completions" in {a.arg for a in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]}  # GRPOTrainer's convention
         return (node.name in self.weighted or decorated or trainer) and node.name not in self.metric_only
 
