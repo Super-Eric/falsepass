@@ -117,6 +117,50 @@ def toy_tasks():
     return list(open_taskset("falsepass_v1_tool_toy").load())
 
 
+TASKSET = """
+import verifiers.v1 as vf
+
+class Data(vf.TaskData):
+    answer: str = ""
+
+class OneTask(vf.Task[Data, vf.State, vf.TaskConfig]):
+    @vf.reward
+    async def right(self, trace) -> float:
+        return float((trace.last_reply or "") == self.data.answer)
+
+class OneTaskset(vf.Taskset[OneTask, vf.TasksetConfig]):
+    def load(self):
+        yield OneTask(Data(prompt="2 + 2?", answer="4", idx=0), self.config.task)
+"""
+
+
+def test_a_taskset_its_module_does_not_export_is_found_and_the_run_says_so(tmp_path: Path, monkeypatch, toy_tasks):
+    from falsepass.auto import open_taskset
+
+    (tmp_path / "unexported_env.py").write_text(TASKSET)
+    (tmp_path / "two_tasksets_env.py").write_text(TASKSET + "\nclass Other(OneTaskset):\n    pass\n")
+    (tmp_path / "exported_env.py").write_text(TASKSET + "\n__all__ = ['OneTaskset']\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    notes: list[str] = []
+    assert [t.data.answer for t in open_taskset("unexported_env", notes=notes).load()] == ["4"]
+    assert len(notes) == 1 and "defines no `__all__`" in notes[0] and "worth telling the maintainer" in notes[0]
+    with pytest.raises(AttributeError, match="defines no `__all__`"):  # which of the two is not ours to pick
+        open_taskset("two_tasksets_env")
+    notes.clear()
+    open_taskset("exported_env", notes=notes)
+    assert notes == []
+
+
+def test_a_package_fault_is_told_apart_from_an_episode_that_failed():
+    from falsepass.auto import PACKAGE_FAULT
+
+    assert PACKAGE_FAULT.search("TaskError: task setup: TypeError: DeskTask.setup() missing 1 required positional argument: 'state'")
+    assert PACKAGE_FAULT.search("could not start the environment: AttributeError: taskset module 'my_env' defines no `__all__`; a taskset")
+    # a TypeError inside a setup that did run, and other failures, may well depend on the options
+    assert not PACKAGE_FAULT.search("TaskError: task setup: TypeError: load_rows() missing 1 required positional argument: 'path'")
+    assert not PACKAGE_FAULT.search("TaskError: task setup: ConnectionError: refused")
+
+
 def test_episodes_run_the_taskset_tools_and_reward(toy_tasks):
     from falsepass.v1_episodes import V1EpisodeScorer
 

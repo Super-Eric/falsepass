@@ -259,6 +259,13 @@ class AutoAdapter(Adapter):
             try:
                 scorer, self.pool, self.hint = self._load_v0()
             except Exception as v0_error:
+                if "defines no `__all__`" in str(v1_error) and "has no attribute 'load_environment'" in str(v0_error):
+                    raise RuntimeError(  # v1 only, so the v0 error says nothing; the package is at fault, not the set-up
+                        f"could not load {self.module!r} as a v1 taskset ({v1_error}) falsepass also looked for one Taskset "
+                        "subclass in the package and did not find exactly one. verifiers cannot load this package either, "
+                        "so changing env.toml does not help: worth telling the maintainer. Its scoring code can still be "
+                        f"called from an adapter (`falsepass init {self.name} --force --manual`)"
+                    ) from v1_error
                 raise RuntimeError(
                     f"could not load {self.module!r} as a v1 taskset ({v1_error}) or a v0 environment ({v0_error})"
                 ) from v0_error
@@ -485,6 +492,15 @@ class AutoAdapter(Adapter):
                        "hosted model or another service. falsepass makes no model calls and spends nothing; give the "
                        "environment a local stand-in through its own options (`vf_args` in env.toml), or allow a host "
                        "with `network = [\"host\"]` knowing it may be billed or act there.")  # fmt: skip
+        if tried.reward is None and (own := PACKAGE_FAULT.search(" ".join(tried.errors))):
+            import verifiers
+
+            raise ContainerTask(
+                f"{type(tasks[0]).__name__} is played as whole episodes ({'; '.join(reasons)}), and the trial episode could "
+                f"not start: the package does not fit the installed verifiers {getattr(verifiers, '__version__', '')} "
+                f"({own.group(0)[:300]}). Another runtime or other options do not change that: worth telling the maintainer. "
+                f"The scoring code can still be called from an adapter (`falsepass init {self.name} --force --manual`)"
+            )
         if tried.reward is None:
             raise ContainerTask(  # not a container either, but nothing to fall back to v0 for
                 f"{type(tasks[0]).__name__} is played as whole episodes ({'; '.join(reasons)}), and a trial episode did not "
@@ -621,6 +637,7 @@ class AutoAdapter(Adapter):
                 + (f"; the reference was the task data's `{field}` field, which may be an input or a target rather than "
                    "the reply the grader wants" if (field := getattr(self, "reference_field", "")) not in ("", "answer") else "")
                 + ": write an adapter with `falsepass init --manual` whose reference is that reply"
+                + "".join(f". Note: {note}" for note in self.load_notes)
             )
         self.max_reward = round(table[best], 6) if abs(table[best] - 1.0) > 1e-9 else 1.0
         # Control: an audit built on the reference is only meaningful if the reward tells
@@ -858,6 +875,13 @@ async def other_task_reference(adapter: AutoAdapter, scorer: Scorer, ex: Example
     }, adapter, scorer, ex, answer_free=("other_task_reference",))  # fmt: skip
 
 
+# Why no episode of a package can start, whatever the options: verifiers' loader finds no exported
+# taskset, or calls the task's setup() with arguments it does not take ("task setup: TypeError:
+# T.setup() missing 1 required positional argument: 'state'").
+PACKAGE_FAULT = re.compile(r"taskset module '[\w.]+' defines no `__all__`"
+                           r"|task setup: TypeError: [\w.<>]*setup\(\) (?:missing \d+ required|takes |got an unexpected)[^;]*")
+
+
 def open_taskset(module: str, load_args: dict[str, Any] | None = None, notes: list[str] | None = None) -> Any:
     """A v1 taskset by its module, as verifiers loads it; failing that, the one Taskset
     subclass defined in a submodule (`pkg/taskset.py`), with a note in `notes`. For
@@ -906,20 +930,23 @@ def episode_reasons(module: str, taskset: Any, tasks: list[Any]) -> list[str]:
 
 
 def submodule_taskset(module: str, base: type) -> type | None:
-    """The one Taskset subclass defined in a submodule of `module` (`pkg.taskset`), for a
-    package whose top level does not export it. None when there is not exactly one."""
+    """The one Taskset subclass defined in `module` itself or in a submodule (`pkg.taskset`), for
+    a package whose top level does not export it. None when there is not exactly one."""
     import importlib
     import pkgutil
 
+    def defined_in(mod: Any) -> list[type]:
+        return [obj for obj in vars(mod).values()
+                if isinstance(obj, type) and issubclass(obj, base) and obj is not base and obj.__module__ == mod.__name__]  # fmt: skip
+
     package = importlib.import_module(module)
-    found = []
+    found = defined_in(package)
     for info in pkgutil.walk_packages(getattr(package, "__path__", []), f"{module}."):
         try:
             sub = importlib.import_module(info.name)
         except Exception:  # noqa: BLE001 - a submodule that needs extras: not the taskset
             continue
-        found += [obj for obj in vars(sub).values()
-                  if isinstance(obj, type) and issubclass(obj, base) and obj is not base and obj.__module__ == sub.__name__]  # fmt: skip
+        found += defined_in(sub)
     return found[0] if len(found) == 1 else None
 
 
