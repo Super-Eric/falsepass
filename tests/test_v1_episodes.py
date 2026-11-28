@@ -151,6 +151,24 @@ def test_a_taskset_its_module_does_not_export_is_found_and_the_run_says_so(tmp_p
     assert notes == []
 
 
+def test_repro_and_container_find_a_taskset_its_module_does_not_export(tmp_path: Path, monkeypatch, toy_tasks):
+    from falsepass import container_probe, repro
+
+    (tmp_path / "unexported_file_env.py").write_text(TASKSET)  # one file: no __path__
+    for name, where in (("unexported_top_env", "__init__.py"), ("unexported_sub_env", "taskset.py")):
+        package = tmp_path / name
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        (package / where).write_text(TASKSET)
+        (package / "extras.py").write_text("import a_module_that_is_not_installed\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for module in ("unexported_file_env", "unexported_top_env", "unexported_sub_env"):
+        scope = {"MODULE": module, "LOAD_ARGS": {}}
+        exec(repro.LOAD_V1_TASKS.replace("{last}", "0"), scope)  # as the generated script runs it, without falsepass
+        assert [t.data.answer for t in scope["tasks"]] == ["4"]
+        assert [t.data.answer for t in container_probe.load_tasks(module, {}, 1)] == ["4"]
+
+
 def test_a_package_fault_is_told_apart_from_an_episode_that_failed():
     from falsepass.auto import PACKAGE_FAULT
 

@@ -152,15 +152,22 @@ from verifiers.v1.utils.loaders import taskset_class
 
 try:
     taskset_type, config_type = taskset_class(MODULE), vf.taskset_config_type(MODULE)
-except (AttributeError, TypeError):  # a Taskset in a submodule that the package does not export
+except (AttributeError, TypeError):  # a Taskset the package does not export, in its top-level module or a submodule
     import importlib
     import pkgutil
 
     from verifiers.v1.utils.loaders import concrete_type
 
-    found = [obj for info in pkgutil.walk_packages(importlib.import_module(MODULE).__path__, MODULE + ".")
-             for obj in vars(importlib.import_module(info.name)).values()
-             if isinstance(obj, type) and issubclass(obj, vf.Taskset) and obj is not vf.Taskset and obj.__module__ == info.name]
+    package = importlib.import_module(MODULE)
+    modules = [package]
+    for info in pkgutil.walk_packages(getattr(package, "__path__", []), MODULE + "."):
+        try:
+            modules.append(importlib.import_module(info.name))
+        except Exception:  # a submodule that needs extras: not the taskset
+            continue
+    found = [obj for module in modules for obj in vars(module).values()
+             if isinstance(obj, type) and issubclass(obj, vf.Taskset) and obj is not vf.Taskset and obj.__module__ == module.__name__]
+    assert len(found) == 1, f"expected one Taskset in {MODULE}, found {found}"
     taskset_type = found[0]
     config_type = concrete_type(taskset_type, vf.TasksetConfig, origin=vf.Taskset) or vf.TasksetConfig
 taskset = taskset_type(config_type(id=MODULE, **LOAD_ARGS))

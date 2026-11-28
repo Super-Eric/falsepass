@@ -153,11 +153,9 @@ async def probe_task(task: Any, label: str, score=score_submission) -> list[Prob
 
 
 def load_tasks(module: str, load_args: dict[str, Any], n: int) -> list[Any]:
-    import verifiers.v1 as vf
-    from verifiers.v1.utils.loaders import taskset_class
+    from falsepass.auto import open_taskset  # also finds a Taskset the package does not export
 
-    taskset = taskset_class(module)(vf.taskset_config_type(module)(id=module, **load_args))
-    return list(itertools.islice(iter(taskset.load()), n))
+    return list(itertools.islice(iter(open_taskset(module, load_args).load()), n))
 
 
 def run(audit_dir: Path, n: int = 12, out: Path | None = None, packages: list[str] | None = None) -> dict[str, Any]:
