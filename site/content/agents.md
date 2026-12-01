@@ -264,6 +264,14 @@ subprocess runtime; when it can run code (a bash tool), the summary says so, and
 `runtime = "docker"` in env.toml (or `RUNTIME` in the adapter) isolates it. Extra
 `vf-eval` / `vf-run` options go in env.toml as `vf_args = ["--env.option", "value"]`.
 
+When no episode can run, the audit stops after its trial episode and says why
+(`stopped.md`). A tool server whose process ends at once (subprocess runtime) is named
+with its exit code and the end of its log. An error in the environment's own code (a
+`@stop` that returns an `int`, an `IndexError` in a reward) is named with its line. Where
+the message says that other options do not change it, don't try them: it is a defect to
+tell the maintainer about. A tool server that is slow but running is not stopped; it is
+named on stderr after 30 s, and in `stopped.md` if `--time-limit` ends the run meanwhile.
+
 Outside hosts are blocked during episodes: falsepass points HTTP(S) proxies at a closed port
 (127.0.0.1, localhost and the package indexes are exempt), so an environment that registers
 with, posts to or plays on an outside service fails to reach it instead of acting there under

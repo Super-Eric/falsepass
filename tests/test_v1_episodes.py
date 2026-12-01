@@ -179,6 +179,118 @@ def test_a_package_fault_is_told_apart_from_an_episode_that_failed():
     assert not PACKAGE_FAULT.search("TaskError: task setup: ConnectionError: refused")
 
 
+def broken_toy(tmp_path: Path, monkeypatch, name: str, **edits: tuple[str, str]) -> str:
+    """A copy of the refund desk under another package name, with one edit per file."""
+    package = tmp_path / name
+    package.mkdir()
+    for source in (TOY / "falsepass_v1_tool_toy").glob("*.py"):
+        text = source.read_text().replace("falsepass_v1_tool_toy", name)
+        if source.stem in edits:
+            old, new = edits[source.stem]
+            assert old in text
+            text = text.replace(old, new)
+        (package / source.name).write_text(text)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))  # the tool server is another process
+    return name
+
+
+def trial_of(module: str) -> tuple[str, str, float]:
+    """The errors of one episode, where it raised, and how long it took."""
+    import time
+
+    from falsepass.auto import open_taskset
+    from falsepass.v1_episodes import V1EpisodeScorer
+
+    task = next(iter(open_taskset(module).load()))
+
+    async def run():
+        scorer = V1EpisodeScorer(module)
+        try:
+            return await scorer.score(Example("task-0", task.data.prompt_text, "", task), "Done."), scorer.raised_at
+        finally:
+            await scorer.close()
+
+    started = time.monotonic()
+    score, where = asyncio.run(run())
+    assert score.reward is None
+    return "; ".join(score.errors), where, time.monotonic() - started
+
+
+MAIN = 'if __name__ == "__main__":\n    DeskToolset.run()'
+
+
+def test_a_tool_server_that_ends_at_once_is_named_with_its_exit_code(toy_tasks, tmp_path: Path, monkeypatch):
+    from falsepass import v1_faults
+
+    module = broken_toy(tmp_path, monkeypatch, "toy_never_serves", toolset=(MAIN, ""))
+    errors, _, seconds = trial_of(module)
+    assert "tool server DeskToolset (`python -m toy_never_serves.toolset`) exited with code 0" in errors
+    assert v1_faults.NEVER_SERVES in errors and "DeskToolset.run()" in errors and "RuntimeWarning" not in errors
+    assert seconds < 60  # verifiers alone waits 180 s (0.4.0) or 600 s (0.4.1)
+    module = broken_toy(tmp_path, monkeypatch, "toy_crashes", toolset=(MAIN, MAIN.replace("DeskToolset.run()", 'raise RuntimeError("no database")\n    DeskToolset.run()')))
+    errors, _, seconds = trial_of(module)
+    assert "exited with code 1" in errors and "RuntimeError: no database" in errors and v1_faults.NEVER_SERVES not in errors
+    assert seconds < 60 and v1_faults.waiting() == ""
+
+
+def test_a_slow_tool_server_is_named_and_not_stopped(toy_tasks, tmp_path: Path, monkeypatch, capsys):
+    from falsepass import v1_faults
+    from falsepass.auto import open_taskset
+    from falsepass.v1_episodes import V1EpisodeScorer
+
+    monkeypatch.setattr(v1_faults, "SLOW", 0.2)
+    module = broken_toy(tmp_path, monkeypatch, "toy_slow", toolset=(MAIN, MAIN.replace("DeskToolset.run()", "import time\n    time.sleep(4)\n    DeskToolset.run()")))
+    task = next(iter(open_taskset(module).load()))
+
+    async def run():
+        scorer = V1EpisodeScorer(module)
+        try:
+            return await scorer.score(Example("task-0", task.data.prompt_text, "", task), "Done.")
+        finally:
+            await scorer.close()
+
+    assert asyncio.run(run()).reward == 1.0
+    assert "still waiting for tool server DeskToolset (`python -m toy_slow.toolset`)" in capsys.readouterr().err
+
+
+def test_an_error_in_the_environment_code_is_placed(toy_tasks, tmp_path: Path, monkeypatch):
+    from falsepass import v1_faults
+
+    monkeypatch.setattr(v1_faults, "BAD_STOPS", [])
+    module = broken_toy(tmp_path, monkeypatch, "toy_bad_stop", taskset=("return trace.num_turns >= 10", "return int(trace.num_turns >= 10)"))
+    errors, where, _ = trial_of(module)
+    assert "`RefundTask.turn_limit` at taskset.py:" in v1_faults.own_fault(errors, where)
+    module = broken_toy(tmp_path, monkeypatch, "toy_bad_reward", taskset=("order = s.orders[0]", "order = s.orders[7]"))
+    errors, where, _ = trial_of(module)
+    assert where.startswith("taskset.py:") and where.endswith("in outcome (order = s.orders[7])")
+    assert "IndexError" in v1_faults.own_fault(errors, where)
+
+
+def test_only_mistakes_in_code_are_called_the_environments_own():
+    from falsepass.v1_faults import BAD_STOP, own_fault
+
+    assert BAD_STOP.search("TaskError: @stop must return bool, got int")
+    assert BAD_STOP.search("TaskError: @stop turn_limit failed: TypeError: expected bool, got int")  # verifiers 0.4.2
+    assert own_fault("TaskError: task setup: KeyError: 'x'", "taskset.py:3 in setup")
+    assert not own_fault("TaskError: task setup: KeyError: 'x'", "")  # raised elsewhere: not ours to say
+    for other in ("TaskError: task setup: ConnectionError: refused", "TaskError: task setup: FileNotFoundError: 'git'",
+                  "SandboxError: docker is not running"):  # fmt: skip
+        assert not own_fault(other, "taskset.py:3 in setup")
+
+
+def test_a_run_stopped_while_a_tool_server_starts_names_it(monkeypatch):
+    import time
+
+    from falsepass import runner, v1_faults
+
+    monkeypatch.setattr(v1_faults, "STARTING", {1: ("tool server Desk (`python -m my_env.tools`)", time.monotonic() - 40)})
+    monkeypatch.setitem(runner.PARTIAL, "path", None)
+    monkeypatch.setitem(runner.PARTIAL, "waiting", v1_faults.waiting())
+    note = runner.partial_note("the time limit (--time-limit) was reached after 60 seconds")
+    assert "tool server Desk (`python -m my_env.tools`), 40 s so far" in note and "Try fewer tasks" not in note
+
+
 def test_episodes_run_the_taskset_tools_and_reward(toy_tasks):
     from falsepass.v1_episodes import V1EpisodeScorer
 

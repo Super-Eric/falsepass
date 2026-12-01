@@ -25,7 +25,9 @@ falsepass results environment --json      # headline numbers and failing probes
 
 Work in a scratch directory: `init` creates `audits/<name>/` in the current directory
 (`--dir PATH` puts it elsewhere; then give later commands the folder's path). If an audit
-stops, `audits/<name>/stopped.md` keeps the reason.
+stops, `audits/<name>/stopped.md` keeps the reason. If it names a tool server that exited
+or a line in the environment's own code, start there; where it says other options do not
+change that, report it as a start-up defect and don't retry.
 If `audit` stops at the control ("inconclusive", "needs a hand-written adapter"), the
 environment is multi-turn, tool-use, sandboxed or judge-only in a way automatic mode
 cannot script. Say so, then write policies: `falsepass init <target> --policies --force`

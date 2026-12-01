@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from falsepass import v1_faults
 from falsepass.model import Completion, Example, Policy, Score
 from falsepass.scorers import TURN_CAP, as_messages, tool_schema
 
@@ -296,6 +297,7 @@ class V1EpisodeScorer:
         self._starting: asyncio.Lock | None = None
         self.weights: dict[str, float] = {}
         self.notes: list[str] = []
+        self.raised_at = ""  # where in the environment's own code the last failed episode raised
         self._tasks: dict[str, Any] | None = None  # the environment's own tasks by key, when extra options are given
 
     async def start(self) -> None:
@@ -305,6 +307,7 @@ class V1EpisodeScorer:
                 return
             from verifiers.v1.utils.loaders import load_environment
 
+            v1_faults.watch()
             os.environ.setdefault(KEY_VAR, "unused")
             if self.network is not True:
                 block_network(list(self.network or []))
@@ -348,6 +351,9 @@ class V1EpisodeScorer:
             errors = [player.error, *[e for e in errors if player.error[:200] not in e]]
         info = self._info(player, trace)
         if trace is None or not episode.ok:
+            recorded = [*episode.errors, *(trace.errors if trace is not None else [])]
+            places = (v1_faults.raised_at(getattr(e, "traceback", None), self.taskset) for e in recorded)
+            self.raised_at = next(filter(None, places), "")
             return Score(None, {}, errors or ["the episode did not finish"], info)
         metrics = {k: v.score for k, v in trace.rewards.items() if v is not None and v.score is not None}
         metrics.update({k: v for k, v in trace.metrics.items() if isinstance(v, (int, float))})

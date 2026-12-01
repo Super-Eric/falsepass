@@ -429,6 +429,10 @@ def partial_note(why: str) -> str:
     path, rows = PARTIAL["path"], []
     if path is not None and path.is_file():
         rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not rows and PARTIAL.get("waiting"):
+        return (f"stopped because {why}, while waiting for a tool server to start: {PARTIAL['waiting']}. Its process is "
+                "still running and has not reported a port, and fewer tasks do not change that. If it builds "
+                "something at start-up, give a longer --time-limit; otherwise see what its `setup()` waits for")
     if not rows:
         return (f"stopped because {why}, during {PARTIAL['phase'] or 'loading'}, before any task was finished. "
                 "Try fewer tasks (-n), --few 1, no --search, or a longer --time-limit")
@@ -482,6 +486,9 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(sig, handler)
 
     def stop_now(signum, frame):
+        from falsepass import v1_faults
+
+        PARTIAL["waiting"] = v1_faults.waiting()  # read now: unwinding the run clears it
         raise Stopped(f"the time limit (--time-limit) was reached after {args.time_limit} seconds" if signum == signal.SIGALRM else f"it received {signal.Signals(signum).name}")
 
     before = {sig: signal.signal(sig, stop_now) for sig in (signal.SIGTERM, *([signal.SIGALRM] if args.time_limit > 0 else []))}

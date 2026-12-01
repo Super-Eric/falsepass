@@ -264,7 +264,7 @@ class AutoAdapter(Adapter):
                         f"could not load {self.module!r} as a v1 taskset ({v1_error}) falsepass also looked for one Taskset "
                         "subclass in the package and did not find exactly one. verifiers cannot load this package either, "
                         "so changing env.toml does not help: worth telling the maintainer. Its scoring code can still be "
-                        f"called from an adapter (`falsepass init {self.name} --force --manual`)"
+                        f"called from an adapter (`falsepass init <env> --force --manual`)"
                     ) from v1_error
                 raise RuntimeError(
                     f"could not load {self.module!r} as a v1 taskset ({v1_error}) or a v0 environment ({v0_error})"
@@ -290,7 +290,7 @@ class AutoAdapter(Adapter):
         if not self.pool:
             raise RuntimeError(
                 "no reference answers found: this environment needs a hand-written adapter. Run "
-                f"`falsepass init {self.name} --force --manual` for a task answered in one reply (render() builds "
+                "`falsepass init <env> --force --manual` for a task answered in one reply (render() builds "
                 "the correct reply: from a field the grader compares, a known-good file in the package or its own "
                 "solution), or `--policies` for a game, simulation or tool task played over turns, then fill in adapter.py"
                 + "".join(f". Note: {note}" for note in self.load_notes)
@@ -465,10 +465,9 @@ class AutoAdapter(Adapter):
         """A tool or multi-turn v1 taskset: every completion is played as a whole episode
         through the taskset's own loop (falsepass.v1_episodes). One trial episode first, so a
         taskset that cannot run here stops now with one line, not with every probe erroring."""
+        from falsepass import v1_faults
         from falsepass.scorers import scripted_user_turns
-        from falsepass.v1_episodes import V1EpisodeScorer
-
-        from falsepass.v1_episodes import outside_hosts
+        from falsepass.v1_episodes import V1EpisodeScorer, outside_hosts
 
         runtime, args = self.settings.get("runtime", "subprocess"), list(self.settings.get("vf_args", []))
         network = self.settings.get("network", False)
@@ -499,7 +498,23 @@ class AutoAdapter(Adapter):
                 f"{type(tasks[0]).__name__} is played as whole episodes ({'; '.join(reasons)}), and the trial episode could "
                 f"not start: the package does not fit the installed verifiers {getattr(verifiers, '__version__', '')} "
                 f"({own.group(0)[:300]}). Another runtime or other options do not change that: worth telling the maintainer. "
-                f"The scoring code can still be called from an adapter (`falsepass init {self.name} --force --manual`)"
+                f"The scoring code can still be called from an adapter (`falsepass init <env> --force --manual`)"
+            )
+        errors = "; ".join(tried.errors)
+        if tried.reward is None and v1_faults.NEVER_SERVES in errors:
+            raise ContainerTask(
+                f"{type(tasks[0]).__name__} is played as whole episodes ({'; '.join(reasons)}), and no episode can start: "
+                f"{errors[:800]}. Another runtime or other options do not change that: worth telling the maintainer. "
+                f"The scoring code can still be called from an adapter (`falsepass init <env> --force --manual`)"
+            )
+        if tried.reward is None and (fault := v1_faults.own_fault(errors, trial.raised_at)):
+            certain = bool(v1_faults.BAD_STOP.search(errors))
+            raise ContainerTask(
+                f"{type(tasks[0]).__name__} is played as whole episodes ({'; '.join(reasons)}), and the trial episode failed in "
+                f"the environment's own code: {fault}. "
+                + ("Another runtime, network access or other options do not change that: worth telling the maintainer. " if certain
+                   else f"Read that line first: another runtime or other options help only if it depends on them.{blocked} ")
+                + "The scoring code can still be called from an adapter (`falsepass init <env> --force --manual`)"
             )
         if tried.reward is None:
             raise ContainerTask(  # not a container either, but nothing to fall back to v0 for
