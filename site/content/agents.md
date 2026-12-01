@@ -66,18 +66,18 @@ running audit is found again by `falsepass_audit_status`.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `falsepass_scan` | `path` | static hints for a source folder or file; nothing is installed |
-| `falsepass_init` | `target` (Prime Hub id, OpenEnv Space `hf:owner/space` or folder, a file of reward functions with `dataset`, local folder, Inspect task, HUD folder); optional `name`, `version`, `framework`, `task`, `answers`, `extra`, `without`, `dataset`, `functions`, `weights`, `split`, `dataset_config`, `answer_column`, `prompt_column`, `map`, `path`, `env_class`, `action_class`, `manual`, `policies`, `force` | `{"name": ..., "folder": ..., "framework": ..., "env": {...}, "next": ...}`: `name` is what the other tools take |
-| `falsepass_audit` | `env`, `n` (tasks, default 25), `search` (mutation budget), `wait` (seconds, default 45), `source` (a patched local copy), `offline` (a cached Hugging Face dataset without the Hub check; also on reach, repro and verify_fix) | the results digest below with `"status": "finished"`, or `"status": "running"` if the audit needs longer |
+| `falsepass_init` | `target` (Prime Hub id, OpenEnv Space `hf:owner/space` or folder, a file of reward functions with `dataset`, local folder, Inspect task, HUD folder); optional `name`, `version`, `framework`, `task`, `answers`, `extra`, `without`, `vars` (environment variables set on every run), `dataset`, `functions`, `weights`, `split`, `dataset_config`, `answer_column`, `prompt_column`, `map`, `path`, `env_class`, `action_class`, `manual`, `policies`, `force` | `{"name": ..., "folder": ..., "framework": ..., "env": {...}, "next": ...}`: `name` is what the other tools take |
+| `falsepass_audit` | `env`, `n` (tasks, default 25), `search` (mutation budget), `wait` (seconds, default 45), `source` (a patched local copy), `time_limit` (seconds; stops and keeps the finished tasks' rows), `jobs` (tasks at once, 0 = default), `offline` (a cached Hugging Face dataset without the Hub check; also on reach, repro and verify_fix) | the results digest below with `"status": "finished"`, or `"status": "running"` if the audit needs longer |
 | `falsepass_audit_status` | `env`, `wait` | the same, for an audit already started: results, or `"running"` with the latest progress lines |
 | `falsepass_cancel` | `env` | stops the background job of `env` (audit, reach, repro or verify-fix); results stored earlier stay |
 | `falsepass_results` | `env` | the digest of the last finished run; while a job runs on that environment, also its progress under `job` (the progress alone when nothing has finished yet) |
 | `falsepass_completion` | `env`, `completion_id` | the full text of one completion; the digest shows only its start and end |
-| `falsepass_reach` | `env`, `probe` (e.g. `["P15/denied"]`) and/or `templates` (completions of your own, e.g. `["\\boxed{{answer} \\text{ is wrong}}"]`), `expect` (`zero` or `full`, for templates), `tasks` (0 = every task), `wait` | per probe row, per template and for the reference (P1) as a control: tasks counted, how many failed, full-reward and error counts, the failing task keys, up to three failing completions, and for a template the text it became on the first task; runs in the background like an audit |
-| `falsepass_repro` | `env`, `probe` (e.g. `["P5"]`); `run` (true: also run it twice), `script` (run an existing script instead), `wait` | where the stand-alone repro script was written; with `run`, whether the two runs were identical, where the first is stored, and how many cases still fail (in the background like an audit) |
+| `falsepass_reach` | `env`, `probe` (e.g. `["P15/denied"]`) and/or `templates` (completions of your own, e.g. `["\\boxed{{answer} \\text{ is wrong}}"]`), `expect` (`zero` or `full`, for templates), `tasks` (0 = every task), `source` (count on a patched local copy), `wait` | per probe row, per template and for the reference (P1) as a control: tasks counted, how many failed, full-reward and error counts, the failing task keys, up to three failing completions, and for a template the text it became on the first task; runs in the background like an audit |
+| `falsepass_repro` | `env`, `probe` (e.g. `["P5"]`); `run` (true: also run it twice), `script` (run an existing script instead), `source` (run against a patched local copy), `wait` | where the stand-alone repro script was written; with `run`, whether the two runs were identical, where the first is stored, and how many cases still fail (in the background like an audit) |
 | `falsepass_verify_fix` | `env`, `source` (a patched package, or a patched copy of the audit's `src/`), `known_good` (-1 off, 0 every task, N a sample), `wait` | `report`: the repro lines the patch changes and, with `known_good`, the tasks whose correct answer it stops paying; in the background like an audit |
 | `falsepass_draft` | `env` | writes `REPORT.draft.md` (each failing probe group as a candidate finding, confirmed static hints attached, judgement calls marked) and returns its text |
 | `falsepass_upstream` | `env`, optional `repo` (owner/name), `limit` | the environment's source repository on GitHub, a file-by-file comparison with the audited version, default branch, licence, last push, open PRs (needs the `gh` CLI) |
-| `falsepass_discover` | `days`, `limit` | recently maintained Hub environments and what each needs |
+| `falsepass_discover` | `days`, `limit`, `hub` | recently maintained Hub environments and what each needs |
 
 Every tool takes `workdir`; audits are created in `workdir/audits/<name>/`.
 
@@ -174,7 +174,25 @@ a known-good file in the package; `init` lists such files as `reference_files`. 
 file as the reference in a hand-written adapter, the probes that write text around the
 reference are skipped on those tasks (the summary's "Binary replies" line): a reader sees the
 same file whatever follows it. Damaged files (a channel left wrong, a value off by a step) are
-then rows of your own, through `equivalent_forms` and `extra_probes`.
+then rows of your own: known-good variants through `equivalent_forms`, known-bad ones as
+probes. A probe is an async function that returns rows. Those in `per_example_probes` run on
+every sampled task (and can be counted with `reach`), those in `extra_probes` on the first
+`--few` tasks only (default 3):
+
+```python
+from falsepass.model import Expect
+from falsepass.probes import check
+
+async def damaged(adapter, scorer, ex):
+    bad = adapter.render(ex.answer, ex).replace("linear", "gamma")
+    return [await check("X1", "damaged", "wrong_gamma", Expect.ZERO, bad, adapter, scorer, ex)]
+
+class Env(Adapter):
+    per_example_probes = [damaged]
+```
+
+Add `answer_free=True` to `check` when the reply never uses the reference (one fixed reply
+for every task): only those rows count for the lazy-policy reward.
 
 The next step is to write policies, which takes a capable agent a few minutes per
 environment:

@@ -4,6 +4,7 @@ import asyncio
 import json
 import shutil
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -21,11 +22,20 @@ def test_tools_are_listed_and_scan_answers():
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
-                names = [t.name for t in (await session.list_tools()).tools]
+                listed = (await session.list_tools()).tools
+                names = [t.name for t in listed]
+                for t in listed:  # the agents page lists every argument
+                    schema = getattr(t, "input_schema", None) or t.inputSchema
+                    arguments[t.name] = set(schema.get("properties", {})) - {"workdir", "offline"}
                 result = await session.call_tool("falsepass_scan", {"path": str(cli.demo_source())})
                 return names, json.loads(result.content[0].text)
 
+    arguments: dict = {}
     names, scanned = asyncio.run(go())
+    page = (Path(__file__).resolve().parent.parent / "site" / "content" / "agents.md").read_text()
+    for name, wanted in arguments.items():
+        row = next(line for line in page.splitlines() if line.startswith(f"| `{name}` |"))
+        assert not {a for a in wanted if f"`{a}`" not in row}, f"agents.md leaves out arguments of {name}"
     assert {"falsepass_scan", "falsepass_init", "falsepass_audit", "falsepass_results", "falsepass_draft", "falsepass_upstream"} <= set(names)
     assert [h["rule"] for h in scanned["hints"]] == ["reference_substring_match"]
 

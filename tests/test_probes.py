@@ -3,6 +3,7 @@
 import asyncio
 import re
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -880,6 +881,123 @@ def test_repro_selects_by_probe_or_probe_and_variant():
     stored = {"a": "A", "b": "B"}
     assert [c["variant"] for c in repro.select(rows, stored, ["X1/b"], 2)] == ["b"]
     assert len(repro.select(rows, stored, ["X1"], 2)) == 2
+
+
+def test_the_v0_rollout_script_replays_tool_calls(monkeypatch):
+    """The generated script's clients, on both v0 client APIs: the text alone would score as doing nothing."""
+    import json
+    import sys
+    import types as pytypes
+
+    from falsepass import repro
+
+    script = [{"role": "assistant", "content": "", "tool_calls": [{"name": "submit", "arguments": {"x": 3}}]},
+              {"role": "assistant", "content": "Done."}]  # fmt: skip
+
+    class Kept:
+        def __init__(self, **fields):
+            self.__dict__.update(fields)
+
+    module = pytypes.ModuleType("verifiers.types")
+    module.Response = module.ResponseMessage = module.ToolCall = Kept
+    monkeypatch.setitem(sys.modules, "verifiers", pytypes.ModuleType("verifiers"))
+    monkeypatch.setitem(sys.modules, "verifiers.types", module)
+    openai, chat = pytypes.ModuleType("openai.types"), pytypes.ModuleType("openai.types.chat")
+    chat.ChatCompletion = Kept
+    for name, fake in (("openai", pytypes.ModuleType("openai")), ("openai.types", openai), ("openai.types.chat", chat)):
+        monkeypatch.setitem(sys.modules, name, fake)
+
+    class Client:
+        def __init__(self, client):
+            pass
+
+    scope: dict = {"vf": pytypes.SimpleNamespace(Client=Client), "json": json}
+    exec(repro.SCORE_V0_ROLLOUT, scope)
+    client = scope["Scripted"](script)
+    first, second = (asyncio.run(client.get_response([], "m")).message for _ in range(2))
+    assert (first.tool_calls[0].name, json.loads(first.tool_calls[0].arguments), first.finish_reason) == ("submit", {"x": 3}, "tool_calls")
+    assert (second.content, second.tool_calls, second.finish_reason) == ("Done.", None, "stop")
+    old = scope["OpenAIStyle"](script)
+    first, second = (asyncio.run(old.create("m", [])).choices[0] for _ in range(2))
+    assert first["message"]["tool_calls"][0]["function"] == {"name": "submit", "arguments": '{"x": 3}'}
+    assert first["finish_reason"] == "tool_calls" and second["message"] == {"role": "assistant", "content": "Done."}
+
+
+def test_repro_says_why_no_row_can_be_replayed():
+    from falsepass import repro
+
+    def row(probe, cid, passed=False):
+        return {"probe": probe, "name": "n", "variant": "v", "example": "task-1", "expected": "zero", "score": 1.0,
+                "passed": passed, "completion_id": cid}  # fmt: skip
+
+    stored = {"t": {"script": [1]}, "cut": {"script": [1], "shortened": True}}
+    assert "reach <env> --probe T9" in repro.why_none([row("T9", "t")], stored, ["T9"])
+    assert "too long to store whole" in repro.why_none([row("X1", "cut")], stored, ["X1/v"])
+    assert "not stored" in repro.why_none([row("P10", "")], stored, None)
+    assert repro.why_none([row("X1", "t", passed=True)], stored, None) == "no probe row failed"
+    assert "asked for" in repro.why_none([row("X1", "t")], stored, ["P5"])
+
+
+def test_a_long_conversation_keeps_the_replies_whole():
+    from falsepass import probes
+    from falsepass.model import Policy
+
+    script = [{"role": "assistant", "content": f"move {i} " + "x" * 1500} for i in range(18)]
+    transcript = [{"role": "tool", "content": "y" * 5000} for _ in range(40)]
+    stored = probes.STORE[probes.remember_episode(Policy("p", lambda m: ""), {"script": script, "transcript": transcript})]
+    assert stored["script"] == script and stored["transcript_shortened"] and "shortened" not in stored
+    assert len(stored["transcript"]) < 40
+
+
+def test_a_row_this_verifiers_refuses_is_played_as_its_server_gets_it(monkeypatch):
+    import sys
+    import types as pytypes
+    from typing import TypedDict
+
+    from falsepass import repro
+    from falsepass.scorers import served_row
+
+    class RolloutInput(TypedDict, total=False):
+        prompt: list
+        example_id: int
+        answer: str
+        info: dict
+
+    def flatten_task_input(row):
+        for value in ((row.get("info") or {}).get("task"), row.get("task")):
+            if isinstance(value, str):
+                raise ValueError("Serialized task payloads must be JSON objects.")
+        return row
+
+    module = pytypes.ModuleType("verifiers.legacy.types")
+    module.RolloutInput, module.flatten_task_input = RolloutInput, flatten_task_input
+    for name in ("verifiers", "verifiers.legacy"):
+        monkeypatch.setitem(sys.modules, name, pytypes.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "verifiers.legacy.types", module)
+    source = Path(repro.__file__).read_text()
+    scope: dict = {}
+    exec(source[source.index("def served(row):"):source.index("async def score(key, completion):", source.index("def served(row):"))], scope)
+    for play in (served_row, scope["served"]):  # the scorer and the generated script agree
+        plain = {"prompt": [], "example_id": 1, "question": "q", "extra": 2}
+        assert play(plain) is plain  # nothing refused: nothing changes
+        assert play({**plain, "answer": "a", "task": "my-route"}) == {"prompt": [], "example_id": 1, "answer": "a"}
+    bad = {"prompt": [], "example_id": 1, "info": {"task": "x"}}
+    assert served_row(bad) is bad  # refused by the server too: the error stands
+
+
+def test_results_say_when_a_later_run_stopped(tmp_path):
+    import os
+
+    from falsepass import report
+
+    assert report.stopped_since(tmp_path) is None
+    (tmp_path / "probe-results.json").write_text("{}")
+    (tmp_path / "stopped.md").write_text("# Audit stopped\n\n2026-12-01\n\nstopped because the time limit was reached\n")
+    os.utime(tmp_path / "probe-results.json", (1, 1))
+    later = report.stopped_since(tmp_path)
+    assert later["status"] == "stopped" and later["reason"] == "stopped because the time limit was reached"
+    os.utime(tmp_path / "stopped.md", (0, 0))  # older than the results
+    assert report.stopped_since(tmp_path) is None
 
 
 def test_p18_keeps_the_old_lines_next_to_the_new_ones():

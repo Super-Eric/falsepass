@@ -310,7 +310,7 @@ def test_a_failed_solver_or_tools_that_never_ran_make_the_run_inconclusive():
     out = report.digest({"meta": calls, "results": good, "static": []})
     assert out["status"] == "inconclusive" and "every one of the 7 tool calls" in out["reason"]
     fine = {**calls, "tool_calls": {"tool_calls": 7, "failed": 3, "first_failure": "x"}}
-    assert report.digest({"meta": fine, "results": good, "static": []}).get("status") is None
+    assert report.digest({"meta": fine, "results": good, "static": []})["status"] == "finished"
 
 
 def test_init_var_is_written_as_a_toml_table_and_set_on_every_run(tmp_path, monkeypatch):

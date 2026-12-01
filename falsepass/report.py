@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from collections import defaultdict
 from typing import Any
 
@@ -128,6 +129,16 @@ def tools_all_failed(meta: dict[str, Any]) -> dict[str, Any] | None:
 
 
 MAX_UNWEIGHTED_TERMS = 8
+
+
+def stopped_since(audit_dir: Path) -> dict[str, str] | None:
+    """The run that stopped after the stored results were written, or None. A run that
+    completes removes `stopped.md`, so a file there is from a later run."""
+    stopped, results = audit_dir / "stopped.md", audit_dir / "probe-results.json"
+    if not stopped.is_file() or (results.is_file() and stopped.stat().st_mtime < results.stat().st_mtime):
+        return None
+    reason = stopped.read_text(encoding="utf-8").strip().split("\n\n")[-1]
+    return {"status": "stopped", "reason": reason[:1000], "note": "the numbers below are from the run before it"}
 
 
 def digest_terms(leaks: list[tuple[str, float, float, Any]]) -> list[tuple[str, float, float, Any]]:
@@ -309,6 +320,7 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
         rows, none, first = unscored(payload["results"])
         own = first.startswith("could not build trace")
         policy = first.startswith("policy '")
+        shown = next((r["completion_id"] for r in payload["results"] if r["score"] is None and r.get("completion_id")), "")
         extra = {
             "status": "inconclusive",
             "reason": f"{none} of {rows} probe rows produced no score ("
@@ -323,8 +335,11 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
                      "force=true) and report the error at https://github.com/Super-Eric/falsepass/issues" if own else
                      "Fix the policy at the line the error names (adapter.py), then audit again; the environment was "
                      "not at fault on these rows." if policy else
-                     "Fix what stops the environment (the error above; `falsepass results <env> --completion <id>` shows a "
-                     "row), then audit again. A runtime or packaging error is the environment's set-up, not its grader."),
+                     "Fix what stops the environment (the error above"
+                     + (f"; `falsepass results <env> --completion {shown}` shows one such row" if shown else "")
+                     + "), then audit again. This is not a finding about its grader. falsepass runs episodes in its own "
+                     "process: before telling the maintainer that the environment cannot run, run it as its users do "
+                     "(`vf-eval`, `vf-run`, its server) and see the same error there."),
         }  # fmt: skip
         failing = []
     elif validity.startswith("no control") and (flat := flat_scores(payload["results"], meta.get("max_reward", 1.0),
@@ -366,9 +381,11 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
         extra["next"] = ("Task-blind policies only: a paid row is a lead; a row not paid says nothing about what a task-aware "
                          "policy could earn. Write policies for this task (`falsepass init <target> --policies --force`; MCP: "
                          "policies=true, force=true), with a solver as the control")  # fmt: skip
+    extra.setdefault("status", "finished")
     return {
         **extra,
         "environment": meta["environment"],
+        **({"audited_copy": f"{meta['source']}: a local copy (--source), not the release"} if meta.get("source") else {}),
         "meta": {  # the rest of the run's metadata is in probe-results.json
             **{k: meta[k] for k in ("date", "falsepass", "versions", "examples", "max_reward", "notes", "source") if k in meta},
             "adapter": {k: adapter[k] for k in ("format", "answers", "turns", "validity", "note") if adapter.get(k)}

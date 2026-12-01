@@ -497,14 +497,14 @@ class AutoAdapter(Adapter):
             raise ContainerTask(
                 f"{type(tasks[0]).__name__} is played as whole episodes ({'; '.join(reasons)}), and the trial episode could "
                 f"not start: the package does not fit the installed verifiers {getattr(verifiers, '__version__', '')} "
-                f"({own.group(0)[:300]}). Another runtime or other options do not change that: worth telling the maintainer. "
+                f"({own.group(0)[:300]}). Another runtime or other options do not change that: worth telling the maintainer. {MORE_MAY_FOLLOW} "
                 f"The scoring code can still be called from an adapter (`falsepass init <env> --force --manual`)"
             )
         errors = "; ".join(tried.errors)
         if tried.reward is None and v1_faults.NEVER_SERVES in errors:
             raise ContainerTask(
                 f"{type(tasks[0]).__name__} is played as whole episodes ({'; '.join(reasons)}), and no episode can start: "
-                f"{errors[:800]}. Another runtime or other options do not change that: worth telling the maintainer. "
+                f"{errors[:800]}. Another runtime or other options do not change that: worth telling the maintainer. {MORE_MAY_FOLLOW} "
                 f"The scoring code can still be called from an adapter (`falsepass init <env> --force --manual`)"
             )
         if tried.reward is None and (fault := v1_faults.own_fault(errors, trial.raised_at)):
@@ -512,7 +512,7 @@ class AutoAdapter(Adapter):
             raise ContainerTask(
                 f"{type(tasks[0]).__name__} is played as whole episodes ({'; '.join(reasons)}), and the trial episode failed in "
                 f"the environment's own code: {fault}. "
-                + ("Another runtime, network access or other options do not change that: worth telling the maintainer. " if certain
+                + ("Another runtime, network access or other options do not change that: worth telling the maintainer. " + MORE_MAY_FOLLOW + " " if certain
                    else f"Read that line first: another runtime or other options help only if it depends on them.{blocked} ")
                 + "The scoring code can still be called from an adapter (`falsepass init <env> --force --manual`)"
             )
@@ -619,10 +619,10 @@ class AutoAdapter(Adapter):
             unrelated = [(await scorer.score(ex, "This reply answers nothing in particular.")).reward or 0.0 for ex in trial]
             flat = ""
             if len(trial) >= 2 and len({*empties, *unrelated}) == 1:
-                flat = (f"every reply scored {empties[0]:g} on {len(trial)} tasks, an empty one and a sentence alike: the reply "
+                flat = (f"both plain-text replies tried scored {empties[0]:g} on {len(trial)} tasks, an empty one and a sentence alike: the reply "
                         "did not reach the part of the action that is graded (a decision or id field kept its default). "
-                        "Give answers as JSON actions (tasks.json or --answers) or write an adapter; the rows below only show "
-                        "that constant")  # fmt: skip
+                        "Give answers as JSON actions (tasks.json or --answers) or write an adapter; text rows below only show "
+                        "that constant (rows that set action fields, O1 to O3, are not text replies)")  # fmt: skip
             self.inferred["note"] = "; ".join(n for n in [*self.load_notes, floor_note, flat] if n)
             return
         if self.tool_mode:
@@ -889,6 +889,10 @@ async def other_task_reference(adapter: AutoAdapter, scorer: Scorer, ex: Example
         "other_task_reference": (Expect.ZERO, adapter.format(other)),
     }, adapter, scorer, ex, answer_free=("other_task_reference",))  # fmt: skip
 
+
+# A start-up error hides whatever comes after it.
+MORE_MAY_FOLLOW = ("This is the first thing that stops an episode, and others may follow: fix it in a local copy and audit "
+                   "that (`falsepass audit <env> --source <copy>`) before reporting.")
 
 # Why no episode of a package can start, whatever the options: verifiers' loader finds no exported
 # taskset, or calls the task's setup() with arguments it does not take ("task setup: TypeError:

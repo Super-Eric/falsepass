@@ -73,9 +73,10 @@ Everything an audit writes lives in `audits/<env>/` (or the folder given with `-
 - `errors`: exceptions or timeouts raised by the reward code on this completion.
 - `completion_id`: key into `completions.json`; empty for completions over 60,000
   characters (generated payloads such as P10's 2 MB reply), which are kept as a preview.
-  A policy's episode that long (one that ran into the turn cap) is kept with its first and
-  last 10 messages and `"shortened": true`; it is not replayed by `repro` and not compared
-  for `same_as_good`.
+  A policy's episode that long keeps the policy's replies whole and the first and last 10
+  messages of the conversation (`"transcript_shortened": true`), and `repro` replays it. If
+  the replies alone are too long (a run into the turn cap), they are cut the same way
+  (`"shortened": true`): it is not replayed by `repro` and not compared for `same_as_good`.
 - `same_as_good`: a known-bad completion that is identical to a known-good one on the same
   task (for a policy: the same replies). It is marked `passed` and left out of the ceiling;
   the lazy-policy reward still counts it, since a fixed strategy earns it on every task.
@@ -96,8 +97,11 @@ Everything an audit writes lives in `audits/<env>/` (or the folder given with `-
 A digest of the same run, small enough to hand to a model (numbers from `falsepass demo`).
 When the control failed, at least half the probe rows produced no score, or (with no
 control) every reply scored the same on each task, the digest has
-`"status": "inconclusive"`, a `reason`, `next`, and no headline (see the agents page). A
-finished run of task-blind policies (no control) adds `facts_that_hold`, `not_counted` and
+`"status": "inconclusive"`, a `reason`, `next`, and no headline (see the agents page);
+otherwise `status` is `"finished"`. When a later run stopped, these are still the results of
+the run before it, and `latest_run` says so with the reason (`summary` output starts with
+the same line). `audited_copy` names the folder when the run used `--source`, so its numbers
+are not the release's. A finished run of task-blind policies (no control) adds `facts_that_hold`, `not_counted` and
 `next`. `scores` lists the first five failed rows; `scores_note` says so when there are more:
 
 ```json

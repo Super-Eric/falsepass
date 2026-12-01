@@ -246,7 +246,8 @@ def _await_audit(env: str, workdir: str, wait: float) -> dict[str, Any]:
             hint += (f"\n\nThrough MCP: falsepass_init(target={_env_id(workdir, env)!r}, force=true, manual=true) for a task "
                      f"with an answer to compare, or policies=true for a game, simulation or tool task; fill in adapter.py; "
                      f"then falsepass_audit(env={env!r}).")
-        raise RuntimeError(f"the {command} job of {env} failed after {elapsed} s (exit code {job.get('exit_code')}). End of "
+        code = "exit code not known: another server process started it" if job.get("exit_code") is None else f"exit code {job['exit_code']}"
+        raise RuntimeError(f"the {command} job of {env} failed after {elapsed} s ({code}). End of "
                            f"{_audit_dir(workdir, env) / 'job.log'}:\n{tail}{hint}")  # fmt: skip
     if job.get("command") == "verify-fix":
         return {"status": "finished", "elapsed_s": elapsed, "report": (_audit_dir(workdir, env) / "verify-fix.txt").read_text()}
@@ -464,7 +465,9 @@ def build():
                         wait: Wait = 45, workdir: Workdir = ".",
                         source: Annotated[str, _arg("install the environment from this local folder (a patched copy, relative to "
                                                     "workdir) instead of its release")] = "",
-                        offline: Offline = False) -> Any:  # fmt: skip
+                        offline: Offline = False,
+                        time_limit: Annotated[int, _arg("stop after this many seconds and keep the finished tasks' rows (0 = no limit)")] = 0,
+                        jobs: Annotated[int, _arg("tasks scored at once where safe (0 = the default, up to 8; 1 = one at a time)")] = 0) -> Any:  # fmt: skip
         """Probe one environment set up with falsepass_init: installs it in a throw-away
         virtualenv and scores known-good and known-bad completions with its own reward code.
 
@@ -478,7 +481,8 @@ def build():
         environment from a local folder (a patched copy, relative to `workdir`) instead of its
         release: the whole probe suite against a fix."""
         local = ["--source", str((Path(workdir).expanduser() / source).resolve())] if source else []
-        started = _start_audit(env, [*local, "-n", str(n), *(["--search", str(search)] if search else []), *(["--offline"] * offline)], workdir)
+        started = _start_audit(env, [*local, "-n", str(n), *(["--search", str(search)] if search else []), *(["--offline"] * offline),
+                                     *(["--time-limit", str(time_limit)] if time_limit > 0 else []), *(["--jobs", str(jobs)] if jobs > 0 else [])], workdir)
         if started.get("status") == "error":
             raise RuntimeError(f"{started['error']}. {started['next']}")
         if started.get("command", "audit") != "audit":

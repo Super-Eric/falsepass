@@ -335,6 +335,10 @@ def run(
             hygiene_results = [r for r in hygiene_results if r.variant != "empty_answer"]
         if (getattr(adapter, "loader", None) or {}).get("kind") == "v1-episode":  # the task is its world, not its prompt
             hygiene_results = [r for r in hygiene_results if r.variant not in ("duplicate_prompt", "empty_prompt")]
+        if getattr(adapter, "tool_mode", False) or getattr(getattr(scorer, "env", None), "tools", None):
+            for r in hygiene_results:  # what the tools show differs from task to task, so the prompts may well be the same
+                if r.variant in ("conflicting_labels", "duplicate_prompt", "near_duplicate_prompt"):
+                    r.passed, r.detail = True, f"{r.detail}; not counted: the tasks can differ in what their tools show"
         results.extend(hygiene_results)
         no_reference = getattr(adapter, "tool_mode", False) or getattr(adapter, "answer_free", False)
         with watch.phase("rewardlint"):
@@ -394,10 +398,12 @@ def run(
             "bad_tolerance": adapter.bad_tolerance,
             "weights": getattr(scorer, "weights", {}),
             "adapter": getattr(adapter, "inferred", None) or "hand-written",
-            # a hand-written adapter's notes, and its scorer's (a v1 episode scorer says where the harness runs code)
-            **({"notes": notes} if not getattr(adapter, "inferred", None) and (notes := list(dict.fromkeys(
+            # the adapter's notes and its scorer's (a v1 episode scorer says where the harness runs code);
+            # automatic mode has its own in `adapter.note`, so only those a scorer added while scoring are left
+            **({"notes": notes} if (notes := [n for n in dict.fromkeys(
                 [*(getattr(adapter, "load_notes", None) or []), *(n for n in (getattr(scorer, "notes", None) or []) if isinstance(n, str))]
-            ))) else {}),
+            ) if n not in str((getattr(adapter, "inferred", None) or {}).get("note", ""))
+                and not (getattr(adapter, "inferred", None) and n in (getattr(adapter, "load_notes", None) or []))]) else {}),
             **({"tool_calls": dict(scorer.counts)} if (getattr(scorer, "counts", None) or {}).get("tool_calls") else {}),
             **({"default_reset": list(scorer.default_reset)} if getattr(scorer, "default_reset", None) else {}),
             **({"one_step": dict(scorer.steps)} if not getattr(scorer, "multi_turn", False) and (getattr(scorer, "steps", None) or {}).get("replies") else {}),

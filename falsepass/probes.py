@@ -90,7 +90,12 @@ def remember_episode(policy: Any, info: dict[str, Any]) -> str:
     episode = {"policy": repr(policy), "script": info.get("script") or [], "transcript": info.get("transcript") or [],
                **{k: info[k] for k in ("stop", "turns", "steps", "episode_return", "last_reward") if info.get(k) is not None}}
     text = json.dumps(episode, ensure_ascii=False, default=str)
+    if len(text) > STORE_LIMIT:  # long tool results: the conversation is cut, what the policy said is kept whole
+        whole = episode
+        episode = {**episode, "transcript": _ends(episode["transcript"]), "transcript_shortened": True}
+        text = json.dumps(episode, ensure_ascii=False, default=str)
     if len(text) > STORE_LIMIT:  # a runaway episode (a turn cap hit): keep its start and its end
+        episode = whole
         episode = {**episode, **{k: _ends(episode[k]) for k in ("script", "transcript")}, "shortened": True}
         text = json.dumps(episode, ensure_ascii=False, default=str)
         if len(text) > STORE_LIMIT:

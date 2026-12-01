@@ -7,6 +7,7 @@ verifiers is imported lazily so that the rest of falsepass does not depend on an
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from contextlib import contextmanager
 from typing import Any, Protocol
@@ -287,6 +288,32 @@ def score_rollout(rubric: Any, state: Any) -> Any:
     return rubric.score_rollout(state, score_sem=asyncio.Semaphore(1))
 
 
+SERVED_ROW_NOTE = (
+    "the rows have a column (`task`) that this verifiers release refuses when an environment runs in-process "
+    "(`vf-eval --disable-env-server`, `env.evaluate()`); its default `vf-eval` goes through the environment server, "
+    "whose request drops it. Episodes get the row as that server does, so this is not an environment that cannot run"
+)
+
+
+def served_row(row: dict[str, Any]) -> dict[str, Any]:
+    """`row` as it is, unless this verifiers release (0.3) refuses its `task` column: then only the
+    fields the environment server's request carries (`RolloutInput`), as in a default `vf-eval`."""
+    try:
+        from verifiers.legacy.types import RolloutInput, flatten_task_input
+    except ImportError:  # releases without the check
+        return row
+    try:
+        flatten_task_input(row)
+    except (TypeError, ValueError):
+        from typing import get_type_hints
+
+        kept = {k: v for k, v in row.items() if k in get_type_hints(RolloutInput)}
+        with contextlib.suppress(TypeError, ValueError):  # refused there too (a bad `info.task`): its own error stands
+            flatten_task_input(kept)
+            return kept
+    return row
+
+
 class V0RolloutScorer(V0RubricScorer):
     """Multi-turn legacy environments: run the env's own rollout loop with a scripted
     stand-in for the model, then score the resulting state. The assistant messages of
@@ -294,6 +321,10 @@ class V0RolloutScorer(V0RubricScorer):
     `env_response`, stop conditions and per-episode state are all exercised."""
 
     multi_turn = True
+
+    def __init__(self, env: Any) -> None:
+        super().__init__(env)
+        self.notes: list[str] = []
 
     async def score(self, example: Example, completion: Completion) -> Score:
         model, sampling = "scripted", None
@@ -306,8 +337,12 @@ class V0RolloutScorer(V0RubricScorer):
             client = scripted_client(script or [{"content": ""}])
         holder: dict[str, Any] = {}
 
+        row = served_row(raw := dict(example.raw))
+        if row is not raw and SERVED_ROW_NOTE not in self.notes:
+            self.notes.append(SERVED_ROW_NOTE)
+
         async def run() -> None:
-            state = await self.env.rollout(dict(example.raw), client, model, sampling)
+            state = await self.env.rollout(row, client, model, sampling)
             holder["state"] = state
             if state.get("error") is not None:
                 raise RuntimeError(f"rollout error: {state['error']}")

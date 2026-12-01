@@ -1043,7 +1043,12 @@ def main(argv: list[str] | None = None) -> int:
             print(text if isinstance(text, str) else json.dumps(text, indent=1))
             return 0
         payload = json.loads((audit_dir / "probe-results.json").read_text())
-        print(json.dumps(report.digest(payload, completions=completions), indent=1) if args.json else report.summary(payload))
+        later = report.stopped_since(audit_dir)  # these are the results of an earlier run, then
+        if args.json:
+            print(json.dumps({**({"latest_run": later} if later else {}), **report.digest(payload, completions=completions)}, indent=1))
+        else:
+            print((f"**A later run stopped; these are the results of the run before it.** {later['reason']}\n\n" if later else "")
+                  + report.summary(payload))
         return 0
 
     if args.command == "demo":

@@ -92,7 +92,9 @@ class Script:
         if self.calls >= 40:
             raise RuntimeError("rollout did not stop after 40 model turns")
         self.calls += 1
-        return self.script[min(self.calls - 1, len(self.script) - 1)]
+        entry = self.script[min(self.calls - 1, len(self.script) - 1)]
+        calls = [(f"call-{self.calls}-{i}", c["name"], json.dumps(c.get("arguments") or {})) for i, c in enumerate(entry.get("tool_calls") or [])]
+        return entry.get("content"), calls
 
 
 class OpenAIStyle(Script):
@@ -105,17 +107,20 @@ class OpenAIStyle(Script):
     async def create(self, model, messages, **kwargs):
         from openai.types.chat import ChatCompletion
 
-        message = {"role": "assistant", "content": self.next()}
-        choice = {"index": 0, "finish_reason": "stop", "message": message}
+        content, calls = self.next()
+        message = {"role": "assistant", "content": content}
+        if calls:
+            message["tool_calls"] = [{"id": i, "type": "function", "function": {"name": n, "arguments": a}} for i, n, a in calls]
+        choice = {"index": 0, "finish_reason": "tool_calls" if calls else "stop", "message": message}
         return ChatCompletion(id=str(self.calls), created=int(time.time()), model=model, object="chat.completion", choices=[choice])
 
 
 class Scripted(getattr(vf, "Client", object)):
-    """Replies with the next line of a script; the environment supplies the user turns."""
+    """Replies with the next message of a script (its text and tool calls); the environment supplies the rest."""
 
     def __init__(self, script):
         super().__init__(object())
-        self.script, self.calls = script, 0
+        self.lines = Script(script)
 
     def setup_client(self, config): return None
     async def to_native_tool(self, tool): return tool
@@ -128,18 +133,35 @@ class Scripted(getattr(vf, "Client", object)):
     async def get_response(self, prompt, model, tools=None, sampling_args=None, state=None, **kwargs):
         from verifiers.types import Response, ResponseMessage
 
-        if self.calls >= 40:
-            raise RuntimeError("rollout did not stop after 40 model turns")
-        text = self.script[min(self.calls, len(self.script) - 1)]
-        self.calls += 1
-        message = ResponseMessage(role="assistant", content=text, finish_reason="stop", is_truncated=False)
-        return Response(id=str(self.calls), created=int(time.time()), model=model, message=message)
+        content, calls = self.lines.next()
+        if calls:
+            from verifiers.types import ToolCall
+
+            calls = [ToolCall(id=i, name=n, arguments=a) for i, n, a in calls]
+        message = ResponseMessage(role="assistant", content=content, tool_calls=calls or None,
+                                  finish_reason="tool_calls" if calls else "stop", is_truncated=False)
+        return Response(id=str(self.lines.calls), created=int(time.time()), model=model, message=message)
+
+
+def served(row):
+    """A row whose `task` column this verifiers refuses in-process, as its environment server (the default `vf-eval`) gets it."""
+    try:
+        from verifiers.legacy.types import RolloutInput, flatten_task_input
+    except ImportError:
+        return row
+    try:
+        flatten_task_input(row)
+        return row
+    except (TypeError, ValueError):
+        from typing import get_type_hints
+
+        return {k: v for k, v in row.items() if k in get_type_hints(RolloutInput)}
 
 
 async def score(key, completion):
-    script = [completion] if isinstance(completion, str) else [m.get("content") for m in completion if m.get("role") == "assistant"]
-    client = (Scripted if hasattr(vf, "Client") else OpenAIStyle)(script or [""])
-    state = await env.rollout(dict(example(key)), client, "scripted")
+    script = [{"content": completion}] if isinstance(completion, str) else [m for m in completion if m.get("role") == "assistant"]
+    client = (Scripted if hasattr(vf, "Client") else OpenAIStyle)(script or [{"content": ""}])
+    state = await env.rollout(served(dict(example(key))), client, "scripted")
     await rubric_score(state)
     return state["reward"]
 '''
@@ -656,6 +678,27 @@ def select(results: list[dict[str, Any]], completions: dict[str, Any], probes: l
     return cases
 
 
+def why_none(results: list[dict[str, Any]], completions: dict[str, Any], probes: list[str] | None) -> str:
+    """Why `select` found nothing: which failing rows there are, and what keeps each from being replayed."""
+    reasons: dict[str, list[str]] = {}
+    for r in results:
+        label = f'{r["probe"]}/{r["variant"]}'
+        if r["passed"] or (probes and r["probe"] not in probes and label not in probes):
+            continue
+        stored = completions.get(r["completion_id"])
+        if r["probe"] in ("T9", "O3"):
+            why = f"repro does not replay {r['probe']}; count it on every task with `falsepass reach <env> --probe {r['probe']}`"
+        elif isinstance(stored, dict) and stored.get("shortened"):
+            why = "the episode was too long to store whole; write a script and run it with `falsepass repro <env> --script FILE --run`"
+        else:
+            why = "its completion was not stored"
+        if label not in reasons.setdefault(why, []):
+            reasons[why].append(label)
+    if not reasons:
+        return "no row of the probes asked for failed" if probes else "no probe row failed"
+    return "no failing row can be replayed: " + "; ".join(f"{', '.join(labels)}: {why}" for why, labels in reasons.items())
+
+
 def generate(audit_dir: Path, probes: list[str] | None = None, per_group: int = 2) -> Path:
     payload = json.loads((audit_dir / "probe-results.json").read_text())
     loader = payload["meta"].get("loader")
@@ -672,7 +715,7 @@ def generate(audit_dir: Path, probes: list[str] | None = None, per_group: int = 
     points = (payload["meta"].get("scale") or {}).get("points") or {}  # reference-relative rewards: floor and reference per task
     cases = select(payload["results"], completions, probes, per_group, points)
     if not cases:
-        raise RuntimeError("no failing probe with a stored completion to reproduce")
+        raise RuntimeError(why_none(payload["results"], completions, probes))
     env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
     path = audit_dir / "repro_auto.py"
     depends = {"inspect": "inspect_ai and the task's package", "hud": "the hud SDK and the environment's folder",
