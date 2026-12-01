@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.19.0 — 2026-12-01
 
 - A v1 tool server that ends before it serves stops the episode within seconds, and the message names the server, the command verifiers starts (`python -m <module>`), the exit code and the end of its log. verifiers does not look at the process and waits for its port (180 s in 0.4.0, 600 s by default in 0.4.1); one package ran into a 600 s `--time-limit` "during loading" and is now explained after 12 s. When the process exits with code 0 because its module never calls `.run()`, the stop says which line is missing. A server that is slow but alive is not stopped: it is named on stderr after 30 s, and a run stopped meanwhile (`--time-limit`, SIGTERM) names it in `stopped.md` instead of suggesting fewer tasks. The process is watched in the subprocess runtime only; elsewhere the error names the server but comes as late as verifiers reports it.
 - A trial episode that fails in the environment's own code says so, without suggesting Docker: for `@stop must return bool, got int` the stop condition and its line (such as `MyTask.turn_limit` at taskset.py:32); for a `TypeError`, `KeyError`, `IndexError` and the like in a setup, stop condition or reward, the innermost line in the package. A refused connection, a missing file or a timeout keeps the advice about runtimes and hosts.
