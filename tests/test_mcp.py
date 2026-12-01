@@ -32,9 +32,9 @@ def test_tools_are_listed_and_scan_answers():
 
     arguments: dict = {}
     names, scanned = asyncio.run(go())
-    page = (Path(__file__).resolve().parent.parent / "site" / "content" / "agents.md").read_text()
-    for name, wanted in arguments.items():
-        row = next(line for line in page.splitlines() if line.startswith(f"| `{name}` |"))
+    page = Path(__file__).resolve().parent.parent / "site" / "content" / "agents.md"
+    for name, wanted in arguments.items() if page.is_file() else ():  # a copy of the tests without the website
+        row = next(line for line in page.read_text().splitlines() if line.startswith(f"| `{name}` |"))
         assert not {a for a in wanted if f"`{a}`" not in row}, f"agents.md leaves out arguments of {name}"
     assert {"falsepass_scan", "falsepass_init", "falsepass_audit", "falsepass_results", "falsepass_draft", "falsepass_upstream"} <= set(names)
     assert [h["rule"] for h in scanned["hints"]] == ["reference_substring_match"]
