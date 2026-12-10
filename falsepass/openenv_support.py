@@ -304,7 +304,7 @@ class OpenEnvScorer:
         for _ in range(max(1, self.retries)):
             observation = await _call(env, "reset", **kwargs)
             last = _normal(observation_text(observation))
-            if not wanted or last == wanted:
+            if not wanted or last == wanted or example.raw.get("by_id"):  # picked by its id: the text may vary per episode
                 return observation
         raise RuntimeError(
             f"reset({', '.join(f'{k}={v!r}' for k, v in kwargs.items())}) did not bring back the recorded task in {self.retries} tries "
@@ -554,15 +554,18 @@ class OpenEnvEpisodeScorer(OpenEnvScorer):
     (the free-text field, or a JSON object naming the action's fields). In an environment
     played only through tools, a text reply ends the policy's turn, as it ends a model's.
 
-    The reward is the episode's return (`reward = "sum"`, every step's reward added) or the
-    last reward the environment gave (`"last"`); both are kept in the episode's info."""
+    The reward is the episode's return (`reward = "sum"`, every step's reward added), the
+    last reward the environment gave (`"last"`), or a number the environment keeps in its state
+    and reports at the end (`"state:info.current_score"`: a dotted path into `env.state`, read
+    when the episode stops); the first two are kept in the episode's info either way."""
 
     multi_turn = True
 
     def __init__(self, make_env: Any, action_cls: type, plan: dict[str, Any], reward: str = "sum") -> None:
         super().__init__(make_env, action_cls, plan)
-        if reward not in ("sum", "last"):
-            raise ValueError(f'reward must be "sum" or "last", not {reward!r}')
+        if reward not in ("sum", "last") and not re.fullmatch(r"state:\w+(\.\w+)*", reward):
+            raise ValueError(f'reward must be "sum", "last" or "state:<field>" (a dotted path into env.state, such as '
+                             f'"state:info.final_score"), not {reward!r}')
         self.reward_mode = reward
         self._tools: list[dict[str, Any]] | None = None
         self.counts = {"tool_calls": 0, "failed": 0, "first_failure": ""}  # over the whole run: every call failing is a set-up problem
@@ -682,6 +685,13 @@ class OpenEnvEpisodeScorer(OpenEnvScorer):
                         state["stop"] = "done"
                         break
                     messages.append({"role": "user", "content": self.view(observation)})
+                if self.reward_mode.startswith("state:"):  # read before the next episode resets it
+                    # No step, or an episode cut short: the environment has written no score yet, which is 0 as an
+                    # episode return would be. A finished episode without the value is a wrong path: that raises.
+                    value = state_value(env, self.reward_mode[6:], required=bool(rewards) and state["stop"] == "done")
+                    state["final"] = 0.0 if value is None else value
+                    if value is None:
+                        state["no_final"] = "no step was taken" if not rewards else "the episode did not finish"
 
         ok = await _guarded(run(), errors)
         transcript = [{"role": m["role"], **({"name": m["name"]} if m.get("name") else {}), "content": " ".join(filter(None, [
@@ -701,7 +711,29 @@ class OpenEnvEpisodeScorer(OpenEnvScorer):
         total, last = float(sum(paid)), (paid[-1] if paid else 0.0)
         info.update({"episode_return": total, "last_reward": last})
         metrics = reward_terms(getattr(state["last"], "metadata", None) or {})  # usually the reward's components
+        if "final" in state:
+            info["state_reward"] = state["final"]
+            if state.get("no_final"):
+                info["state_reward_missing"] = f"`{self.reward_mode[6:]}` is not in the state: {state['no_final']}; counted as 0"
+            return Score(state["final"], metrics, errors, info)
         return Score(total if self.reward_mode == "sum" else last, metrics, errors, info)
+
+
+def state_value(env: Any, path: str, required: bool = True) -> float | None:
+    """The number at a dotted path in the environment's state (`info.current_score`): attributes
+    or mapping keys. For environments that report the episode's score there instead of as a step
+    reward. Nothing there: an error when `required` (the episode finished), else None. The script
+    `repro` writes has the same code."""
+    value = getattr(env, "state", None)
+    if callable(value):
+        value = value()
+    for name in path.split("."):
+        value = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+        if value is None:
+            if not required:
+                return None
+            raise RuntimeError(f"the environment's state has no `{path}` after a finished episode (nothing at `{name}`)")
+    return float(value)
 
 
 # --- the OpenEnv probes ----------------------------------------------------------------------
@@ -1125,6 +1157,98 @@ def read_tasks(path: Path | None) -> list[tuple[str, dict[str, Any]]]:
     return tasks
 
 
+TASK_ID_PARAMETERS = ("task_id", "task", "task_name", "task_key", "scenario", "scenario_id", "scenario_name")
+
+
+def manifest_tasks(folder: Path) -> list[Any]:
+    """The task ids a folder's openenv.yaml lists under a top-level `tasks:`: `- id: easy` (or
+    `task_id:`, else `name:`), a plain `- easy`, or a mapping keyed by id. Numbers stay numbers.
+    Read with PyYAML when the virtualenv has it, else by `manifest_tasks_plain`; [] when there is
+    no such list."""
+    path = folder / "openenv.yaml"
+    if not path.is_file():
+        return []
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    try:
+        import yaml
+    except ImportError:
+        return manifest_tasks_plain(text)
+    try:
+        data = next((d for d in yaml.safe_load_all(text) if isinstance(d, dict) and "tasks" in d), {})
+    except yaml.YAMLError:
+        return manifest_tasks_plain(text)
+    tasks = data.get("tasks")
+    if isinstance(tasks, dict):
+        found = list(tasks)
+    elif isinstance(tasks, list):
+        found = [next((item[k] for k in ("id", "task_id", "name") if k in item), None) if isinstance(item, dict) else item for item in tasks]
+    else:
+        found = []
+    return list(dict.fromkeys(i for i in found if isinstance(i, (str, int)) and not isinstance(i, bool) and str(i).strip()))
+
+
+def manifest_tasks_plain(text: str) -> list[Any]:
+    """`manifest_tasks` without a YAML parser, for the block and one-line forms such files use:
+    only the list's own items and each item's own keys are read (not a list or mapping nested in
+    an item), and a value this reader cannot take as a plain scalar is skipped."""
+    def scalar(raw: str) -> Any:
+        raw = raw.strip()
+        if raw[:1] in ("'", '"'):
+            closing = raw.find(raw[0], 1)
+            return raw[1:closing] if closing > 0 else None
+        raw = re.split(r"\s+#", raw, 1)[0].strip()
+        if not raw or raw[0] in "|>&*{[!%@`" or raw.startswith("#"):
+            return None
+        if raw.lower() in ("yes", "no", "true", "false", "on", "off", "null", "~") or re.fullmatch(r"-?\d*\.\d+", raw):
+            return None  # YAML reads these as a truth value, nothing or a fraction, not as a name
+        return int(raw) if re.fullmatch(r"-?\d+", raw) else raw
+
+    def pairs(raw: str) -> dict[str, str]:  # `{id: a, name: b}`
+        return {k.strip().strip("'\""): v for k, _, v in (part.partition(":") for part in raw.strip()[1:-1].split(",")) if _}
+
+    def named(keys: dict[str, str]) -> Any:
+        return next((scalar(keys[k]) for k in ("id", "task_id", "name") if k in keys), None)
+
+    lines = text.lstrip("\ufeff").replace("\r\n", "\n").split("\n")
+    head = next((i for i, line in enumerate(lines) if re.match(r"(?:tasks|'tasks'|\"tasks\")\s*:", line)), None)
+    if head is None:
+        return []
+    inline = lines[head].split(":", 1)[1].strip()
+    found: list[Any] = []
+    if inline.startswith("["):  # tasks: [a, b]
+        found = [scalar(part) for part in inline.strip("[]").split(",")]
+    elif not inline or inline.startswith("#"):
+        block = []
+        for line in lines[head + 1:]:
+            if re.match(r"(?:---|\.\.\.)\s*$", line) or (line.strip() and not line[0].isspace() and not line.startswith(("-", "#"))):
+                break
+            if line.strip() and not line.strip().startswith("#"):
+                block.append(line)
+        indents = [len(line) - len(line.lstrip()) for line in block]
+        if block and block[0].lstrip().startswith("-"):
+            level = indents[0]
+            items: list[list[str]] = []
+            for line, indent in zip(block, indents):
+                if indent == level and line.lstrip().startswith("-"):
+                    items.append([line])
+                elif items:
+                    items[-1].append(line)
+            for item in items:
+                first = item[0].lstrip()[1:]
+                column = level + 1 + len(first) - len(first.lstrip())  # where the item's own keys start
+                if first.strip().startswith("{"):
+                    found.append(named(pairs(first)))
+                    continue
+                own = [first.strip()] + [line.strip() for line in item[1:] if len(line) - len(line.lstrip()) == column]
+                keys = {k.strip().strip("'\""): v for k, sep, v in (line.partition(":") for line in own)
+                        if sep and re.fullmatch(r"[\w'\" -]+", k.strip()) and (not v or v[0].isspace())}  # fmt: skip
+                found.append(named(keys) if keys else scalar(first))
+        elif block:  # a mapping keyed by task id: its own keys
+            found = [scalar(line.strip().split(":", 1)[0]) for line, indent in zip(block, indents)
+                     if indent == indents[0] and re.match(r"\s*[^\s:#][^:]*:(?:\s|$)", line)]  # fmt: skip
+    return list(dict.fromkeys(i for i in found if isinstance(i, (str, int)) and str(i).strip()))
+
+
 def reset_hints(env: Any) -> list[str]:
     """reset() parameters beyond the standard ones: how this environment picks a task."""
     try:
@@ -1134,8 +1258,55 @@ def reset_hints(env: Any) -> list[str]:
     return [n for n, p in parameters.items() if n not in ("self", "seed", "episode_id", "kwargs") and p.kind is not p.VAR_KEYWORD]
 
 
+async def _listed_tasks(env: Any, picker: str, ids: list[Any], references: Any) -> tuple[list[Example], list[str], str]:
+    """The tasks an openenv.yaml names, each reset through the keyword that picks a task, the ids
+    reset() refused (a task of another mode, a stale entry), and why the list is not used when it
+    is not: reset() refuses as many as it takes, shows the same text for every id, or brings
+    another task back for the same id (it does not follow the keyword)."""
+    listed: list[Example] = []
+    refused: list[str] = []
+    for task_id in ids:
+        try:
+            observation = await _call(env, "reset", **{picker: task_id})
+        except Exception as exc:  # noqa: BLE001 - an id this reset() does not know
+            refused.append(f"{task_id} ({type(exc).__name__})")
+            continue
+        listed.append(Example(str(task_id), observation_text(observation), reference_for({}, references, str(task_id), len(listed)),
+                              {"reset": {picker: task_id}, "task": None, "by_id": True}))  # fmt: skip
+    if len(listed) <= len(refused):
+        return [], refused, f"reset() refused {len(refused)} of them ({', '.join(refused[:4])}{', ...' if len(refused) > 4 else ''})"
+    if len(listed) > 1 and len({_normal(e.prompt) for e in listed}) == 1:
+        return [], refused, "reset() showed the same text for every one"
+    # Does reset() follow the id? The same id again must bring the same task back. Its text may differ in
+    # details drawn per episode (a service name, a date), so "the same" is: closer to this id's first text
+    # than to any other id's. A reset() that draws at random lands on some other task.
+    import difflib
+
+    def alike(a: str, b: str) -> float:
+        return difflib.SequenceMatcher(None, a[:4000], b[:4000], autojunk=False).ratio()
+
+    firsts = [_normal(e.prompt) for e in listed]
+    if len(set(firsts)) < len(firsts):  # two ids, one text: nothing shows that the id decides
+        return [], refused, f"reset() showed the same text for two different `{picker}` values"
+    order = list(reversed(range(len(listed))))  # every id once more, in another order (a reset() that hands tasks out in turn)
+    if len(listed) <= 3:  # with few tasks a random draw repeats itself often: one more round
+        order += list(range(len(listed)))
+    for position in order:
+        try:
+            again = _normal(observation_text(await _call(env, "reset", **listed[position].raw["reset"])))
+        except Exception:  # noqa: BLE001
+            again = ""
+        if again == firsts[position]:
+            continue
+        own = alike(again, firsts[position])
+        others = max((alike(again, text) for i, text in enumerate(firsts) if i != position), default=0.0)
+        if own < 0.5 or own <= others:
+            return [], refused, f"reset() brought another task back for the same `{picker}` (it does not pick its task from it)"
+    return listed, refused, ""
+
+
 async def _examples(scorer: OpenEnvScorer, max_rows: int, references: Any, tasks: list[tuple[str, dict[str, Any]]],
-                    notes: list[str]) -> list[Example]:
+                    notes: list[str], manifest_ids: list[str] | None = None) -> list[Example]:
     env = scorer.environment()
     pool: list[Example] = []
     if tasks:
@@ -1156,6 +1327,19 @@ async def _examples(scorer: OpenEnvScorer, max_rows: int, references: Any, tasks
             _prefer_hidden_answer(pool, notes)
         return pool
     hints = reset_hints(env)
+    picker = next((h for h in hints if h in TASK_ID_PARAMETERS), None)
+    listed, refused, unused = await _listed_tasks(env, picker, manifest_ids[:max_rows], references) if manifest_ids and picker else ([], [], "")
+    shown = f"{', '.join(map(str, (manifest_ids or [])[:6]))}{', ...' if len(manifest_ids or []) > 6 else ''}"
+    if listed:
+        others = [h for h in hints if h != picker]
+        notes.append(f"tasks taken from openenv.yaml: its `tasks:` lists {len(manifest_ids)} ids ({shown}), each passed to reset() "
+                     f"as `{picker}`"
+                     + (f"; reset() refused {', '.join(refused)}, left out" if refused else "")
+                     + (f"; reset() also takes {', '.join(others)}, left at the default" if others else "")
+                     + f"; to audit other tasks or give answers, list them in {TASKS_FILE} next to env.toml")  # fmt: skip
+        return listed
+    if unused:
+        notes.append(f"openenv.yaml lists {len(manifest_ids)} task ids under `tasks:` ({shown}), not used: passed as `{picker}`, {unused}")
     scorer.default_reset = hints  # every row below runs reset() without the keywords that pick a task
     if hints:
         notes.append(f"reset() also takes {', '.join(hints)}: list the tasks to audit in {TASKS_FILE} next to env.toml "
@@ -1261,7 +1445,7 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
     scorer = OpenEnvEpisodeScorer(make_env, action_cls, plan, reward) if episodes else OpenEnvScorer(make_env, action_cls, plan)
     references: Any = json.loads(Path(answers).read_text()) if answers else {}
     tasks = read_tasks(Path(tasks_file) if tasks_file else None)
-    pool = asyncio.run(_examples(scorer, max_rows, references, tasks, notes))
+    pool = asyncio.run(_examples(scorer, max_rows, references, tasks, notes, manifest_tasks(folder)))
     if not pool:
         raise RuntimeError("reset() produced no task text to work with")
     # Tasks that reset() hands out in a cycle come back after one full cycle; random draws need
@@ -1455,7 +1639,7 @@ def describe(path: Path, answers: str | None = None) -> dict[str, Any]:
     folder = path.resolve()
     found = manifest(folder)
     declared = requirements(folder)
-    own = [d for d in declared if re.match(r"openenv(-core)?\s*(\[|[<>=!~;@]|$)", d)]
+    own = declared_openenv(declared)
     exact = next((re.search(r"==\s*([\w.]+)", d) for d in own if d.startswith("openenv") and not d.startswith("openenv-core") and "==" in d), None)
     try:
         latest = pypi_version("openenv")
@@ -1478,6 +1662,7 @@ def describe(path: Path, answers: str | None = None) -> dict[str, Any]:
     info: dict[str, Any] = {
         "id": f"local/{name}", "framework": "openenv", "task": str(folder), "openenv": openenv_pin,
         "app": found.get("app", DEFAULT_APP), "package": "", "version": found.get("version", ""),
+        "openenv_declared": own,
         "declared": (", ".join(own) or "openenv (not declared)")
                     + (f"; pins relaxed to openenv's own: {', '.join(relaxed)}" if relaxed else ""),
         "python": python_for(requires_python), "extra": extra, "source": str(folder), "others": [],
@@ -1485,6 +1670,26 @@ def describe(path: Path, answers: str | None = None) -> dict[str, Any]:
     if answers:
         info["answers"] = str(Path(answers).resolve())
     return info
+
+
+def declared_openenv(declared: list[str]) -> list[str]:
+    """The folder's own requirements on openenv (or `openenv-core`, the earlier distribution)."""
+    return [d for d in declared if re.match(r"openenv(-core)?\s*(\[|[<>=!~;@]|$)", d)]
+
+
+def other_release(declared: list[str], installed: str) -> str:
+    """'' when the openenv release an audit ran under is one the folder's own requirement asks for.
+    Else what it declares and what ran: `init` installs the newest `openenv` unless the folder pins
+    `openenv==X`, so a folder that declares `openenv-core` (the earlier distribution of the same
+    package), a ceiling or a git URL is audited under a release its author did not name."""
+    from falsepass.hub import satisfies
+
+    plain = [d for d in declared if requirement_name(d) == "openenv"]
+    if not declared or not installed or (plain and all(satisfies(installed, d) for d in plain)):
+        return ""
+    return (f"the environment declares {', '.join(f'`{d}`' for d in declared)}; this audit ran under openenv {installed} (set "
+            f"in env.toml when the audit was set up). To audit under its own requirement, write it there (`openenv = "
+            f"\"{declared[0]}\"`) and run the audit again")
 
 
 def requirement_name(requirement: str) -> str:

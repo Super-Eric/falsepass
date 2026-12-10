@@ -234,6 +234,8 @@ def twice(audit_dir: Path, script: str, source: Path | None = None) -> dict:
         stored = audit_dir / "probe-results.json"
         top = json.loads(stored.read_text())["meta"].get("max_reward", 1.0) if stored.is_file() else 1.0
         cases = [m.groups() for line in lines if (m := CASE_LINE.match(line))]
+        if notes := [line for line in lines if line.startswith("note: ")]:  # e.g. a row the audit's adapter had changed
+            result["notes"] = notes[:20]
         if cases:  # a script `falsepass repro` wrote: observed, expected, case
             def wrong(observed: str, expected: str) -> bool:
                 try:
@@ -285,6 +287,7 @@ def describe_twice(result: dict) -> str:
             rows.append(f"{result['raised']} of {result['cases']} cases raised in both runs: read the exception line; it may be the "
                         "script's own setup (a task that did not come back) rather than the reward code, and is not a repro")  # fmt: skip
     rows += [f"  differs: {d}" for d in result["differences"]]
+    rows += result.get("notes", [])
     return "\n".join(rows)
 
 

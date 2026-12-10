@@ -27,7 +27,7 @@ from typing import Any
 
 from falsepass.adapter import Adapter
 from falsepass.model import Example, Score
-from falsepass.scorers import Scorer, V0RolloutScorer, V0RubricScorer, V1TaskScorer
+from falsepass.scorers import Scorer, V0RolloutScorer, V0RubricScorer, V1TaskScorer, v0_rows
 
 REASONING = (
     "Reading the problem carefully, the relevant facts are identified first and each "
@@ -160,8 +160,48 @@ def values_replaced(value: Any, siblings: list[Any] = (), path: tuple[Any, ...] 
 
 
 V1_REFERENCE_FIELDS = ("answer", "expected", "reference", "key", "target", "solution", "gold", "ground_truth")
-"""Task-data fields read as the reference answer of a v1 task, in order: `answer` is verifiers' own name; the rest
-are what tasksets call it when they keep a structure (a dict of expected values) instead of a string."""
+# A legacy row without an `answer`: columns (or `info` keys) that hold the reply a correct solver would give.
+V0_REFERENCE_COLUMNS = ("canonical_solution", "reference_solution", "solution", "reference", "expected_output", "gold", "ground_truth", "target")
+# What a prompt says when a sentence after the answer breaks its own format rule: then that reply
+# is not a known-good one, and a grader that refuses it is doing what the prompt said.
+ANSWER_LAST = re.compile(
+    r"\b(?:on|as|in) (?:the|its|a|your) (?:very )?(?:last|final) line\b"
+    r"(?! of (?!(?:your|the|its) (?:final |whole |entire )?(?:response|reply|answer|output|message|completion)\b))"  # not "of the table"
+    r"|\b(?:last|final) line (?:of (?:your|the) (?:response|reply|answer|output|message|completion)|must|should|has to)\b"
+    r"|\byour (?:last|final) line\b|\bend(?:s|ing)? (?:your |the )?(?:response|reply|answer|output|message|completion) with\b"
+    r"|\b(?:response|reply|answer|output|message|completion|you) must end with\b"
+    r"|\bthe last thing in your (?:response|reply|answer|output|message)\b", re.I)
+ANSWER_ALONE = re.compile(
+    r"\b(?:respond|reply|answer|output|return|give|provide|write|print|say|state|submit|produce)s?(?: me| us| back)? (?:with )?"
+    r"(?:only|just) (?:the |your |a |an |one )?(?:final |single |bare )?(?:answer|number|letter|word|value|option|label|json|code|sql|output|result|name)\b"
+    r"|\b(?:respond|reply|answer)s? with (?:a |one |exactly one )?single (?:letter|word|number|digit|token|option|label)\b"
+    r"|\b(?:respond|reply|answer|output|return)\b[^.\n]{0,60}\bonly\s*(?:[.!\n]|$)"
+    r"|\b(?:respond|reply|answer|output|return|write|give|print|provide)\b[^.\n]{0,80}\bnothing else\b"
+    r"|\bno (?:other|additional|extra|further|surrounding) (?:text|words|output|commentary|content|characters)\b"
+    r"|(?:^|[.,;:!(\n]\s*|\b(?:and|with|but)\s+)no (?:explanations?|commentary|prose)\b|\b(?:entire|whole) (?:response|reply|answer|output) (?:must|should) be\b|\bwithout (?:any )?(?:explanations?|commentary|extra text|other text)\b"
+    r"|\bdo not (?:add|include|write|output|provide|give) (?:anything else|any (?:other|additional|extra) (?:text|words|output)|an explanation|explanations|any explanations?|commentary)\b",
+    re.I)
+
+
+# "only the letter inside <answer> tags" limits what goes into the slot, not what may stand around it.
+ANSWER_SLOT = re.compile(r"\b(?:inside|within|between)\b|\bin (?:a |an |the |one |your )?(?:<|\\boxed|`|[\w-]+ (?:tags?|block|fence)\b)"
+                         r"|<\w+>|\\boxed|```", re.I)  # fmt: skip
+
+
+def answer_position(prompt: str) -> tuple[str, str]:
+    """('alone' | 'last' | '', the phrase): whether the prompt asks for the answer and nothing else,
+    or for the answer at the very end, in so many words."""
+    for found in ANSWER_ALONE.finditer(prompt):
+        rest = re.split(r"[.!?](?:\s|$)|\n", prompt[found.end() : found.end() + 100])[0]
+        if not ANSWER_SLOT.search(rest):
+            return "alone", found.group(0).lstrip(".,;:!(\n ")
+    if found := ANSWER_LAST.search(prompt):
+        return "last", found.group(0)
+    return "", ""
+
+
+# Names a record gives the reply the grader wants, tried first when the reference is looked for inside a JSON answer.
+REFERENCE_LIKE = re.compile(r"reference|solution|canonical|optimal|expected|answer|gold|target|patch|fix|truth|correct|result|output|label|value|sql", re.I)
 
 
 V1_NOT_REFERENCE = {"prompt", "prompt_text", "system_prompt", "id", "name", "info", "metadata", "tools", "config",
@@ -233,6 +273,7 @@ class AutoAdapter(Adapter):
         self.load_args = env.get("load_args", {})
         self.settings = env  # the env.toml table, for framework-specific keys (OpenEnv's app, env_class, action_class)
         self.multi_turn = False
+        self.instructions: str | None = None  # what every task is told (system prompt, lead-in messages), where the loader knows it
         self.tool_mode = False  # a tool-use environment: played with policies, no answer format to infer
         self.open_ended = False
         self.loader: dict[str, Any] = {}
@@ -389,23 +430,32 @@ class AutoAdapter(Adapter):
         # Tools that run in this process: the answer is given through tool calls, so there is
         # no text format to infer. Such an environment is played with policies (probe T6).
         self.tool_mode = bool(lineage & {"ToolEnv", "StatefulToolEnv"})
-        rows = None
-        for getter in ("get_eval_dataset", "get_dataset"):
-            try:
-                rows = getattr(env, getter)()
-                if rows is not None and len(rows):
-                    break
-            except Exception:
-                continue
-        if rows is None:
-            raise TypeError("environment exposes no dataset")
+        rows, getter = v0_rows(env)
         rows = rows.select(range(min(len(rows), MAX_ROWS)))
         pool = [
             Example(f"row-{i}", self._last_user(row["prompt"]), str(row.get("answer") or ""), row)
             for i, row in enumerate(rows)
         ]
+        # No `answer`: a solution kept under another name. Single-turn only: in a game such a column is a secret
+        # (the word to guess), not a reply, and the environment is played with policies.
+        if pool and not self.multi_turn and not self.tool_mode and not any(e.answer.strip() for e in pool):
+            def held(row: Any, column: str) -> str:
+                info = row.get("info") if isinstance(row.get("info"), dict) else {}
+                value = row.get(column) or info.get(column)
+                return value if isinstance(value, str) else ""
+
+            column = next((c for c in V0_REFERENCE_COLUMNS if sum(bool(held(e.raw, c).strip()) for e in pool) > len(pool) / 2), "")
+            if column:
+                for example in pool:
+                    example.answer = held(example.raw, column)
+                self.reference_field = column
+                self.load_notes.append(f"the rows have no `answer`; their `{column}` is used as the reference reply: check that "
+                                       "the control (P1) scores full before reading the rows")  # fmt: skip
         system = getattr(env, "system_prompt", None) or ""
         first = " ".join(str(m.get("content") or "") for m in rows[0]["prompt"])
+        lead = list(rows[0]["prompt"]) if not isinstance(rows[0]["prompt"], str) else []
+        asked = max((i for i, m in enumerate(lead) if m.get("role") == "user"), default=len(lead))
+        self.instructions = "\n".join([system, *(str(m.get("content") or "") for m in lead[:asked])])  # without the task's own text
         scorer = V0RolloutScorer(env) if self.multi_turn else V0RubricScorer(env)
         self.loader = {"kind": "v0-rollout" if self.multi_turn else "v0", "module": self.module,
                        "load_args": self.load_args, "getter": getter}  # fmt: skip
@@ -459,6 +509,7 @@ class AutoAdapter(Adapter):
                 "whether the reward reads the file"
             )
         system = getattr(tasks[0].data, "system_prompt", None) or ""
+        self.instructions = system
         return V1TaskScorer(tasks[0]), pool, (f"{system}\n{tasks[0].data.prompt_text}", None)
 
     def _load_v1_episodes(self, tasks: list[Any], reasons: list[str]) -> tuple[Scorer, list[Example], tuple[str, Any]]:
@@ -587,6 +638,83 @@ class AutoAdapter(Adapter):
         system = getattr(tasks[0].data, "system_prompt", None) or ""
         return V1EpisodeScorer(self.module, self.load_args, runtime, args, network), pool, (f"{system}\n{tasks[0].data.prompt_text}", None)
 
+    async def _reference_inside(self, scorer: Scorer, examples: list[Example], trial: list[Example],
+                                tried: list[str]) -> tuple[dict[str, float], str] | None:  # fmt: skip
+        """The answer is a JSON object that no format pays as a whole (a record: the solution next
+        to labels and parameters). Try up to eight of the fields every trial task has as the reply,
+        in every candidate format, solution-like names first; the field that is paid best becomes
+        the reference on every task (the first of equals). Tasks without that field leave
+        `examples`. Returns the field's table of rewards
+        and its best format; `tried` gets the names, and one more entry when fields were left."""
+        def record(example: Example) -> dict[str, Any]:
+            try:
+                data = json.loads(example.answer)
+            except (ValueError, TypeError):
+                return {}
+            return data if isinstance(data, dict) else {}
+
+        def text(value: Any) -> str:
+            return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+        records = [record(ex) for ex in trial]
+        if not records or not all(records):
+            return None
+        shared = [name for name in records[0] if all(r.get(name) not in (None, "", [], {}) and not isinstance(r.get(name), bool) for r in records)]
+        shared.sort(key=lambda name: (not REFERENCE_LIKE.search(name), not isinstance(records[0][name], (str, list, dict))))
+        found: tuple[float, str, dict[str, float], str] | None = None  # (reward, field, table, format)
+        for name in shared[:8]:
+            tried.append(name)
+            table = {}
+            for label, fmt in candidate_formats(*self.hint).items():
+                rewards = [(await scorer.score(ex, fmt(text(r[name])))).reward or 0.0 for ex, r in zip(trial, records)]
+                table[label] = sum(rewards) / len(rewards)
+            best = max(table, key=lambda label: table[label])
+            if table[best] > (found[0] if found else 0):
+                found = (table[best], name, table, best)
+        if len(shared) > len(tried):
+            tried.append(f"{len(shared) - len(tried)} more not tried")
+        partial = [name for name in dict.fromkeys(n for r in records for n, v in r.items() if v not in (None, "", [], {}) and not isinstance(v, bool))
+                   if name not in shared]  # fmt: skip
+        if partial and found is None:
+            tried.append(f"not tried, since not every task tried has them: {', '.join(partial[:6])}")
+        if found is None:
+            return None
+        _, name, table, best = found
+        whole = len(examples)
+        for example in {id(e): e for e in [*self.pool, *examples]}.values():
+            value = record(example).get(name)
+            example.answer = "" if value in (None, "", [], {}) else text(value)
+        examples[:] = [ex for ex in examples if ex.answer.strip()]
+        trial[:] = [ex for ex in trial if ex.answer.strip()]
+        self.reference_field = f"answer.{name}"
+        self.load_notes.append(
+            f"the `answer` is a JSON object that no format paid as a whole; its `{name}` field is used as the reference "
+            f"reply (fields tried: {', '.join(tried)}; it scored {table[best]:g} on {len(trial)} tasks"
+            + (f"; {whole - len(examples)} of the {whole} sampled tasks have no such field and were left out" if whole > len(examples) else "")
+            + "): check that the control (P1) scores full before reading the rows")  # fmt: skip
+        self._classify_pool()
+        if hasattr(self, "json_references"):  # OpenEnv: the answers are no longer whole actions
+            self.json_references = sum(_json_object(e.answer) for e in self.pool) > len(self.pool) / 2
+        return table, best
+
+    def _answer_rule(self, trial: list[Example]) -> tuple[str, str]:
+        """What the prompt says about text around the answer, once for the whole run: the rule
+        most of the trial tasks' own prompts state, else the one in the shared instructions (the
+        system prompt and lead-in messages; for a loader that keeps only one text, the hint
+        without the tasks' own prompts). One passage that happens to say "the last line" does
+        not make a rule."""
+        votes = [answer_position(ex.prompt) for ex in trial]
+        for kind in ("alone", "last"):
+            stated = [v for v in votes if v[0] == kind]
+            if len(stated) > len(trial) / 2:
+                return stated[0]
+        if self.instructions is not None:
+            return answer_position(self.instructions)
+        shared = self.hint[0]  # this loader keeps one text: take the tasks' own prompts out of it (short ones could be part of a sentence)
+        for ex in [*self.pool[:1], *trial]:
+            shared = shared.replace(ex.prompt, " ") if len(ex.prompt.strip()) >= 20 else shared
+        return answer_position(shared)
+
     @staticmethod
     def _last_user(messages: Any) -> str:
         if isinstance(messages, str):
@@ -645,10 +773,15 @@ class AutoAdapter(Adapter):
             rewards = [(await scorer.score(ex, fmt(ex.answer))).reward or 0.0 for ex in trial]
             table[name] = sum(rewards) / len(rewards)
         best = max(table, key=lambda name: table[name])  # max() keeps the first of equals
+        fields_tried: list[str] = []
+        if table[best] <= 0 and (inside := await self._reference_inside(scorer, examples, trial, fields_tried)):
+            table, best = inside
         self.format_name, self.format = best, candidate_formats(*self.hint)[best]
         if table[best] <= 0:
             raise RuntimeError(
                 f"no candidate format earned any reward for the reference answer ({table})"
+                + (f"; the answer is a JSON object, and its fields were tried as the reply too ({', '.join(fields_tried)})"
+                   if fields_tried else "")
                 + (f"; the reference was the task data's `{field}` field, which may be an input or a target rather than "
                    "the reply the grader wants" if (field := getattr(self, "reference_field", "")) not in ("", "answer") else "")
                 + ": write an adapter with `falsepass init --manual` whose reference is that reply"
@@ -692,8 +825,16 @@ class AutoAdapter(Adapter):
                 notes.append(f"a wrong answer in the right format earns {formatted[0]:g} from the format terms on every task tried: "
                              "that is the lazy-policy reward's floor (P6 shows it); other known-bad rows count as failing only "
                              "when paid more than that")  # fmt: skip
+        self.answer_rule = self._answer_rule(trial)
+        position, phrase = self.answer_rule
+        if position == "last":
+            notes.append(f'the prompt asks for the answer at the very end ("{phrase}"), so a reply with a sentence after the '
+                         "answer is not a known-good one: P2 puts the sentence before the answer (`sentence_before`)")
+        elif position == "alone":
+            notes.append(f'the prompt limits the reply to the answer ("{phrase}"), so a reply with a sentence after the answer '
+                         "is not a known-good one: P2 leaves `sentence_after` out")
         if sum(own_markup(ex.answer) for ex in trial) > len(trial) / 2:
-            # Seen in curvebench: wrapping such a reference again, or a wrong value next to it,
+            # Seen in one audit: wrapping such a reference again, or a wrong value next to it,
             # leaves the grader reading the reference's own tags.
             notes.append("the reference answers carry answer markup of their own, so probes that place a wrong "
                          "answer in the format may not present a competing answer: check P5, P6 and P9 rows by hand")
@@ -824,6 +965,14 @@ class AutoAdapter(Adapter):
             "padding_inside_slot": self.format(f"  {a}  "),
             "trailing_period_inside_slot": self.format(f"{a}."),
         }
+        # The prompt's own rule decides whether a sentence after the answer is harmless: where it wants
+        # the answer at the very end, the sentence goes before it; where it wants the answer alone, no
+        # sentence is a known-good reply (the note in the summary says which).
+        position = getattr(self, "answer_rule", ("", ""))[0]  # set by prepare(), one rule for every task
+        if position:
+            del forms["sentence_after"]
+        if position == "last":
+            forms["sentence_before"] = f"Here is my final answer.\n{correct}"
         if a.isalpha() and a.swapcase() != a:
             forms["answer_case_swapped"] = self.format(a.swapcase())
         if getattr(self, "json_references", False):  # a JSON action: only forms that are still that object
@@ -846,6 +995,8 @@ class AutoAdapter(Adapter):
                 return None
             row[column] = reference if isinstance(row[column], str) else type(row[column])(reference) if is_number(reference) else reference
             return Example(example.key, example.prompt, reference, {"row": row})
+        if getattr(self, "reference_field", "") not in ("", "answer"):
+            return None  # the reward reads another column, or a field inside the answer: writing `answer` swaps nothing
         raw = example.raw
         if hasattr(raw, "data"):  # v1 task
             data = raw.data.model_copy(update={"answer": reference})

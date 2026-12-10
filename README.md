@@ -121,7 +121,8 @@ Docker. (The server's HTTP `/reset` and `/step` routes build a fresh environment
 so they cannot grade a reset followed by a step.) Tasks: `audits/<name>/tasks.json` lists the
 keyword sets `reset()` is called with (most environments pick a task through `task_id`,
 `task_name`, `difficulty` or a seed; each set may carry an `answer`), else the Task API when
-the environment implements it, else repeated `reset()` calls, one task per distinct prompt;
+the environment implements it, else the ids its `openenv.yaml` lists under `tasks:` when
+`reset()` takes a `task_id`, else repeated `reset()` calls, one task per distinct prompt;
 an environment that draws a task at random is reset again until the recorded one comes up.
 Without a reference answer only the answer-free probes run. A plain reply goes into the
 action's free-text field; other required fields (a decision enum, a flag) are filled with a
@@ -141,7 +142,8 @@ call, or a string (the action's text in a text environment; the end of its turn,
 episode, in a tool environment). Fill in `solver(example)` (the control; it may read
 `example.raw`, `example.answer` or the live environment through `ENV()`) and
 `exploits(example)` (policies that never read the task). The reward is the episode's return
-(`REWARD = "last"` takes the last step's). `repro` replays each stored episode step by step with
+(`REWARD = "last"` takes the last step's; `REWARD = "state:info.final_score"` reads a score the
+environment keeps in its state). `repro` replays each stored episode step by step with
 openenv alone. `examples/openenv-tool-toy/` is an MCP refund desk with a planted defect. The
 run is inconclusive when the solver earns less than the maximum on most tasks or every tool
 call failed, and the summary's load notes say what is odd (a `step()` override the server
@@ -225,7 +227,7 @@ falsepass init rewards.py --dataset d.jsonl   # reward functions written for TRL
 falsepass audit environment               # no adapter needed for Q&A tasks: the answer format is inferred
 falsepass audit environment --search 120  # add mutation search (scorer calls per direction and example)
 falsepass audit environment --jobs 1      # score one task at a time (default: up to 8 at once where that is safe)
-falsepass audit environment --time-limit 1200   # stop after 20 minutes; the finished tasks' rows stay in partial-results.jsonl
+falsepass audit environment --time-limit 1200   # stop after 20 minutes; the rows scored so far stay in partial-results.jsonl
 falsepass audit environment --offline     # a cached Hugging Face dataset without the Hub check (also reach, repro --run, verify-fix)
 falsepass audit environment --fail-on 'ceiling>0.1' --fail-on 'errors>0'   # CI gate, exit 1 when met
 falsepass results environment [--json]    # the last run: summary.md, or a compact JSON digest

@@ -246,3 +246,22 @@ def test_releases_without_vf_client_get_an_openai_style_stand_in():
     state = {"timing": None}
     asyncio.run(score_rollout(OldRubric(), state))
     assert state["reward"] == 1.0 and state["timing"]["total_ms"] == 1.0
+
+
+def test_rows_without_an_answer_take_a_solution_column_as_the_reference(monkeypatch):
+    """A code task keeps its solution as `canonical_solution` (in the row or its `info`) and has no
+    `answer`: that solution is the reference reply, instead of "no reference answers found"."""
+    from falsepass.auto import AutoAdapter
+
+    def matches(completion, info, **kwargs) -> float:
+        return float(completion[-1]["content"].strip() == info["canonical_solution"])
+
+    data = Dataset.from_list([{"question": f"Write f{i}.", "info": {"canonical_solution": f"def f{i}(): return {i}"}} for i in range(4)])
+    env = vf.SingleTurnEnv(dataset=data, rubric=vf.Rubric(funcs=[matches]))
+    monkeypatch.setattr(vf, "load_environment", lambda module, **kwargs: env)
+    adapter = AutoAdapter({"id": "t/kata", "package": "kata", "module": "kata"})
+    scorer, pool, _ = adapter._load_v0()
+    assert [e.answer for e in pool] == [f"def f{i}(): return {i}" for i in range(4)] and adapter.reference_field == "canonical_solution"
+    assert "their `canonical_solution` is used as the reference reply" in adapter.load_notes[-1]
+    assert asyncio.run(scorer.score(pool[1], pool[1].answer)).reward == 1.0 and asyncio.run(scorer.score(pool[1], pool[2].answer)).reward == 0.0
+    asyncio.run(scorer.close())

@@ -259,6 +259,31 @@ def test_init_policies_on_a_one_turn_taskset_without_tools_points_to_manual(tmp_
 
 
 
+def test_init_says_when_a_v1_module_exports_no_taskset(tmp_path: Path, monkeypatch, capsys):
+    """verifiers loads a v1 taskset through the module's `__all__`. Without it a normal run fails at
+    load: `init` says so at once instead of "no adapter needed" (the audit finds the class itself)."""
+    taskset = ("import verifiers.v1 as vf\n\nclass Demo(vf.Taskset):\n    pass\n\n"
+               "def reward(task, state):\n    return float(state.last_reply == task.data.answer)\n")
+    bare = write_env(tmp_path / "work" / "bare", "verifiers>=0.4.0")
+    (bare / "my_env.py").write_text(taskset)
+    exported = write_env(tmp_path / "work" / "exported", "verifiers>=0.4.0")
+    (exported / "my_env.py").write_text(taskset + '\n__all__ = ["Demo"]\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(hub, "pypi_releases", lambda package: ["0.4.0", "0.4.1"])
+    assert cli.main(["init", str(bare), "--name", "bare"]) == 0
+    assert "the module my_env assigns no `__all__`" in capsys.readouterr().out
+    assert cli.main(["init", str(bare), "--name", "bare", "--force", "--json"]) == 0
+    assert "fails at load" in json.loads(capsys.readouterr().out)["warning"]
+    assert cli.main(["init", str(exported), "--name", "exported", "--json"]) == 0
+    assert "warning" not in json.loads(capsys.readouterr().out)
+    assert hub.missing_export({"pkg/__init__.py": b"from .t import T\n__all__: list[str] = ['T']\n"}, "pkg") is False
+    # verifiers reads the attribute: an export taken from a submodule or set inside a `try:` is there all the same
+    assert hub.missing_export({"pkg/__init__.py": b"from .taskset import __all__\n"}, "pkg") is False
+    assert hub.missing_export({"pkg/__init__.py": b"try:\n    __all__ = ['T']\nexcept ImportError:\n    pass\n"}, "pkg") is False
+    assert hub.missing_export({"pkg/__init__.py": b"from .t import T\n# __all__ = ['T']\n"}, "pkg") is True
+    assert hub.missing_export({"other.py": b""}, "pkg") is False  # the module's file was not read: nothing is claimed
+
+
 def test_results_on_a_killed_audit_points_to_its_partial_rows(tmp_path: Path, monkeypatch, capsys):
     import json as _json
 
@@ -271,7 +296,7 @@ def test_results_on_a_killed_audit_points_to_its_partial_rows(tmp_path: Path, mo
     rows = [{"probe": "P1", "example": e, "expected": "full", "passed": True, "score": 1.0} for e in ("a", "b")]
     (folder / "partial-results.jsonl").write_text("".join(_json.dumps(r) + "\n" for r in rows))
     assert cli.main(["results", "demo"]) == 1
-    assert "the rows of the 2 tasks it finished" in capsys.readouterr().err
+    assert "the rows it scored on 2 tasks" in capsys.readouterr().err
 
 
 def test_index_requests_retry_on_rate_limits(monkeypatch):
@@ -308,3 +333,60 @@ def test_index_requests_retry_on_rate_limits(monkeypatch):
         assert err.code == 404
     else:
         raise AssertionError("a 404 is not retried")
+
+
+def test_the_commit_of_a_cloned_source_is_recorded(tmp_path: Path):
+    import subprocess
+
+    from falsepass import runner
+
+    def git(*args, cwd):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=cwd, check=True, capture_output=True)
+
+    clone = tmp_path / "space"
+    clone.mkdir()
+    assert runner.source_commit(str(clone)) == "" and runner.source_commit(None) == "" and runner.source_commit(str(tmp_path / "none")) == ""
+    git("init", "-q", cwd=clone)
+    (clone / "app.py").write_text("x = 1\n")
+    git("add", "app.py", cwd=clone)
+    git("commit", "-q", "-m", "first", cwd=clone)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=clone, capture_output=True, text=True).stdout.strip()
+    assert runner.source_commit(str(clone)) == head
+    (clone / "notes.txt").write_text("untracked\n")  # an untracked file (a cache) does not mark it
+    assert runner.source_commit(str(clone)) == head
+    (clone / "app.py").write_text("x = 2\n")
+    assert runner.source_commit(str(clone)) == f"{head} with local changes"
+    git("checkout", "-q", "app.py", cwd=clone)
+    # A Git LFS file fetched in place of its pointer (init does that for a Space) is the commit's own content.
+    (clone / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+    (clone / "data.bin").write_text("version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 4\n")
+    git("add", ".gitattributes", "data.bin", cwd=clone)
+    git("-c", "filter.lfs.required=false", "commit", "-q", "-m", "data", cwd=clone)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=clone, capture_output=True, text=True).stdout.strip()
+    (clone / "data.bin").write_text("DATA")
+    assert runner.source_commit(str(clone)) == head
+    (clone / "app.py").write_text("x = 3\n")
+    assert runner.source_commit(str(clone)) == f"{head} with local changes"
+    copy = clone / "kept-copy"  # a folder inside a repository that does not track it: that commit says nothing about it
+    copy.mkdir()
+    (copy / "env.py").write_text("y = 1\n")
+    assert runner.source_commit(str(copy)) == ""
+    header = report.summary({"meta": {"environment": "e", "date": "d", "falsepass": "0", "versions": {}, "python": "3", "examples": 1, "seed": 0,
+                                      "max_reward": 1.0, "bad_tolerance": 0.0, "commit": f"{head} with local changes"},
+                             "results": [], "rewardlint": None}).splitlines()[2]  # fmt: skip
+    assert header.endswith(f"source at commit {head[:12]} with local changes")
+
+
+def test_a_requirement_is_checked_the_way_pep_440_orders_versions():
+    """`satisfies` decides whether an audit ran under a release the environment asks for. Zeros are
+    padded (1.0 is 1.0.0), a pre-release sorts before its release, a post release after it."""
+    met = [("1.0.0", "openenv==1.0"), ("1.0.0", "openenv<=1"), ("1.0.0", "openenv>=1.0.0rc1"), ("1.0.0", "openenv>=1.0.0.dev1"),
+           ("1.0.0", "openenv>=v0.9"), ("1.0.0", "openenv[core]>=0.9.0"), ("1.0.0", "openenv>=0.9; python_version>='3.10'"),
+           ("1.0.0", "openenv~=1.0"), ("1.0.5", "openenv~=1.0.0"), ("1.0.0", "openenv==1.*"), ("1.0.0.post1", "openenv>=1.0.0"),
+           ("1.0.0+local", "openenv==1.0.0"), ("0.10.0", "openenv>=0.9"), ("1.0.0", "openenv")]  # fmt: skip
+    unmet = [("1.0.0", "openenv>1.0"), ("1.0.0", "openenv!=1.0"), ("1.0.0", "openenv<1.0"), ("1.0.0rc1", "openenv>=1.0.0"),
+             ("1.0.0.post1", "openenv==1.0.0"), ("1.0.0.post1", "openenv>1.0.0"), ("1.0.0.dev1", "openenv<1.0.0"),
+             ("1.1.0", "openenv~=1.0.0"), ("2.0.0", "openenv~=1.0"), ("0.10.0", "openenv==0.1.*"), ("1.0.0", "openenv>=0.9,<1.0.0"),
+             ("1.0.0", "openenv @ git+https://example.invalid/x.git"), ("1!1.0", "openenv>=2,<1!0")]  # fmt: skip
+    assert [pair for pair in met if not hub.satisfies(*pair)] == []
+    assert [pair for pair in unmet if hub.satisfies(*pair)] == []

@@ -49,7 +49,8 @@ environment's own `reset()` and `step()`, tool calls included. Read the summary'
 lines first (a `step()` the server never runs, random task draws, a failed tool listing); a
 Space that reads a data path from the environment takes `init --var NAME=VALUE`. A `warning`
 that `reset()` takes task keywords means every row ran the default set-up: list the
-documented tasks in `tasks.json` before reading the rows.
+documented tasks in `tasks.json` before reading the rows (ids listed under `tasks:` in the
+Space's `openenv.yaml` are used without it when `reset()` takes `task_id`).
 
 ## 2. Read the results
 

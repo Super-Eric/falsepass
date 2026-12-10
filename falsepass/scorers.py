@@ -23,6 +23,20 @@ class Scorer(Protocol):
     async def close(self) -> None: ...
 
 
+def v0_rows(env: Any) -> tuple[Any, str]:
+    """The rows a legacy (v0) environment is evaluated on, and the getter they came from: the
+    evaluation split when there is one, else the training split. Automatic mode and the adapter
+    skeletons both use this, so a hand-written adapter audits the tasks automatic mode did."""
+    for getter in ("get_eval_dataset", "get_dataset"):
+        try:
+            rows = getattr(env, getter)()
+        except Exception:
+            continue
+        if rows is not None and len(rows):
+            return rows, getter
+    raise TypeError("environment exposes no dataset")
+
+
 def as_messages(completion: Completion) -> list[dict[str, Any]]:
     if isinstance(completion, str):
         return [{"role": "assistant", "content": completion}]

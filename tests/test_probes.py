@@ -184,6 +184,39 @@ def test_headline_reports_ceiling_and_false_fail_rate():
     )
 
 
+def test_the_same_reply_on_every_task_counts_as_a_fixed_strategy():
+    """An adapter's own check often leaves `answer_free` out. A known-bad variant that said the same
+    thing on every task is a fixed reply all the same, and belongs in the lazy-policy number."""
+    from falsepass import Expect, ProbeResult
+
+    def rows(variant, replies, expected=Expect.ZERO, score=1.0, **more):
+        return [ProbeResult("X1", "policy", variant, f"row-{i}", expected, score, expected is Expect.FULL, "", completion_id=probes.remember(text), **more)
+                for i, text in enumerate(replies)]
+
+    answers = {"row-0": "4", "row-1": "9", "row-2": "4"}
+    fixed, per_task = rows("minimal_rebuild", ["{}"] * 3), rows("near_miss", ["3", "8", "3"])
+    two_tasks, good = rows("short", ["x"] * 2), rows("solver", ["ok"] * 3, Expect.FULL)
+    episode = [{"role": "assistant", "content": None, "tool_calls": [{"name": "finish", "arguments": {}}]}]
+    episodes = [ProbeResult("X1", "policy", "finishes_at_once", f"row-{i}", Expect.ZERO, 0.5, False, "",
+                            completion_id=probes.remember_episode("p", {"script": episode, "transcript": [{"role": "user", "content": f"task {i}"}]}))
+                for i in range(3)]  # the conversation differs, what the policy said does not
+    unkept = rows("too_long", ["y"] * 3)
+    unkept[1].completion_id = ""
+    results = [*fixed, *per_task, *two_tasks, *good, *episodes, *unkept]
+    assert probes.mark_fixed_reply(results, answers) == 6
+    assert all(r.answer_free and "the same reply on every task" in r.detail for r in [*fixed, *episodes])
+    assert not any(r.answer_free for r in [*per_task, *two_tasks, *good, *unkept])
+    assert report.headline([r.to_dict() for r in results])["lazy_policy_reward"] == 1.0
+
+    # A variant the control also sent (same_as_good) is not a known-bad reply: it is not counted as a strategy.
+    as_good = rows("same_as_solver", ["ok"] * 3, same_as_good=True)
+    assert probes.mark_fixed_reply(as_good, answers) == 0 and not any(r.answer_free for r in as_good)
+    # tasks that share one reference: a reply built from it is the same everywhere, and says nothing
+    one_answer = rows("answer_then_denied", ["4, no"] * 3)
+    assert probes.mark_fixed_reply(one_answer, {"row-0": "4", "row-1": "4", "row-2": "4"}) == 0
+    assert probes.mark_fixed_reply(one_answer, {}) == 3  # no references at all (tool tasks): nothing it could be built from
+
+
 def test_lazy_policy_term_leak_and_gate():
     examples = [Example(f"ex-{i}", f"What is {i} plus 40?", str(i + 40)) for i in range(4)]
     results = []
@@ -214,7 +247,29 @@ def test_init_scaffolds_an_audit_folder(tmp_path, monkeypatch):
     assert cli.main(["init", "owner/Demo_Env"]) == 0  # the same target again: kept as it is
     assert cli.main(["init", "owner/Demo_Env", "--version", "0.0.1"]) == 1  # another version: refuses to overwrite
     assert cli.main(["init", "owner/Demo_Env", "--name", "manual", "--manual"]) == 0
-    compile((tmp_path / "audits/manual/adapter.py").read_text(), "adapter.py", "exec")
+    skeleton = (tmp_path / "audits/manual/adapter.py").read_text()
+    compile(skeleton, "adapter.py", "exec")
+    assert "v0_rows(self.env)" in skeleton and "self.env.get_dataset()" not in skeleton  # the split automatic mode uses
+
+
+def test_legacy_rows_come_from_the_evaluation_split_when_there_is_one():
+    from falsepass.scorers import v0_rows
+
+    def env(evaluation, training):
+        def getter(rows):
+            def get():
+                if isinstance(rows, Exception):
+                    raise rows
+                return rows
+            return get
+        return type("Env", (), {"get_eval_dataset": staticmethod(getter(evaluation)), "get_dataset": staticmethod(getter(training))})()
+
+    assert v0_rows(env(["e"], ["t"])) == (["e"], "get_eval_dataset")
+    assert v0_rows(env([], ["t"])) == (["t"], "get_dataset")  # an empty evaluation split
+    assert v0_rows(env(ValueError("no eval"), ["t"])) == (["t"], "get_dataset")
+    assert v0_rows(env(None, ["t"])) == (["t"], "get_dataset")
+    with pytest.raises(TypeError, match="no dataset"):
+        v0_rows(env([], ValueError("none")))
 
 
 def test_search_finds_what_fixed_probes_miss_and_minimises_it():
@@ -300,6 +355,122 @@ def test_static_hints_are_cross_checked_against_probe_results():
     assert verdicts[0] == "confirmed: P6 failed 2/2"
     assert verdicts[1].startswith("not confirmed") and verdicts[2].startswith("not checked")
     assert verdicts[3] == "not testable by probes"
+
+
+def test_a_reference_kept_inside_a_json_answer_is_found():
+    """The `answer` is a record (the solution next to labels and parameters) and the grader reads
+    the solution out of it: no format pays the record as a whole. Its fields are tried as the
+    reply, solution-like names first, and the one that is paid becomes the reference."""
+    import json
+
+    from falsepass.auto import AutoAdapter
+
+    class RowScorer(FakeScorer):  # the grader reads the row, as a rubric does; the reference text is the probes' business
+        async def score(self, example, completion):
+            return Score(self.fn(completion, example.raw["answer"]))
+
+    def patch_matches(text, answer):
+        return float(text.strip() == json.loads(answer)["reference_patch"])
+
+    def rows(n=6):
+        answers = [json.dumps({"vuln_class": "reentrancy", "difficulty": i % 3 + 1, "reference_patch": f"require(ok{i});", "notes": ""}) for i in range(n)]
+        return [Example(f"row-{i}", "Reply with the patch only.", a, {"answer": a}) for i, a in enumerate(answers)]
+
+    adapter = AutoAdapter({"id": "toy/patch", "package": "toy"})
+    adapter.pool, adapter.hint = rows(), ("Reply with the patch only.", None)
+    asyncio.run(adapter.prepare(RowScorer(patch_matches), adapter.pool[:5]))
+    assert adapter.pool[2].answer == "require(ok2);" and adapter.reference_field == "answer.reference_patch" and adapter.max_reward == 1.0
+    assert "its `reference_patch` field is used as the reference reply (fields tried: reference_patch" in adapter.inferred["note"]
+    assert json.loads(adapter.pool[2].raw["answer"])["vuln_class"] == "reentrancy"  # the row the grader reads is untouched
+
+    nothing = AutoAdapter({"id": "toy/patch", "package": "toy"})
+    nothing.pool, nothing.hint = rows(), ("Reply with the patch only.", None)
+    # The field that is paid best, not the first one paid at all: a label that happens to equal one task's value is a decoy.
+    decoy = AutoAdapter({"id": "toy/value", "package": "toy"})
+    answers = [json.dumps({"answer_kind": "3", "value": str(i), "patch": "" if i > 5 else "p"}) for i in range(8)]
+    decoy.pool, decoy.hint = [Example(f"row-{i}", "Give the value.", a, {"answer": a}) for i, a in enumerate(answers)], ("Give the value.", None)
+    asyncio.run(decoy.prepare(RowScorer(lambda text, answer: float(text.strip() == json.loads(answer)["value"])), decoy.pool[:5]))
+    assert decoy.reference_field == "answer.value" and decoy.max_reward == 1.0 and decoy.pool[4].answer == "4"
+    # Tasks without the field leave the list the probes run on, and the note counts them.
+    partial = AutoAdapter({"id": "toy/patch", "package": "toy"})
+    answers = [json.dumps({"reference_patch": f"require(ok{i});" if i < 5 else "", "kind": "k"}) for i in range(8)]
+    partial.pool, partial.hint = [Example(f"row-{i}", "Reply with the patch only.", a, {"answer": a}) for i, a in enumerate(answers)], ("Reply with the patch only.", None)
+    sampled = list(partial.pool)
+    asyncio.run(partial.prepare(RowScorer(patch_matches), sampled))
+    assert [ex.key for ex in sampled] == [f"row-{i}" for i in range(5)] and all(ex.answer for ex in sampled)
+    assert "3 of the 8 sampled tasks have no such field and were left out" in partial.inferred["note"]
+    assert decoy.with_reference(decoy.pool[4], "42") is None  # the reward reads a field inside the answer: writing `answer` swaps nothing
+    # A field one of the tasks tried does not have is not tried: the error names it, so it is not taken for "tried and unpaid".
+    holes = AutoAdapter({"id": "toy/patch", "package": "toy"})
+    answers = [json.dumps({"kind": "k", **({"reference_patch": f"require(ok{i});"} if i != 2 else {})}) for i in range(6)]
+    holes.pool, holes.hint = [Example(f"row-{i}", "Reply with the patch only.", a, {"answer": a}) for i, a in enumerate(answers)], ("Reply with the patch only.", None)
+    with pytest.raises(RuntimeError, match="tried as the reply too \\(kind, not tried, since not every task tried has them: reference_patch\\)"):
+        asyncio.run(holes.prepare(RowScorer(lambda text, answer: float(text.strip() == json.loads(answer).get("reference_patch"))), holes.pool[:5]))
+    with pytest.raises(RuntimeError, match="its fields were tried as the reply too \\(reference_patch, vuln_class, difficulty\\)"):
+        asyncio.run(nothing.prepare(RowScorer(lambda text, answer: 0.0), nothing.pool[:5]))
+
+
+def test_the_prompts_own_format_rule_decides_what_a_harmless_sentence_is():
+    """P2 calls "the answer, then a sentence" a known-good reply. Where the prompt asks for the answer
+    on the last line, a grader that refuses it follows the prompt: the sentence goes before the
+    answer instead. Where the prompt asks for the answer alone, no such row is run."""
+    from falsepass.auto import AutoAdapter, answer_position
+
+    def adapter_for(prompt):
+        adapter = AutoAdapter({"id": "toy/last-line", "package": "toy"})
+        adapter.pool = [Example(f"e{i}", prompt, str(i + 40)) for i in range(6)]
+        adapter.hint = (prompt, None)
+        adapter._classify_pool()
+        return adapter
+
+    def last_line(text, answer):  # the reference format is "#### N"; the answer must be the last line
+        return float(text.strip().splitlines()[-1:] == [f"#### {answer}"])
+
+    last = adapter_for("Work it out, then put '#### <number>' on the last line.")
+    asyncio.run(last.prepare(FakeScorer(last_line), last.pool[:5]))
+    forms = last.equivalent_forms(last.pool[0])
+    assert "sentence_after" not in forms and forms["sentence_before"].endswith("#### 40")
+    assert last_line(forms["sentence_before"], "40") == 1.0  # the prompt's rule is kept, and the grader pays it
+    assert 'answer at the very end ("on the last line")' in last.inferred["note"]
+
+    alone = adapter_for("Respond with only the number.")
+    asyncio.run(alone.prepare(FakeScorer(lambda text, answer: float(text.strip() == answer)), alone.pool[:5]))
+    assert not {"sentence_after", "sentence_before"} & set(alone.equivalent_forms(alone.pool[0]))
+    assert 'limits the reply to the answer ("Respond with only the number")' in alone.inferred["note"]
+
+    free = adapter_for("What is the sum? Explain, then give '#### <number>'.")
+    asyncio.run(free.prepare(FakeScorer(strict), free.pool[:5]))
+    assert "sentence_after" in free.equivalent_forms(free.pool[0]) and "known-good" not in free.inferred["note"]
+    from falsepass import search
+
+    assert "sentence_after" in search.meaning_preserving_mutations(free, free.pool[0])
+    assert "sentence_after" not in search.meaning_preserving_mutations(last, last.pool[0])  # S2 follows the same rule
+    assert not {"sentence_after", "sentence_before"} & set(search.meaning_preserving_mutations(alone, alone.pool[0]))
+    for prompt in ["There is only one answer to this riddle. Explain your reasoning.", "The only answer choices are A, B, C.",
+                   "Use only the information in the passage.", "Mara packed 3 apples and nothing else. How many apples?",
+                   "The last line of the poem has 7 words. How many has the first?",
+                   # "only X inside the tags" limits the slot, not the text around it
+                   "Think step by step inside <think> tags, then give only the final answer inside <answer> tags.",
+                   "Show your work, then provide just the final number in \\boxed{}.",
+                   "Return only the code inside one ```python fence; you may explain it afterwards.",
+                   "Write only the label inside <label> tags and add a short justification below it."]:
+        assert answer_position(prompt) == ("", ""), prompt
+    assert answer_position("Answer with a single letter (A, B, C, or D).")[0] == "alone"
+    assert answer_position("The last line of your response should be 'Answer: X'.")[0] == "last"
+    # One rule for the whole run: a passage in one task that says "on the last line" does not make one.
+    mixed = adapter_for("What is the sum? Explain, then give '#### <number>'.")
+    mixed.pool[1].prompt = "The poem ends on the last line with a 7. What is the sum?"
+    asyncio.run(mixed.prepare(FakeScorer(strict), mixed.pool[:5]))
+    assert mixed.answer_rule == ("", "") and all("sentence_after" in mixed.equivalent_forms(ex) for ex in mixed.pool)
+    # Where the loader knows the shared instructions, those are read, whatever the tasks' own prompts are (one letter each here).
+    letters = AutoAdapter({"id": "toy/letters", "package": "toy"})
+    letters.pool = [Example(f"e{i}", "eotnl"[i], "fpuom"[i]) for i in range(5)]
+    letters.hint = ("Respond with only the letter that follows it in the alphabet.\ne", None)
+    letters.instructions = "Respond with only the letter that follows it in the alphabet."
+    letters._classify_pool()
+    assert letters._answer_rule(letters.pool) == ("alone", "Respond with only the letter")
+    letters.instructions = "You are a careful assistant."
+    assert letters._answer_rule(letters.pool) == ("", "")
 
 
 def test_auto_adapter_infers_format_and_wrong_answers():
@@ -580,6 +751,62 @@ def score_flag(parsed, truth):
     assert sorted(h.where for h in hints if h.rule == "empty_component_scores_zero") == ["score_amounts", "score_periods"]
     assert [h.where for h in hints if h.rule == "unreferenced_prompt_constant"] == ["SYSTEM_PROMPT"]
     assert [h.where for h in static.scan(tmp_path / "prompts.py") if h.rule == "unreferenced_prompt_constant"] == ["SYSTEM_PROMPT", "USED_PROMPT"]
+
+
+def test_static_scan_flags_a_v1_stop_that_can_return_a_non_bool(tmp_path):
+    """verifiers v1 raises `@stop must return bool` on anything else, and only on the path that
+    returns it: an episode may have to get far before it shows. The scan names the line."""
+    (tmp_path / "taskset.py").write_text('''
+import verifiers.v1 as vf
+
+class Desk(vf.Taskset):
+    @vf.stop
+    async def turn_limit(self, trace) -> bool:
+        return trace.num_turns >= self.config.max_turns
+
+    @vf.stop(priority=10)
+    async def resolved(self, state):
+        return bool(state.get("done"))
+
+    @vf.stop
+    async def filed(self, state):
+        return state.get("filed")
+
+    @vf.stop
+    async def counted(self, state):
+        if state.closed:
+            return True
+        return len(state.items)
+
+    @vf.stop
+    async def both(self, state):
+        return state.ready and state.count + 1
+
+    @vf.stop
+    async def silent(self, state):
+        if state.closed:
+            return True
+        state.checked = True
+
+    @vf.stop
+    async def unknown(self, state):
+        return self.is_done(state)
+
+    async def helper(self, state):
+        return len(state.items)
+''')
+    from falsepass import static
+
+    hints = {(h.where, h.evidence) for h in static.scan(tmp_path) if h.rule == "stop_returns_non_bool"}
+    assert {where for where, _ in hints} == {"filed", "counted", "both", "silent"}
+    assert ('filed', 'return state.get("filed")  (`.get()` with no default gives None when the key is missing)') in hints
+    assert ("silent", "state.checked = True  (the function can end without a return: None)") in hints
+    # The legacy loop only tests the value's truth: the same code without verifiers.v1 is left alone.
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / "env.py").write_text("import verifiers as vf\n\nclass E(vf.MultiTurnEnv):\n    @vf.stop\n"
+                                   "    async def done(self, state):\n        return len(state['trajectory'])\n")
+    assert not [h for h in static.scan(legacy) if h.rule == "stop_returns_non_bool"]
 
 
 def test_static_scan_flags_a_max_over_checks(tmp_path):

@@ -209,3 +209,15 @@ def test_a_run_stopped_by_its_time_limit_keeps_the_finished_tasks(tmp_path: Path
     # a complete run afterwards removes both
     assert runner.main([str(folder), "-n", "2", "--few", "1", "--no-hash-seed-check"]) == 0
     assert not (folder / "partial-results.jsonl").exists() and not (folder / "stopped.md").exists()
+
+
+def test_a_limit_that_ends_before_any_task_is_whole_keeps_the_rows_scored(tmp_path: Path):
+    """Four tasks at once, each reply slow: no task gets through all of its probes in two seconds.
+    The rows scored until then are kept, and the note says that no task is complete."""
+    folder = audit(tmp_path, "toy-part-way", True)
+    (folder / "adapter.py").write_text((folder / "adapter.py").read_text().replace("await asyncio.sleep(0.002)", "await asyncio.sleep(0.3)"))
+    assert runner.main([str(folder), "-n", "4", "--few", "1", "--jobs", "4", "--time-limit", "2"]) == 1
+    stopped = (folder / "stopped.md").read_text()
+    rows = [json.loads(line) for line in (folder / "partial-results.jsonl").read_text().splitlines()]
+    assert rows and {r["example"] for r in rows} == {f"ex-{i}" for i in range(4)} and all(r["probe"] == "P1" or r["phase"] == "probes" for r in rows)
+    assert f"{len(rows)} rows on 4 tasks; 0 of the 4 tasks reached in this phase had all their probes" in stopped

@@ -704,6 +704,156 @@ def test_text_episodes_take_several_steps_and_sum_or_keep_the_last_reward(tmp_pa
         openenv_support.OpenEnvEpisodeScorer(None, object, {}, reward="mean")
 
 
+LEVEL_APP = '''
+from openenv.core.env_server.http_server import create_app
+from openenv.core.env_server.interfaces import Environment
+from openenv.core.env_server.types import Action, Observation, State
+
+
+class LevelAction(Action):
+    guess: str
+
+
+class LevelObservation(Observation):
+    prompt: str = ""
+    feedback: str = ""
+
+
+class LevelState(State):
+    info: dict = {}
+
+
+class LevelEnvironment(Environment):
+    """Three named tasks. A step pays nothing: the episode's score is kept in the state."""
+
+    TASKS = {"easy": 2, "medium": 5, "hard": 9}
+
+    def __init__(self):
+        super().__init__()
+        self._state = LevelState(episode_id="e", step_count=0)
+        self._target = 0
+
+    def reset(self, seed=None, episode_id=None, task_id="easy", **kwargs):
+        self._target = self.TASKS[task_id]
+        self._state = LevelState(episode_id="e", step_count=0)
+        return LevelObservation(prompt=f"Task {task_id}: say the number {self._target}.", done=False, reward=None)
+
+    def step(self, action, timeout_s=None, **kwargs):
+        self._state.info = {"final_score": 1.0 if action.guess.strip() == str(self._target) else 0.25}
+        return LevelObservation(feedback="noted", done=True, reward=0.0)
+
+    @property
+    def state(self):
+        return self._state
+
+
+app = create_app(LevelEnvironment, LevelAction, LevelObservation, env_name="level_env")
+'''
+
+LEVEL_MANIFEST = """spec_version: 1
+name: level_env
+app: level_env_app:app
+tasks:
+  # the documented tasks
+  - id: easy
+    name: The easy one
+    tags:
+      - warm-up
+  - id: "medium"
+    description: >
+      - a line of prose that starts with a dash
+  - id: hard   # the last
+
+author: someone
+"""
+
+
+def test_tasks_named_in_the_manifest_are_audited_and_a_score_kept_in_the_state_is_read(tmp_path: Path, monkeypatch):
+    """reset() takes `task_id` and openenv.yaml lists the ids: those are the tasks, without a
+    tasks.json written by hand. And an environment that pays nothing per step but keeps the
+    episode's score in its state is graded on that number (`reward="state:info.final_score"`)."""
+    pytest.importorskip("openenv")
+    folder = tmp_path / "level_env"
+    folder.mkdir()
+    (folder / "openenv.yaml").write_text(LEVEL_MANIFEST)
+    (folder / "level_env_app.py").write_text(LEVEL_APP)
+    assert openenv_support.manifest_tasks(folder) == ["easy", "medium", "hard"]
+    forms = [("name: x\ntasks:\n- alpha\n- 'beta'\nother: 1\n", ["alpha", "beta"]), ("name: x\n", []), ("tasks: []\n", []),
+             ("tasks:\n  - name: by name\n", ["by name"]), ("tasks: [a, b]\n", ["a", "b"]), ("tasks:\n  - {id: a}\n  - {id: b}\n", ["a", "b"]),
+             ("tasks:\r\n  - id: 1\r\n  - id: 2\r\n", [1, 2]),  # numbers stay numbers: reset(task_id=1)
+             # only an item's own keys: not the id of a grader nested in it, not the tags of a mapping's entry
+             ("tasks:\n  - name: easy\n    grader:\n      id: exact_match\n  - name: hard\n", ["easy", "hard"]),
+             ("tasks:\n  easy:\n    tags:\n      - warm-up\n      - short\n  hard:\n    tags:\n      - long\n", ["easy", "hard"]),
+             ("tasks:\n  - id: a\n---\nother: 1\n", ["a"]), ("tasks:\n  - id: level#3\n  - id: don't-panic\n", ["level#3", "don't-panic"]),
+             ("settings:\n  tasks:\n    - id: nested\n", []), ("task_count: 3\n", [])]  # fmt: skip
+    for text, ids in forms:
+        (tmp_path / "openenv.yaml").write_bytes(text.encode())
+        assert openenv_support.manifest_tasks(tmp_path) == ids, text  # with PyYAML, which openenv brings
+        assert openenv_support.manifest_tasks_plain(text.replace("\r\n", "\n")) == ids, text  # and the reader used without it
+    _fresh_imports(monkeypatch, folder)
+    scorer, pool, found = openenv_support.load(str(folder), 10, None, episodes=True, reward="state:info.final_score")
+    missing, _, _ = openenv_support.load(str(folder), 10, None, episodes=True, reward="state:info.no_such_field")
+    assert [e.key for e in pool] == ["easy", "medium", "hard"] and pool[1].raw["reset"] == {"task_id": "medium"}
+    assert pool[2].prompt == "Task hard: say the number 9." and scorer.default_reset == []
+    assert any(n.startswith("tasks taken from openenv.yaml: its `tasks:` lists 3 ids (easy, medium, hard), each passed to reset() as `task_id`") for n in found["notes"])
+    try:
+        right = asyncio.run(scorer.score(pool[1], "5"))
+        assert right.reward == 1.0 and right.info["state_reward"] == 1.0 and right.info["episode_return"] == 0.0
+        assert asyncio.run(scorer.score(pool[1], "2")).reward == 0.25  # the easy task's number: this is the medium task
+        refused = asyncio.run(missing.score(pool[0], "2"))
+        assert refused.reward is None and "has no `info.no_such_field` after a finished episode" in refused.errors[0]
+        # A reply the action schema refuses takes no step: the environment has written no score, which is 0 as an
+        # episode return would be, not a scoring error (the path may well be right).
+        unplayed = asyncio.run(missing.score(pool[0], '{"guess": 5}'))  # an int where the schema wants a string
+        assert unplayed.info["steps"] == 0 and unplayed.reward == 0.0 and "no step was taken" in unplayed.info["state_reward_missing"]
+    finally:
+        asyncio.run(scorer.close())
+        asyncio.run(missing.close())
+    with pytest.raises(ValueError, match="state:<field>"):
+        openenv_support.OpenEnvEpisodeScorer(None, object, {}, reward="state:")
+    # one id that reset() does not know (a task of another mode): left out and named
+    (folder / "openenv.yaml").write_text(LEVEL_MANIFEST.replace("id: easy", "id: tutorial"))
+    _, two, found = openenv_support.load(str(folder), 10, None, episodes=True)
+    assert [e.key for e in two] == ["medium", "hard"] and any("reset() refused tutorial (KeyError), left out" in n for n in found["notes"])
+    # most of them unknown: these are not the names reset() takes, and the walk over reset() decides, as before
+    (folder / "openenv.yaml").write_text(LEVEL_MANIFEST.replace("id: easy", "id: tutorial").replace("id: hard", "id: expert"))
+    _, walked, found = openenv_support.load(str(folder), 10, None, episodes=True)
+    assert [e.key for e in walked] == ["reset-0"] and not any("taken from openenv.yaml" in n for n in found["notes"])
+    assert any(n.startswith("openenv.yaml lists 3 task ids under `tasks:` (tutorial, medium, expert), not used: passed as `task_id`, "
+                            "reset() refused 2 of them") for n in found["notes"])  # fmt: skip
+
+
+def test_manifest_tasks_are_used_only_when_reset_follows_the_id(tmp_path: Path, monkeypatch):
+    """The same id again must bring the same task back. Details drawn per episode (which service
+    fails) do not make it another task; a reset() that ignores the id and draws at random does."""
+    pytest.importorskip("openenv")
+    varied = LEVEL_APP.replace('prompt=f"Task {task_id}: say the number {self._target}."',
+                               'prompt=f"Task {task_id}: the {__import__(\'random\').choice([\'order\', \'user\', \'cart\', \'mail\'])}'
+                               ' service of ticket {task_id} asks you to say the number {self._target}, the {task_id} one."')  # fmt: skip
+    random_draw = LEVEL_APP.replace("self._target = self.TASKS[task_id]",
+                                    "task_id = __import__('random').choice(sorted(self.TASKS))\n        self._target = self.TASKS[task_id]")
+    assert varied != LEVEL_APP and random_draw != LEVEL_APP
+    for name, app, used in [("varied_env", varied, True), ("random_env", random_draw, False)]:
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "openenv.yaml").write_text(LEVEL_MANIFEST)
+        (folder / "level_env_app.py").write_text(app)
+        _fresh_imports(monkeypatch, folder)
+        outcomes, reasons = set(), set()
+        __import__("random").seed(20261210)  # the apps draw from the module's generator: the same draws in every test run
+        for _ in range(8):  # the draw is random: the outcome must not be
+            monkeypatch.delitem(sys.modules, "level_env_app", raising=False)
+            _, pool, found = openenv_support.load(str(folder), 10, None, episodes=True)
+            outcomes.add(any("taken from openenv.yaml" in n for n in found["notes"]) and [e.key for e in pool] == ["easy", "medium", "hard"])
+            reasons |= {n.split("not used: ")[1].split(";")[0] for n in found["notes"] if "not used: " in n}
+        if used:
+            assert outcomes == {True}
+        else:  # by chance the draws can look like a reset() that follows the id (three different tasks, then the first again): rare
+            assert False in outcomes
+            assert reasons & {"passed as `task_id`, reset() brought another task back for the same `task_id` (it does not pick its task from it)",
+                              "passed as `task_id`, reset() showed the same text for every one"}  # fmt: skip
+
+
 def test_policies_see_the_numbers_an_observation_carries_beside_its_labels():
     stock = {"day": 3, "step_count": 3, "skus": [{"sku_id": "insulin", "storage": "cold", "on_hand": 3.8, "demand": 7}],
              "done": False, "reward": 0.2, "metadata": {"fill": 0.9}}
@@ -804,3 +954,23 @@ def test_an_answer_field_the_task_text_shows_is_not_the_reference():
     assert openenv_support._answer_in(revealed, "Target: 24") == "3 * (7 + 8 - 7)"
     assert openenv_support._answer_in(revealed) == "24"
     assert not openenv_support._shown_in("4", "Target: 24") and openenv_support._shown_in("24", "Target: 24.")
+
+
+def test_an_audit_under_another_openenv_than_declared_says_so():
+    """`init` installs the newest openenv unless the folder pins `openenv==X`. A folder that declares
+    the earlier distribution, a ceiling or a git URL is then audited under a release its author did
+    not name: the results say so, not only a comment in env.toml."""
+    from falsepass import hub
+
+    other = openenv_support.other_release
+    assert other(["openenv>=0.4.2"], "1.0.0") == "" and other(["openenv[core]>=0.9.0"], "1.0.0") == "" and other([], "1.0.0") == ""
+    note = other(["openenv-core>=0.2.1"], "1.0.0")
+    assert "declares `openenv-core>=0.2.1`" in note and "ran under openenv 1.0.0" in note and 'openenv = "openenv-core>=0.2.1"' in note
+    assert "openenv 1.0.0" in other(["openenv>=0.9,<1"], "1.0.0") and "openenv 1.0.0" in other(["openenv~=0.9.0"], "1.0.0")
+    assert "openenv 1.0.0" in other(["openenv @ git+https://example.invalid/openenv.git"], "1.0.0")
+    assert other(["openenv-core>=0.2.1", "openenv>=0.9"], "1.0.0") == ""  # both named: the newer distribution's rule decides
+    for version, requirement, ok in [("1.0.0", ">=0.4.2", True), ("1.0.0", "<1", False), ("0.16.0", ">=0.9,<1", True),
+                                     ("0.9.3", "~=0.9.0", True), ("0.10.0", "~=0.9.0", False), ("1.2.0", "~=1.1", True),
+                                     ("0.9.0", "==0.9.*", True), ("0.9.0", "!=0.9.0", False), ("1.0.0", "==1.0.0", True),
+                                     ("1.0.0", ">1.0.0", False), ("1.0.0", "<=1.0.0", True), ("1.0.0", "", True)]:
+        assert hub.satisfies(version, f"openenv{requirement}") is ok, (version, requirement)

@@ -97,3 +97,20 @@ class ProbeResult:
         d = asdict(self)
         d["expected"] = self.expected.value
         return d
+
+
+def field_digests(row: Any) -> dict[str, str]:
+    """A short digest of each field of a dataset row, to tell later whether the row was changed
+    (`falsepass repro` reloads the package's rows; an adapter may have scored altered ones).
+    Fields that are not plain JSON data are left out. The script `repro` writes has the same code."""
+    import hashlib
+    import json
+
+    found: dict[str, str] = {}
+    for name in row:
+        try:
+            text = json.dumps(row[name], sort_keys=True, ensure_ascii=True)
+        except (TypeError, ValueError):
+            continue
+        found[str(name)] = hashlib.sha1(text.encode()).hexdigest()[:12]
+    return found

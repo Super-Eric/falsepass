@@ -71,7 +71,7 @@ def concurrent_ok(adapter: Adapter, scorer: Any) -> bool:
     )
 
 
-PARTIAL: dict[str, Any] = {"path": None, "rows": 0, "phase": ""}  # where a run in progress writes each finished example's rows
+PARTIAL: dict[str, Any] = {"path": None, "rows": 0, "whole": 0, "phase": ""}  # where a run in progress writes each probe's rows as they are scored
 
 
 class Stopped(BaseException):  # not Exception: a reward's own `except Exception` must not swallow it
@@ -79,7 +79,8 @@ class Stopped(BaseException):  # not Exception: a reward's own `except Exception
 
 
 def _keep(rows: list[ProbeResult]) -> None:
-    """Append one finished example's rows to partial-results.jsonl, so a run that is killed keeps them."""
+    """Append one probe's rows on one example to partial-results.jsonl, so a run that is killed keeps
+    them: with several tasks at once, a limit can end the run before any task has had every probe."""
     path = PARTIAL["path"]
     if path is None or not rows:
         return
@@ -100,8 +101,10 @@ def score_examples(adapter: Adapter, scorer: Any, loop: asyncio.AbstractEventLoo
         nonlocal done
         out_: list[ProbeResult] = []
         for probe in probe_list:
-            out_.extend(await probe(adapter, scorer, example))
-        _keep(out_)
+            rows = await probe(adapter, scorer, example)
+            _keep(rows)
+            out_.extend(rows)
+        PARTIAL["whole"] += 1
         done += 1
         if len(subset) <= 200 or done % (len(subset) // 100) == 0 or done == len(subset):  # about 100 lines at most
             print(f"falsepass: {label}: example {done} of {len(subset)} done", file=sys.stderr, flush=True)  # progress for job.log
@@ -179,6 +182,57 @@ def vcs_versions() -> dict[str, str]:
         if commit and name:
             found[name] = f"{dist.version} ({direct.get('url', '')}@{commit[:12]})"
     return dict(sorted(found.items()))
+
+
+def scored_rows(adapter: Adapter, examples: list) -> dict[str, dict[str, str]]:
+    """For a hand-written adapter whose `loader` has `repro` reload the package's own rows: a digest
+    of each field of the rows that were scored, so the script can say when the adapter changed one."""
+    from collections.abc import Mapping
+
+    from falsepass.model import field_digests
+
+    if getattr(adapter, "inferred", None) or (getattr(adapter, "loader", None) or {}).get("kind") not in ("v0", "v0-rollout"):
+        return {}
+    return {ex.key: digests for ex in examples if isinstance(ex.raw, Mapping) and (digests := field_digests(ex.raw))}
+
+
+def source_commit(folder: str | None) -> str:
+    """The git commit of a local source folder (a cloned Space, a checkout), with a mark when tracked
+    files in it differ from that commit: which bytes were audited. '' outside a git work tree, and
+    for a folder git does not track (a copy kept inside some other repository)."""
+    if not folder or not Path(folder).is_dir():
+        return ""
+    own = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}  # a hook's GIT_DIR names another repository
+
+    def git(*args: str) -> str:
+        done = subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, timeout=10, env=own)
+        return done.stdout if done.returncode == 0 else ""
+
+    try:
+        head, tracked = git("rev-parse", "HEAD").strip(), git("ls-files", "--", ".").strip()
+        if not head or not tracked:
+            return ""
+        # -z: names as they are (no quoting), relative to the repository's top, which is where check-attr is asked
+        entries = git("status", "--porcelain", "-z", "--untracked-files=no", "--", ".").split("\0")
+        changed = [entry[3:] for entry in entries if len(entry) > 3 and entry[2] == " "]
+        top = git("rev-parse", "--show-toplevel").strip()
+        if changed and top:  # Git LFS files `init` fetched in place of their pointers are the commit's own content
+            done = subprocess.run(["git", "-C", top, "check-attr", "-z", "filter", "--", *changed[:500]],
+                                  capture_output=True, text=True, timeout=10, env=own)  # fmt: skip
+            fields = done.stdout.split("\0") if done.returncode == 0 else []
+            lfs = {fields[i] for i in range(0, len(fields) - 2, 3) if fields[i + 2] == "lfs"}
+            changed = [name for name in changed if name not in lfs]
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return head + (" with local changes" if changed else "")
+
+
+def env_settings(audit_dir: Path) -> dict[str, Any]:
+    """The `[env]` table of the audit's env.toml; {} for a folder that has only an adapter."""
+    import tomllib
+
+    file = audit_dir / "env.toml"
+    return tomllib.loads(file.read_text()).get("env", {}) if file.is_file() else {}
 
 
 def _version(package: str) -> str:
@@ -290,17 +344,18 @@ def run(
     with watch.phase("load"):
         scorer, examples = adapter.load(n, seed)
         write_inspect_sources(audit_dir, adapter, scorer)
+    digests = scored_rows(adapter, examples)  # before any reward code runs: it may write into a row's nested fields
     watch.hub_checked = "datasets" in sys.modules and os.environ.get("HF_HUB_OFFLINE", "0").lower() not in ("1", "true", "yes", "on")
     loop = asyncio.new_event_loop()
     results: list[ProbeResult] = []
 
     parallel = jobs > 1 and concurrent_ok(adapter, scorer)
 
-    PARTIAL.update(path=out / "partial-results.jsonl", rows=0, phase="load")
+    PARTIAL.update(path=out / "partial-results.jsonl", rows=0, whole=0, phase="load")
     PARTIAL["path"].write_text("")
 
     def run_probes(probe_list, subset, label: str = "probes", together: bool = False) -> None:
-        PARTIAL["phase"] = label
+        PARTIAL.update(phase=label, whole=0)
         with watch.phase(label.replace(" ", "_")):
             results.extend(score_examples(adapter, scorer, loop, probe_list, subset, jobs if together and parallel else 1, label))
 
@@ -328,6 +383,7 @@ def run(
             finally:
                 loop.run_until_complete(probes.close_output_file_scorer())
         probes.mark_same_as_good(results)
+        probes.mark_fixed_reply(results, {ex.key: str(ex.answer or "") for ex in examples})
         probes.mark_no_control(results, adapter)
         with watch.phase("hygiene"):
             hygiene_results = hygiene.check_dataset(adapter.hygiene_examples(hygiene.ROWS)) if adapter.hygiene_examples(1) else []
@@ -382,6 +438,15 @@ def run(
                         others[h["file"]] = set()
             hints = [h for h in hints if h["where"].split(" ")[0] not in others.get(h["file"], set())]
     timings = watch.summary(jobs if parallel else 1)
+    settings = env_settings(audit_dir)
+    release_note = ""
+    if settings.get("framework") == "openenv" and _version("openenv") != "not installed":
+        from falsepass import openenv_support
+
+        declared = settings.get("openenv_declared")
+        if declared is None and settings.get("source") and Path(settings["source"]).is_dir():  # a folder set up by an earlier version
+            declared = openenv_support.declared_openenv(openenv_support.requirements(Path(settings["source"])))
+        release_note = openenv_support.other_release(declared or [], _version("openenv"))
     payload = {
         "static": static.cross_check(hints, [r.to_dict() for r in results]),
         "meta": {
@@ -390,8 +455,8 @@ def run(
             "examples": len(examples),
             "seed": seed,
             "python": platform.python_version(),
-            "versions": {**{p: v for p in ["verifiers", "inspect-ai", "hud", "openenv", "rewardlint", *(packages or [])]
-                            if (v := _version(p)) != "not installed" or p not in ("verifiers", "inspect-ai", "hud", "openenv")},
+            "versions": {**{p: v for p in ["verifiers", "inspect-ai", "hud", "openenv", "openenv-core", "rewardlint", *(packages or [])]
+                            if (v := _version(p)) != "not installed" or p not in ("verifiers", "inspect-ai", "hud", "openenv", "openenv-core")},
                          **vcs_versions()},
             "falsepass": falsepass.build_version(),
             "max_reward": adapter.max_reward,
@@ -408,7 +473,10 @@ def run(
             **({"default_reset": list(scorer.default_reset)} if getattr(scorer, "default_reset", None) else {}),
             **({"one_step": dict(scorer.steps)} if not getattr(scorer, "multi_turn", False) and (getattr(scorer, "steps", None) or {}).get("replies") else {}),
             **({"source": os.environ["FALSEPASS_AUDIT_SOURCE"]} if os.environ.get("FALSEPASS_AUDIT_SOURCE") else {}),
+            # a local source folder under git (a cloned Space): the commit that was audited
+            **({"commit": commit} if (commit := source_commit(os.environ.get("FALSEPASS_AUDIT_SOURCE") or settings.get("source"))) else {}),
             "loader": getattr(adapter, "loader", None),
+            **({"scored_rows": digests} if digests else {}),
             **({"scale": scaled} if scaled else {}),
             **({"hash_seed_check": hash_seed_note} if hash_seed_note else {}),
             # tasks whose reference is a binary file: text-composing probes (P5, P9, P14, P15, P18, P19, search) skipped
@@ -418,6 +486,8 @@ def run(
         "results": [r.to_dict() for r in results],
         "rewardlint": lint,
     }
+    if release_note:
+        payload["meta"]["notes"] = [*payload["meta"].get("notes", []), release_note]
     used = dict.fromkeys(r.completion_id for r in results if r.completion_id)  # in result order, whatever ran first
     (out / "completions.json").write_text(
         json.dumps({k: probes.STORE[k] for k in used if k in probes.STORE}, ensure_ascii=True)
@@ -431,7 +501,7 @@ def run(
 
 
 def partial_note(why: str) -> str:
-    """What a stopped run kept: the rows of the examples it finished, and the worst of them."""
+    """What a stopped run kept: the rows scored until then, and the worst of them."""
     path, rows = PARTIAL["path"], []
     if path is not None and path.is_file():
         rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -440,12 +510,15 @@ def partial_note(why: str) -> str:
                 "still running and has not reported a port, and fewer tasks do not change that. If it builds "
                 "something at start-up, give a longer --time-limit; otherwise see what its `setup()` waits for")
     if not rows:
-        return (f"stopped because {why}, during {PARTIAL['phase'] or 'loading'}, before any task was finished. "
+        return (f"stopped because {why}, during {PARTIAL['phase'] or 'loading'}, before any reply was scored. "
                 "Try fewer tasks (-n), --few 1, no --search, or a longer --time-limit")
     paid = [r for r in rows if r["expected"] == "zero" and not r["passed"] and r["score"] is not None]
     worst = max(paid, key=lambda r: r["score"], default=None)
-    return (f"stopped because {why}, during {PARTIAL['phase']}. The rows of every task finished so far are in "
-            f"{path} ({len(rows)} rows, {len({r['example'] for r in rows})} tasks; one JSON object per line, as in "
+    tasks = len({r["example"] for r in rows})
+    reached = len({r["example"] for r in rows if r.get("phase") == PARTIAL["phase"]})  # with several at once, some are part-way
+    whole = f"; {PARTIAL['whole']} of the {reached} tasks reached in this phase had all their probes" if reached else ""
+    return (f"stopped because {why}, during {PARTIAL['phase']}. The rows scored so far are in "
+            f"{path} ({len(rows)} rows on {tasks} tasks{whole}; one JSON object per line, as in "
             "probe-results.json). "
             + (f"Highest reward to a known-bad row so far: {worst['score']:g} ({worst['probe']} {worst['name']}/{worst['variant']}). "
                if worst else "No known-bad row was paid so far. ")
@@ -455,9 +528,9 @@ def partial_note(why: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    parser = argparse.ArgumentParser(prog="python -m falsepass.runner")
+    parser = argparse.ArgumentParser(prog="falsepass audit")  # what the caller typed: an error names the command they can fix
     parser.add_argument("audit_dir", type=Path)
-    parser.add_argument("-n", type=int, default=25, help="examples to sample")
+    parser.add_argument("-n", "--examples", "--tasks", dest="n", type=int, default=25, help="tasks to sample (default 25)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--few", type=int, default=3, help="examples for slow probes (P10, P11, extras)")
     parser.add_argument("--package", action="append", default=[], help="record this package's version")

@@ -14,7 +14,8 @@ hand-written adapter that declares how its data is loaded:
 with example keys that end in the row's index (`train-17`). `kind` is `v0`, `v0-rollout`
 `v1` or `v1-episode` (a whole episode through the taskset's own loop; optional `taskset`,
 `runtime` and `args`, the extra `vf-eval` options). An adapter that samples or filters its data in some other way keeps a
-hand-written repro. T9 rows (episodes of a taskset otherwise scored reply by reply) are left out:
+hand-written repro. The script reloads the package's rows: when a legacy adapter changed a row before
+scoring it, the script prints a `note:` line that names the fields (`meta.scored_rows` holds their digests). T9 rows (episodes of a taskset otherwise scored reply by reply) are left out:
 `falsepass reach <env> --probe T9` plays them again.
 """
 
@@ -55,6 +56,39 @@ rows = env.{getter}()
 
 def example(key):
     return rows[int(re.findall(r"[0-9]+", key)[-1])]
+'''
+
+ROW_CHECK = '''
+import hashlib
+
+_package_row, _told = example, set()
+
+
+def _digests(row):
+    found = {}
+    for name in row:
+        try:
+            text = json.dumps(row[name], sort_keys=True, ensure_ascii=True)
+        except (TypeError, ValueError):
+            continue
+        found[str(name)] = hashlib.sha1(text.encode()).hexdigest()[:12]
+    return found
+
+
+def example(key):
+    """The package's row, with a note when it is not the row the audit scored: the audit's adapter
+    changed its rows, and this script does not have that code."""
+    row = _package_row(key)
+    scored, here = ROW_DIGESTS.get(key), _digests(row)
+    if scored is not None and scored != here and key not in _told:
+        _told.add(key)
+        changed = sorted(f for f in scored if f in here and scored[f] != here[f])
+        what = "; ".join(f"{label}: {', '.join(fields)}" for label, fields in (
+            ("changed", changed), ("added", sorted(set(scored) - set(here))), ("removed", sorted(set(here) - set(scored)))) if fields)
+        print(f"note: {key}: this is not the row the audit scored: its adapter changed it before scoring, or the data loads differently now ({what}). This script scores the row as "
+              "the package gives it, so a reward below can differ from the audit's; to replay the adapter's row, write the "
+              "script by hand (falsepass repro <env> --script FILE --run)")
+    return row
 '''
 
 RUBRIC_SCORE = '''
@@ -558,6 +592,17 @@ async def score(key, completion):
             break
     else:
         raise RuntimeError("the episode did not stop after 200 policy turns")
+    if REWARD.startswith("state:"):  # the score the environment keeps in its state, read when the episode stops
+        value = getattr(ENV, "state", None)
+        value = value() if callable(value) else value
+        finished = bool(rewards) and getattr(observation, "done", False)
+        for name in REWARD[6:].split("."):
+            value = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+            if value is None:
+                if not finished:  # no step, or an episode cut short: no score written yet, counted as 0 (as the audit does)
+                    return 0.0
+                raise RuntimeError(f"the environment's state has no `{REWARD[6:]}` after a finished episode (nothing at `{name}`)")
+        return float(value)
     paid = [r for r in rewards if r is not None]
     return float(sum(paid)) if REWARD == "sum" else (paid[-1] if paid else 0.0)
 '''
@@ -764,6 +809,9 @@ def generate(audit_dir: Path, probes: list[str] | None = None, per_group: int = 
         script += LOAD_V1_EPISODE.replace("{last}", str(max(int(re.findall(r"[0-9]+", c["example"])[-1]) for c in cases)))
     else:
         script += LOAD_V0.format(getter=loader["getter"])
+        scored = {k: v for k, v in (payload["meta"].get("scored_rows") or {}).items() if k in {c["example"] for c in cases}}
+        if scored:  # a hand-written adapter: the script says when a row it reloads is not the row that was scored
+            script += f"\nROW_DIGESTS = json.loads({json.dumps(json.dumps(scored))})\n" + ROW_CHECK
         script += RUBRIC_SCORE + (SCORE_V0_ROLLOUT if loader["kind"] == "v0-rollout" else SCORE_V0)
     path.write_text(script + MAIN)
     return path

@@ -45,6 +45,7 @@ RULES: dict[str, tuple[tuple[str, ...], str]] = {
     "inspect_choice_lenient": (("P15",), "Inspect's `choice()` scorer takes the letters `multiple_choice()` parsed, and that parser falls back to the letters right after `ANSWER:` when the line goes on, so `ANSWER: A (this is wrong)` counts as A. Documented inspect_ai behaviour: a design choice unless the task asks for more"),
     "empty_component_scores_zero": ((), "a per-item average that returns 0.0 when there are no items (`... if hits else 0.0`). Two things to check: whether items can be missing from the average when they should count (a skipped step or an unanswered part that leaves the list raises the mean of the rest, so doing less can pay more), and whether a component whose items were all excluded on purpose (for example after a correct abstention) counts as a failure instead of being skipped"),
     "max_over_checks": ((), "the reward is the larger of two or more checks (`max(hash_match, verify)`), so the loosest one decides: a reply that fails the strict check is paid in full whenever a looser one passes. Often intended (\"either form is acceptable\"); look at whether each check is strict enough on its own"),
+    "stop_returns_non_bool": ((), "a verifiers v1 `@stop` condition that can return something other than True or False (a count, a `.get()` with no default, nothing at all): verifiers raises `@stop must return bool` and the episode ends as an error on that path. Wrap the value in `bool(...)`"),
     "unreferenced_prompt_constant": ((), "a module-level *_PROMPT string that nothing in the package reads: the instructions in it (answer format, when to abstain) never reach the model, while the grader may still expect them to be followed"),
 }
 
@@ -456,6 +457,57 @@ def _scan_inspect(tree: ast.AST, shown: str, source: str) -> list[Hint]:
     return hints
 
 
+NUMBER_CALLS = {"len", "int", "float", "sum", "count", "index", "find", "round", "abs", "min", "max"}
+
+
+def _not_bool(node: ast.AST | None) -> str:
+    """Why a returned expression is not a bool for sure ("" when it may well be one: a name,
+    an attribute, a comparison, a call this scan does not know)."""
+    if node is None:
+        return "returns nothing (None)"
+    if isinstance(node, ast.Constant):
+        return "" if isinstance(node.value, bool) else f"returns {node.value!r}"
+    if isinstance(node, ast.Call):
+        name = _call_name(node).rsplit(".", 1)[-1]
+        if name in NUMBER_CALLS:
+            return f"`{name}()` gives a number"
+        if name == "get" and isinstance(node.func, ast.Attribute) and len(node.args) == 1 and not node.keywords:
+            return "`.get()` with no default gives None when the key is missing"
+        return ""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
+        return "arithmetic gives a number"
+    if isinstance(node, ast.BoolOp):  # `a and b` gives one of its operands, not a bool
+        return next((why for why in map(_not_bool, node.values) if why), "")
+    if isinstance(node, ast.IfExp):
+        return _not_bool(node.body) or _not_bool(node.orelse)
+    return ""
+
+
+def _scan_stop(tree: ast.AST, shown: str, source: str) -> list[Hint]:
+    """v1 stop conditions (`@vf.stop`, `@stop(priority=...)`) with a return that is not a bool.
+    verifiers v1 raises on such a value; the legacy loop only tests its truth, so files that
+    never name `verifiers.v1` are left alone."""
+    if "verifiers.v1" not in source:
+        return []
+    hints = []
+    lines = source.splitlines()
+    for func in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        names = {ast.unparse(d.func if isinstance(d, ast.Call) else d).rsplit(".", 1)[-1] for d in func.decorator_list}
+        if "stop" not in names:
+            continue
+        inner = {id(n) for child in ast.walk(func) if child is not func and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+                 for n in ast.walk(child)}  # fmt: skip
+        for ret in (n for n in ast.walk(func) if isinstance(n, ast.Return) and id(n) not in inner):
+            if why := _not_bool(ret.value):
+                hints.append(Hint("stop_returns_non_bool", shown, ret.lineno, func.name, f"{lines[ret.lineno - 1].strip()[:110]}  ({why})"))
+        last = func.body[-1]
+        if isinstance(last, (ast.Expr, ast.Assign, ast.AugAssign, ast.AnnAssign, ast.For, ast.Pass)) and not (
+                isinstance(last, ast.Expr) and isinstance(last.value, ast.Constant) and len(func.body) == 1):  # a lone docstring or `...`: a stub
+            hints.append(Hint("stop_returns_non_bool", shown, last.lineno, func.name,
+                              f"{lines[last.lineno - 1].strip()[:110]}  (the function can end without a return: None)"))  # fmt: skip
+    return hints
+
+
 def scan_file(path: Path, root: Path | None = None) -> list[Hint]:
     source = path.read_text(errors="replace")
     shown = str(path.relative_to(root)) if root else str(path)
@@ -471,7 +523,7 @@ def scan_file(path: Path, root: Path | None = None) -> list[Hint]:
         module_level = ast.Module(body=[n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.ClassDef))], type_ignores=[])
         scanner.scan_body(module_level, "<module>", set())
     return (scanner.hints + [Hint(h.rule, shown, h.line, h.where, h.evidence) for h in _scan_dependencies(path, source)]
-            + _scan_inspect(tree, shown, source) + _scan_math_verify(tree, shown, source))
+            + _scan_inspect(tree, shown, source) + _scan_math_verify(tree, shown, source) + _scan_stop(tree, shown, source))
 
 
 def scan(root: Path) -> list[Hint]:

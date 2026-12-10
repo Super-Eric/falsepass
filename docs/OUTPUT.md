@@ -50,6 +50,15 @@ Everything an audit writes lives in `audits/<env>/` (or the folder given with `-
   "points": {"task-3": [floor, reference]}, "excluded": {"task-0": "why"}}`. Every `score` is
   then `(raw - floor) / (reference - floor)` on its task, `max_reward` is 1.0, and the raw
   reward is in `metrics.raw_reward`.
+- `meta.scored_rows` (only for a hand-written adapter on a legacy environment): a digest of each
+  field of the rows that were scored. `repro` reloads the package's own rows, and its script
+  prints a `note:` line naming the fields when a row is not the one the adapter scored.
+- P2 `sentence_before` in place of `sentence_after` (automatic mode): the instructions ask for
+  the answer at the very end, so the harmless sentence is put before it; when they limit the
+  reply to the answer, neither row is run. One rule per run; the adapter note quotes the phrase.
+- `info.state_reward` on an OpenEnv policy row graded with `REWARD = "state:<path>"`: the number
+  read from the environment's state; `info.state_reward_missing` when it was not there and the
+  episode took no step or did not finish (counted as 0).
 - P11 rows `reference_other_hash_seed` and `wrong_in_format_other_hash_seed`: the same replies
   scored once more in a second process with another `PYTHONHASHSEED` (set order of strings
   differs between processes, never within one). `meta.hash_seed_check` says why the check did
@@ -68,7 +77,10 @@ Everything an audit writes lives in `audits/<env>/` (or the folder given with `-
   with the Hub; `--offline` skips that once the data is cached). The summary's **Time** line and
   the digest's `timings.words` say the same in words.
 - `answer_free`: the completion was built without the reference answer, so a policy that
-  knows nothing about the task could produce it. These feed the lazy-policy number.
+  knows nothing about the task could produce it. These feed the lazy-policy number. Also set
+  on a known-bad variant that sent exactly the same reply on at least three tasks (and, where
+  tasks have references, not all with the same one): the `detail` of its paid rows says "the
+  same reply on every task it ran on".
 - `metrics`: the value of each reward term, so a leak can be traced to the term that pays.
 - `errors`: exceptions or timeouts raised by the reward code on this completion.
 - `completion_id`: key into `completions.json`; empty for completions over 60,000
@@ -126,7 +138,10 @@ are not the release's. A finished run of task-blind policies (no control) adds `
 }
 ```
 
-Also in the digest when they apply: `meta.notes` (a hand-written adapter's load notes),
+Also in the digest when they apply: `meta.notes` (a hand-written adapter's load notes; for an
+OpenEnv folder also that the audit ran under another openenv release than the folder
+declares, e.g. it names `openenv-core`), `meta.commit` (the git commit of a local source
+folder such as a cloned Space, followed by ` with local changes` when tracked files differ),
 `meta.source` (the audit ran on a patched copy), and `warning` (automatic mode left the
 episode open after its one reply on most rows: the environment takes several steps; or an
 OpenEnv `reset()` takes keywords that pick a task, listed in `meta.default_reset`, and no
@@ -242,7 +257,8 @@ for a Hub environment.
 
 `falsepass audit` exits 1 when a `--fail-on` condition is met, when the run was stopped
 (`--time-limit`, SIGTERM, Ctrl-C: `stopped.md` says where, and `partial-results.jsonl` holds the
-rows of every task finished, one JSON object per line as in `probe-results.json`; a tool
+rows scored until then, one JSON object per line as in `probe-results.json`, and a task that was
+part-way has only its first probes; a tool
 server that was still starting is named), when the environment cannot be audited as it
 stands (`stopped.md` has the reason, such as a tool server that exited or an error in the
 environment's own code, with its line), and with

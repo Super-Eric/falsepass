@@ -118,19 +118,21 @@ ADAPTER_TEMPLATE = '''"""falsepass adapter for {id}."""
 import random
 
 from falsepass import Adapter, Example
-from falsepass.scorers import V0RubricScorer  # or V1TaskScorer / DevTasksetScorer
+from falsepass.scorers import V0RubricScorer, v0_rows  # or V1TaskScorer / DevTasksetScorer
 
 
 class Env(Adapter):
     name = "{id}"
     # How `falsepass repro` loads the same rows without this file; keys must end in the row index.
+    # load() sets the getter to the split it used.
     loader = {{"kind": "v0", "module": "{package}", "load_args": {{}}, "getter": "get_dataset"}}
 
     def load(self, n, seed):
         import verifiers as vf
 
         self.env = vf.load_environment("{package}")
-        self.rows = self.env.get_dataset()
+        self.rows, getter = v0_rows(self.env)  # the evaluation split when there is one, as automatic mode picks it
+        self.loader = {{**self.loader, "getter": getter}}
         picks = random.Random(seed).sample(range(len(self.rows)), min(n, len(self.rows)))  # n may exceed it (reach)
         return V0RubricScorer(self.env), [self._example(i) for i in picks]
 
@@ -224,7 +226,7 @@ from falsepass import Adapter, Example, policies
 from falsepass.model import Expect, Policy
 from falsepass.policies import heard, said  # what the environment / the policy said so far
 from falsepass.probes import check
-from falsepass.scorers import V0RolloutScorer
+from falsepass.scorers import V0RolloutScorer, v0_rows
 
 
 def solver(example):
@@ -275,14 +277,15 @@ class Env(Adapter):
     max_reward = 1.0  # what the solver earns; set it to the real figure once the X0 control rows show it
     tool_mode = True  # played with policies: the text probes (P3-P9, P15, A1) are not run; T5 (never answers)
     episode_probes = [policy_probes]  # and T6 (doing nothing, "Done.") are, then the policies above
-    # how `falsepass repro` reloads the same rows (keys must end in the row index)
+    # how `falsepass repro` reloads the same rows (keys must end in the row index); load() sets the getter
     loader = {{"kind": "v0-rollout", "module": "{package}", "load_args": {{}}, "getter": "get_dataset"}}
 
     def load(self, n, seed):
         import verifiers as vf
 
         self.env = vf.load_environment("{package}")
-        self.rows = self.env.get_dataset()
+        self.rows, getter = v0_rows(self.env)  # the evaluation split when there is one, as automatic mode picks it
+        self.loader = {{**self.loader, "getter": getter}}
         picks = random.Random(seed).sample(range(len(self.rows)), min(n, len(self.rows)))
         return V0RolloutScorer(self.env), [self._example(i) for i in picks]
 
@@ -326,7 +329,9 @@ one is known. The solver may also read the live environment (`ENV()`, e.g.
 `ENV().state`); no other policy may.
 
 The reward is the episode's return (every step's reward added); set REWARD = "last" when
-the trainer reads only the final step's. The generic tool policies (T5, T6) run as well.
+the trainer reads only the final step's, or REWARD = "state:info.final_score" (a dotted path
+into ENV().state) when the environment reports the episode's score in its state and not as a
+step reward. The generic tool policies (T5, T6) run as well.
 Each episode is kept: `falsepass results <env> --completion <id>` shows it and `falsepass
 repro <env>` replays it.
 Run: falsepass audit <env>
@@ -340,7 +345,7 @@ from falsepass.openenv_support import open_episodes
 from falsepass.probes import check
 
 HERE = Path(__file__).resolve().parent
-REWARD = "sum"  # or "last"
+REWARD = "sum"  # or "last", or "state:<field>" (a dotted path into the environment's state)
 SCORER = None
 
 
@@ -606,8 +611,8 @@ def missing_audit(env: str, needs: str = "env.toml") -> int:
     partial = set_up / "partial-results.jsonl"
     if partial.is_file() and partial.stat().st_size:  # killed without a word (SIGKILL, a closed terminal)
         rows = [json.loads(line) for line in partial.read_text(encoding="utf-8").splitlines() if line.strip()]
-        print(f"falsepass: the last audit of {set_up.name} did not finish; the rows of the {len({r['example'] for r in rows})} "
-              f"tasks it finished are in {partial} ({len(rows)} rows, one JSON object per line). For a complete run: fewer "
+        print(f"falsepass: the last audit of {set_up.name} did not finish; the rows it scored on {len({r['example'] for r in rows})} "
+              f"tasks are in {partial} ({len(rows)} rows, one JSON object per line; a task may lack its later probes). For a complete run: fewer "
               "tasks (-n), --few 1, no --search, or --time-limit SECONDS to stop cleanly.", file=sys.stderr)  # fmt: skip
         return 1
     print(f"falsepass: {set_up} has no completed audit yet. Run `falsepass audit {draft.command_ref(set_up)}` first "
@@ -644,6 +649,11 @@ def scaffold(args) -> int:
                 shown = ", ".join(failed[:5]) + (f" and {len(failed) - 5} more" if len(failed) > 5 else "")
                 print(f"falsepass: {len(failed)} file(s) in the Space are still Git LFS pointers, not the data ({shown}): a load "
                       f"that reads them fails. Install git-lfs, then run `git -C {clone} lfs pull`", file=sys.stderr)
+        from falsepass.runner import source_commit
+
+        head = source_commit(str(clone)).split(" ")[0]
+        if head:  # which bytes are audited; the audit reads it again and records it in the results (meta.commit)
+            print(f"falsepass: the Space is at commit {head[:12]}", file=sys.stderr)
         local = clone
     if space or (local.exists() and (args.framework == "openenv" or (args.framework is None and openenv_support.uses_openenv(local)))):
         info = openenv_support.describe(local, args.answers)
@@ -722,7 +732,7 @@ def scaffold(args) -> int:
         shutil.rmtree(audit_dir / "src", ignore_errors=True)
     audit_dir.mkdir(parents=True, exist_ok=True)
     keys = ("id", "framework", "task", "package", "version", "module", "index", "verifiers", "python", "inspect_ai", "hud",
-            "openenv", "app", "env_class", "action_class", "factory", "dataset", "split", "dataset_config", "functions", "weights",
+            "openenv", "openenv_declared", "app", "env_class", "action_class", "factory", "dataset", "split", "dataset_config", "functions", "weights",
             "answer_column", "prompt_column", "map", "pythonpath", "source", "answers", "extra", "wheel_sha256",
             "project_urls")  # fmt: skip
     required = ("index",) if info.get("framework", "verifiers") == "verifiers" else ()
@@ -737,6 +747,11 @@ def scaffold(args) -> int:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
     kind = hub.classify(info["sources"]) if info.get("sources") else info.get("kind")  # read from the source text
+    no_export = ""
+    if kind and kind["generation"] == "v1" and (kind.get("export_missing") or hub.missing_export(info.get("sources") or {}, info.get("module", ""))):
+        no_export = (f"the module {info.get('module')} assigns no `__all__`: verifiers loads a taskset through that export, so a "
+                     "normal run addressed by the package's id fails at load (worth telling the maintainer). The audit looks "
+                     "for the Taskset subclass in the module itself")  # fmt: skip
     if info.get("framework") == "openenv" and openenv_support.declares_tools(local):
         kind = {"automatic": False, "needs": ["an MCP tool environment (its openenv.yaml or server code uses MCP tools): played through tool calls, "
                                               "not a reply"], "has_reference": True, "turns": "multi-turn", "generation": "openenv",
@@ -773,6 +788,7 @@ def scaffold(args) -> int:
                           **({"automatic_unlikely_because": why} if why else {}),
                           **({"reference_files": refs} if (refs := hub.reference_files(info.get("sources") or {})) else {}),
                           **({"outside_hosts": kind["outside_hosts"]} if kind and kind.get("outside_hosts") else {}),
+                          **({"warning": no_export} if no_export else {}),
                           "others": info.get("others", []), "next": f"falsepass audit {ref}"}, indent=1))  # fmt: skip
         return 0
     fields = hub.task_data_fields(info["sources"]) if (args.manual and info.get("sources")) else {}
@@ -809,6 +825,8 @@ def scaffold(args) -> int:
     if kind and kind.get("outside_hosts"):
         print(f"  (the code calls an outside service: {', '.join(kind['outside_hosts'])}. An audit should not reach it: "
               "v1 episodes block outside hosts; otherwise give the adapter a local stand-in)")
+    if no_export:
+        print(f"  ({no_export})")
     if info.get("source"):
         how = "read in place from" if info.get("framework") in ("openenv", "reward") else "installed from"
         print(f"  ({how} {info['source']} on every run, so edits are picked up)")
@@ -856,7 +874,7 @@ def main(argv: list[str] | None = None) -> int:
                "direction and task; 120 is a good value), --search-examples N, --out DIR (write results "
                "elsewhere), --jobs N (tasks scored at once for single-turn rewards; default up to 8, 1 = one at "
                "a time), --no-hash-seed-check (skip scoring the P11 replies again in a second process with another "
-               "PYTHONHASHSEED), --time-limit SECONDS (stop then and keep the finished tasks' rows in "
+               "PYTHONHASHSEED), --time-limit SECONDS (stop then and keep the rows scored so far in "
                "partial-results.jsonl), --fail-on COND (repeatable, e.g. 'ceiling>0.1' 'errors>0': exit 1 when met).",
     )  # fmt: skip
     audit.add_argument("env", help="name of a folder under audits/, or a path to one")

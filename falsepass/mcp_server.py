@@ -466,7 +466,7 @@ def build():
                         source: Annotated[str, _arg("install the environment from this local folder (a patched copy, relative to "
                                                     "workdir) instead of its release")] = "",
                         offline: Offline = False,
-                        time_limit: Annotated[int, _arg("stop after this many seconds and keep the finished tasks' rows (0 = no limit)")] = 0,
+                        time_limit: Annotated[int, _arg("stop after this many seconds and keep the rows scored so far (0 = no limit)")] = 0,
                         jobs: Annotated[int, _arg("tasks scored at once where safe (0 = the default, up to 8; 1 = one at a time)")] = 0) -> Any:  # fmt: skip
         """Probe one environment set up with falsepass_init: installs it in a throw-away
         virtualenv and scores known-good and known-bad completions with its own reward code.
@@ -501,7 +501,7 @@ def build():
         """Stop the background job of `env` (an audit, reach, repro or verify-fix, started by
         this server or an earlier one): its process group gets SIGTERM, and SIGKILL if it is
         still there 5 s later. Results stored by earlier runs stay; a cancelled audit keeps the
-        rows of the tasks it finished in partial-results.jsonl (stopped.md says so); the job is
+        rows it scored in partial-results.jsonl (stopped.md says so); the job is
         recorded as "cancelled" and a new one can be started."""
         return _cancel(env, workdir)
 

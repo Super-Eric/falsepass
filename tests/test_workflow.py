@@ -55,6 +55,41 @@ def test_repro_script_is_standalone_and_carries_exact_completions(audit_dir):
                             {"bbb": "x"}, ["P6"], per_group=1)) == 1  # fmt: skip
 
 
+def test_repro_script_says_when_the_adapter_changed_a_row(audit_dir, capsys):
+    """`repro` reloads the package's rows. A hand-written adapter may have scored altered ones
+    (a column dropped, an answer rewritten): the audit keeps a digest per field, and the script
+    names the fields that differ instead of printing another reward without a word."""
+    from falsepass import runner
+    from falsepass.model import Example, field_digests
+
+    package_row = {"prompt": [{"role": "user", "content": "q"}], "answer": "4", "task": "demo", "info": {"k": 1}}
+    scored_row = {"prompt": package_row["prompt"], "answer": "5", "info": {"k": 1}, "hint": "x", "handle": object()}
+    hand_written = type("A", (), {"loader": {"kind": "v0"}})()
+    scored = runner.scored_rows(hand_written, [Example("row-3", "q", "5", scored_row), Example("row-7", "q", "4", package_row)])
+    assert set(scored["row-3"]) == {"prompt", "answer", "info", "hint"}  # the object is not JSON data: left out
+    assert not runner.scored_rows(type("A", (), {"loader": {"kind": "v0"}, "inferred": {"format": "boxed"}})(), [Example("row-3", "q", "5", scored_row)])
+    assert not runner.scored_rows(type("A", (), {"loader": {"kind": "v1"}})(), [Example("row-3", "q", "5", scored_row)])
+
+    assert "ROW_DIGESTS" not in repro.generate(audit_dir).read_text()  # automatic mode: the rows are the loader's own
+    payload = json.loads((audit_dir / "probe-results.json").read_text())
+    payload["meta"]["scored_rows"] = {**scored, "row-99": {"answer": "0"}}
+    (audit_dir / "probe-results.json").write_text(json.dumps(payload))
+    script = repro.generate(audit_dir).read_text()
+    compile(script, "repro_auto.py", "exec")
+    digests = json.loads(json.loads(script.split("ROW_DIGESTS = json.loads(")[1].split(")\n")[0]))
+    assert set(digests) == {"row-3", "row-7"}  # the rows of the cases only
+
+    scope = {"json": json, "ROW_DIGESTS": digests, "example": lambda key: package_row}
+    exec(repro.ROW_CHECK, scope)
+    assert scope["_digests"](package_row) == field_digests(package_row)  # the script's copy of the digest
+    assert scope["example"]("row-3") is package_row
+    note = capsys.readouterr().out
+    assert note.startswith("note: row-3: this is not the row the audit scored: its adapter changed it before scoring, or the data loads "
+                           "differently now (changed: answer; added: hint; removed: task)")
+    assert scope["example"]("row-3") is package_row and scope["example"]("row-7") is package_row
+    assert capsys.readouterr().out == ""  # said once; a row scored as the package gives it: nothing
+
+
 def test_repro_refuses_audits_without_a_recorded_loader(audit_dir):
     payload = json.loads((audit_dir / "probe-results.json").read_text())
     payload["meta"]["loader"] = None

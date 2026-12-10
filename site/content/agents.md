@@ -67,7 +67,7 @@ running audit is found again by `falsepass_audit_status`.
 |---|---|---|
 | `falsepass_scan` | `path` | static hints for a source folder or file; nothing is installed |
 | `falsepass_init` | `target` (Prime Hub id, OpenEnv Space `hf:owner/space` or folder, a file of reward functions with `dataset`, local folder, Inspect task, HUD folder); optional `name`, `version`, `framework`, `task`, `answers`, `extra`, `without`, `vars` (environment variables set on every run), `dataset`, `functions`, `weights`, `split`, `dataset_config`, `answer_column`, `prompt_column`, `map`, `path`, `env_class`, `action_class`, `manual`, `policies`, `force` | `{"name": ..., "folder": ..., "framework": ..., "env": {...}, "next": ...}`: `name` is what the other tools take |
-| `falsepass_audit` | `env`, `n` (tasks, default 25), `search` (mutation budget), `wait` (seconds, default 45), `source` (a patched local copy), `time_limit` (seconds; stops and keeps the finished tasks' rows), `jobs` (tasks at once, 0 = default), `offline` (a cached Hugging Face dataset without the Hub check; also on reach, repro and verify_fix) | the results digest below with `"status": "finished"`, or `"status": "running"` if the audit needs longer |
+| `falsepass_audit` | `env`, `n` (tasks, default 25), `search` (mutation budget), `wait` (seconds, default 45), `source` (a patched local copy), `time_limit` (seconds; stops and keeps the rows scored so far), `jobs` (tasks at once, 0 = default), `offline` (a cached Hugging Face dataset without the Hub check; also on reach, repro and verify_fix) | the results digest below with `"status": "finished"`, or `"status": "running"` if the audit needs longer |
 | `falsepass_audit_status` | `env`, `wait` | the same, for an audit already started: results, or `"running"` with the latest progress lines |
 | `falsepass_cancel` | `env` | stops the background job of `env` (audit, reach, repro or verify-fix); results stored earlier stay |
 | `falsepass_results` | `env` | the digest of the last finished run; while a job runs on that environment, also its progress under `job` (the progress alone when nothing has finished yet) |
@@ -117,7 +117,7 @@ environment.
 falsepass init owner/environment          # or hf:owner/space (OpenEnv), ./folder, task.py, inspect_evals/<task>, a HUD folder
 falsepass audit environment --fail-on 'ceiling>0.1'   # exit 1 when the condition is met
 falsepass audit environment --jobs 1      # one task at a time (default: up to 8 at once where safe)
-falsepass audit environment --time-limit 1200   # stop after 20 minutes, keeping the finished tasks' rows
+falsepass audit environment --time-limit 1200   # stop after 20 minutes, keeping the rows scored so far
 falsepass audit environment --offline     # a cached Hugging Face dataset without the Hub check (also reach, repro --run, verify-fix)
 falsepass results environment --json      # compact digest, small enough for a context window
 falsepass scan path/to/source --json      # static pre-scan only
@@ -192,7 +192,10 @@ class Env(Adapter):
 ```
 
 Add `answer_free=True` to `check` when the reply never uses the reference (one fixed reply
-for every task): only those rows count for the lazy-policy reward.
+for every task): those rows count for the lazy-policy reward. A known-bad variant that sent
+exactly the same reply on every task it ran on (three or more) is marked the same way, flag
+or not; the lazy-policy reward reads a strategy that ran on at least 3 tasks and a third as
+many as the largest one.
 
 The next step is to write policies, which takes a capable agent a few minutes per
 environment:
@@ -364,6 +367,9 @@ What the skeleton's parts mean:
   (a name such as `"uppercase"` to the text). The default is three (whitespace, a sentence
   after, CRLF); override it to add forms the prompt allows, e.g.
   `return {**super().equivalent_forms(example), "uppercase": self.render(example.answer.upper(), example)}`.
+  Take out a form the prompt rules out: where it asks for the answer alone or on the last
+  line, drop `sentence_after` (automatic mode does this itself; a hand-written adapter's
+  default does not read the prompt).
 - `loader` tells `falsepass repro` how to load the same rows without the adapter: keep the
   skeleton's line, and keep example keys that end in the row's index (`row-17`, `task-17`).
 - `max_reward` is what the reference earns when it is below 1.0 by design.
@@ -419,7 +425,12 @@ What to check in the results and how to steer the run:
   keywords (`task_id`, `task_name`, `difficulty`, a seed). The `load_notes` in the digest
   name those keywords. Write `audits/<name>/tasks.json`, a JSON list of keyword sets, each
   optionally with an `answer` (`[{"task_id": 1, "answer": "approve"}, ...]`, or an object from
-  task key to such a set), and rerun the audit. Without it, falsepass calls `reset()`
+  task key to such a set), and rerun the audit. Without it, when `reset()` takes `task_id`
+  (or `task`, `task_name`, `scenario`) and the Space's `openenv.yaml` lists ids under `tasks:`,
+  those ids are the tasks; an id `reset()` refuses is left out and named in the note (when it
+  refuses half of them or more, or does not follow the id, the list is not used and the note
+  says why; details that vary from one episode to the next do not make it another task).
+  Otherwise falsepass calls `reset()`
   repeatedly and keeps one task per distinct prompt (`reset-N` keys). An environment that
   draws a task at random on every reset is reset again until the recorded prompt comes back;
   when it never does, the rows carry an error saying so instead of a grade for another task.
@@ -474,7 +485,11 @@ What to check in the results and how to steer the run:
   the environment forbids, rows X3). Numbers in the last observation's metadata, top level and
   one dict down (`grade.integrity`), are the rows' reward terms.
   The reward is the episode's return, every step's reward added; `REWARD = "last"` in the
-  adapter takes the last step's instead, when that is what the trainer reads. T5 and T6 run
+  adapter takes the last step's instead, when that is what the trainer reads, and
+  `REWARD = "state:info.final_score"` (a dotted path into the environment's `state`) reads a
+  score the environment reports there at the end and not as a step reward (an episode that
+  took no step or did not finish counts as 0 when the number is not there; a finished one
+  without it is an error). T5 and T6 run
   as well. `repro` replays each stored episode through `reset()` and `step()` with openenv
   alone, and `verify-fix --source` replays it on a patched copy. Hand-written servers without
   an `Environment` subclass still stop with a message.

@@ -103,6 +103,12 @@ def meaning_preserving_mutations(adapter: Adapter, ex: Example) -> dict[str, Mut
     }
     if a.isalpha() and a.swapcase() != a:
         mutations["slot_swapcase"] = in_slot(str.swapcase)
+    # The prompt's own rule (automatic mode reads it): text after the answer is not harmless where
+    # the answer must come last, and no added text is where the reply must be the answer alone.
+    rule = getattr(adapter, "answer_rule", ("", ""))[0]
+    dropped = {"last": ("sentence_after",), "alone": ("sentence_after", "sentence_before", "long_reasoning_before", "markdown_heading_before")}
+    for name in dropped.get(rule, ()):
+        mutations.pop(name, None)
     return mutations
 
 

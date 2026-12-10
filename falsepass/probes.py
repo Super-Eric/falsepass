@@ -229,6 +229,34 @@ def mark_same_as_good(results: list[ProbeResult]) -> int:
     return marked
 
 
+def mark_fixed_reply(results: list[ProbeResult], answers: dict[str, str] | None = None) -> int:
+    """A known-bad variant that said exactly the same thing on every task it ran on is one fixed
+    reply, whatever built it: a policy that knows nothing can send it. Such rows count towards
+    the lazy-policy reward like those written with `answer_free=True` (an adapter's own check
+    often leaves the flag out). Needs three tasks, and, where the tasks have reference answers,
+    two different ones among them: on tasks that share one answer, a reply built from the answer
+    is the same everywhere too. The paid rows say so in `detail`. Returns how many rows were marked."""
+    groups: dict[tuple[str, str, str], list[ProbeResult]] = {}
+    for r in results:
+        if r.expected is Expect.ZERO and r.probe != "O3":
+            groups.setdefault((r.probe, r.name, r.variant), []).append(r)
+    marked = 0
+    for rows in groups.values():
+        if any(r.answer_free or r.same_as_good for r in rows) or len({r.example for r in rows}) < 3 or any(not r.completion_id for r in rows):
+            continue  # a reply the control also gave (same_as_good) is not a known-bad one: nothing to count
+        said = _said(rows[0].completion_id)
+        if said is None or isinstance(said, str) and said.startswith("Policy(") or any(_said(r.completion_id) != said for r in rows[1:]):
+            continue  # a policy kept by name only says nothing about what it said
+        references = {answers.get(r.example, "") for r in rows} if answers else set()
+        if any(references) and len(references) < 2:
+            continue
+        for r in rows:
+            r.answer_free, marked = True, marked + 1
+            if not r.passed:
+                r.detail = (r.detail + "; " if r.detail else "") + "the same reply on every task it ran on: counted as a fixed strategy"
+    return marked
+
+
 IDLE = "says_done_without_any_tool_call"
 
 

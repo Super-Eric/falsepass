@@ -387,7 +387,7 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
         "environment": meta["environment"],
         **({"audited_copy": f"{meta['source']}: a local copy (--source), not the release"} if meta.get("source") else {}),
         "meta": {  # the rest of the run's metadata is in probe-results.json
-            **{k: meta[k] for k in ("date", "falsepass", "versions", "examples", "max_reward", "notes", "source") if k in meta},
+            **{k: meta[k] for k in ("date", "falsepass", "versions", "examples", "max_reward", "notes", "source", "commit") if k in meta},
             "adapter": {k: adapter[k] for k in ("format", "answers", "turns", "validity", "note") if adapter.get(k)}
             if isinstance(adapter, dict) else adapter,
         },
@@ -612,7 +612,9 @@ def summary(payload: dict[str, Any]) -> str:
         f"# Probe summary: {meta['environment']}",
         "",
         f"{meta['date']} · falsepass {meta['falsepass']} · {versions} · Python {meta['python']} · "
-        f"{meta['examples']} examples, seed {meta['seed']}",
+        f"{meta['examples']} examples, seed {meta['seed']}"
+        + (f" · source at commit {meta['commit'].split(' ', 1)[0][:12]}{meta['commit'].partition(' ')[1]}{meta['commit'].partition(' ')[2]}"
+           if meta.get("commit") else ""),
         "",
         *_adapter_lines(meta.get("adapter")),
         *([f"- **Time:** {timing_words(meta['timings'])}"] if meta.get("timings") else []),

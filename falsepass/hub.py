@@ -116,6 +116,92 @@ def newer(version: str, than: str) -> bool:
         return False
 
 
+_PEP440 = re.compile(
+    r"v?(?:(?P<epoch>\d+)!)?(?P<release>\d+(?:\.\d+)*)"
+    r"(?:[-_.]?(?P<pre>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>\d*))?"
+    r"(?:-(?P<post_bare>\d+)|[-_.]?(?P<post>post|rev|r)[-_.]?(?P<post_n>\d*))?"
+    r"(?:[-_.]?(?P<dev>dev)[-_.]?(?P<dev_n>\d*))?(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$"
+)
+_INF = float("inf")
+
+
+def _pep440(version: str) -> dict | None:
+    """The parts of a PEP 440 version, None for text that is not one."""
+    found = _PEP440.match(version.strip().lower())
+    if not found:
+        return None
+    release = [int(p) for p in found["release"].split(".")]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+    letter = {"alpha": "a", "beta": "b", "c": "rc", "pre": "rc", "preview": "rc"}.get(found["pre"] or "", found["pre"])
+    pre = (letter, int(found["pre_n"] or 0)) if letter else None
+    post = int(found["post_bare"] or found["post_n"] or 0) if (found["post_bare"] or found["post"]) else None
+    dev = int(found["dev_n"] or 0) if found["dev"] else None
+    return {"epoch": int(found["epoch"] or 0), "release": tuple(release), "pre": pre, "post": post, "dev": dev,
+            "local": found["local"] or "", "given": tuple(int(p) for p in found["release"].split("."))}  # fmt: skip
+
+
+def _pep440_key(v: dict) -> tuple:
+    """Sort key: a dev release before its pre-releases, those before the release, a post release after it."""
+    if v["pre"] is None and v["post"] is None and v["dev"] is not None:
+        pre: tuple = (0,)
+    elif v["pre"] is None:
+        pre = (2,)
+    else:
+        pre = (1, *v["pre"])
+    return (v["epoch"], v["release"], pre, -1 if v["post"] is None else v["post"], _INF if v["dev"] is None else v["dev"])
+
+
+def satisfies(version: str, requirement: str) -> bool:
+    """Whether `version` meets the version part of a requirement such as `openenv>=0.4.2,<1`
+    (the comparison operators of PEP 440, pre-releases allowed; a URL requirement is met by no
+    release, and a version or clause that cannot be read counts as not met)."""
+    text = requirement.split(";")[0]
+    if "@" in text:
+        return False
+    have = _pep440(version)
+    if have is None:
+        return False
+    key = _pep440_key(have)
+    public = (have["epoch"], have["release"], have["pre"], have["post"], have["dev"])
+    for op, wanted in re.findall(r"(===|==|!=|>=|<=|~=|>|<)\s*([\w.*+!-]+)", text):
+        if op == "===":
+            ok = version.strip().lower() == wanted.strip().lower()
+        elif wanted.endswith(".*"):
+            want = _pep440(wanted[:-2])
+            if want is None or op not in ("==", "!="):
+                return False
+            padded = have["given"] + (0,) * (len(want["given"]) - len(have["given"]))
+            ok = (have["epoch"] == want["epoch"] and padded[: len(want["given"])] == want["given"]) == (op == "==")
+        else:
+            want = _pep440(wanted)
+            if want is None:
+                return False
+            other = _pep440_key(want)
+            same = public == (want["epoch"], want["release"], want["pre"], want["post"], want["dev"]) and (
+                not want["local"] or want["local"] == have["local"])  # fmt: skip
+            base = (have["epoch"], have["release"]) == (want["epoch"], want["release"])
+            if op == "==":
+                ok = same
+            elif op == "!=":
+                ok = not same
+            elif op == ">=":
+                ok = key >= other
+            elif op == "<=":
+                ok = key <= other
+            elif op == ">":  # not a post release of the version named, unless that is one itself
+                ok = key > other and not (base and have["post"] is not None and want["post"] is None)
+            elif op == "<":  # not a pre-release of the version named, unless that is one itself
+                ok = key < other and not (base and (have["pre"] or have["dev"] is not None) and not (want["pre"] or want["dev"] is not None))
+            else:  # ~=X.Y.Z: >=X.Y.Z and ==X.Y.*
+                prefix = want["given"][:-1]
+                padded = have["given"] + (0,) * (len(prefix) - len(have["given"]))
+                ok = len(want["given"]) > 1 and key >= other and have["epoch"] == want["epoch"] and padded[: len(prefix)] == prefix
+        if not ok:
+            return False
+    return True
+
+
 def declared_verifiers(dependencies: list[str]) -> str:
     """The verifiers requirement among `dependencies`, e.g. `verifiers>=0.4.0`, or ''."""
     return next((d.strip() for d in dependencies if re.match(r"verifiers\s*(\[|[<>=!~;]|$)", d.strip())), "")
@@ -132,6 +218,8 @@ def describe_local(path: Path) -> dict:
     requirement = declared_verifiers(project.get("dependencies", []))
     code = local_sources(path)
     kind = classify(code) if code else None
+    if kind and kind["generation"] == "v1" and missing_export(code, local_module(path, package)):
+        kind["export_missing"] = True
     return {
         "id": f"local/{package}",
         "package": package,
@@ -144,6 +232,20 @@ def describe_local(path: Path) -> dict:
         "source": str(path),
         "kind": kind,
     }
+
+
+def missing_export(sources: dict[str, bytes], module: str) -> bool:
+    """True when a v1 package's top-level module never names `__all__` (assigned, imported from a
+    submodule, set inside a `try:`): verifiers loads a taskset through that export, so a run
+    addressed by the package's id fails at load. False when the module's file is not among
+    `sources` (nothing to read)."""
+    if not module:
+        return False
+    for name in (f"{module}/__init__.py", f"{module}.py", f"src/{module}/__init__.py", f"src/{module}.py"):
+        if name in sources:
+            code = re.sub(rb"(?m)^\s*#.*$", b"", sources[name])
+            return not re.search(rb"\b__all__\b", code)
+    return False
 
 
 def local_sources(path: Path, limit: int = 200) -> dict[str, bytes]:
