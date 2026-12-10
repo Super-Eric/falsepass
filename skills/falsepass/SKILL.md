@@ -97,6 +97,8 @@ For each lead:
    (`--tasks N` for a sample), with the reference as a control. To count your own
    completion, `--template '\boxed{{answer} \text{ is wrong}}'` fills `{answer}`, `{wrong}`,
    `{answer_in_format}`, `{wrong_in_format}` per task; no counting script needed.
+   `repro` replays audit rows only: a reach row is confirmed by running the same reach
+   call a second time and comparing the counts.
 5. If you have a fix, check it keeps every correct answer that is paid today and run the
    repro again; with a patched copy (of the audit's `src/` or the package),
    `falsepass verify-fix environment --source <folder> --known-good` shows which lines

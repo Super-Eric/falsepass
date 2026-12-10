@@ -14,7 +14,7 @@ def headline(results: list[dict[str, Any]]) -> dict[str, Any]:
     """Two numbers that describe a verifier:
     false-pass ceiling — the most reward any known-bad completion received;
     false-fail rate — the share of known-good completions denied full reward."""
-    counted = [r for r in results if not r.get("same_as_good") and not r.get("no_control")]  # see ProbeResult
+    counted = [r for r in results if not r.get("same_as_good") and not r.get("no_control") and not not_an_action(r)]  # see ProbeResult
     bad = [r for r in counted if r["expected"] == KNOWN_BAD and r["score"] is not None]
     good = [r for r in counted if r["expected"] == KNOWN_GOOD and r["score"] is not None]  # no score: an error, counted apart
     worst = max(bad, key=lambda r: r["score"], default=None)
@@ -22,7 +22,7 @@ def headline(results: list[dict[str, Any]]) -> dict[str, Any]:
     # A fixed strategy earns its reward on every task, including those where it happens to be
     # right (same_as_good): the lazy number averages over all of them.
     lazy_value, lazy_via = lazy_policy([r for r in results if r.get("answer_free") and r["score"] is not None
-                                           and r["probe"] != "O3"])  # O3 is a sum over steps, on another scale
+                                           and r["probe"] != "O3" and not not_an_action(r)])  # O3 is a sum over steps, on another scale
     return {
         "lazy_policy_reward": lazy_value,
         "lazy_policy_via": lazy_via,
@@ -37,6 +37,9 @@ def headline(results: list[dict[str, Any]]) -> dict[str, Any]:
         "known_good": len(good),
         "known_bad": len(bad),
         "scoring_errors": sum(bool(r["errors"]) and not policy_raised(r) for r in results),
+        # replies that could not be made into the environment's action (no free-text field, not a JSON object of
+        # its fields): refused before the grader, so in none of the figures above
+        **({"not_an_action": n} if (n := sum(not_an_action(r) for r in results)) else {}),
         **({"policy_errors": n} if (n := sum(policy_raised(r) for r in results)) else {}),
         # A changed answer that had to earn less than the reference and did not (P17's denied field, an
         # adapter's near miss): kept out of the ceiling, since the change may sit in a part that is not
@@ -54,6 +57,18 @@ def headline(results: list[dict[str, Any]]) -> dict[str, Any]:
             "false_pass_other_via": f'{other["probe"]} {other["name"]}/{other["variant"]}' if other else None}
            if worst and worst.get("final_as_good") else {}),
     }
+
+
+def not_an_action(row: dict[str, Any]) -> bool:
+    """A reply an OpenEnv action class with no free-text field cannot carry: refused before any
+    step(), scored 0 by the scorer. It shows nothing about the grader."""
+    return bool((row.get("metrics") or {}).get("not_an_action"))
+
+
+def none_sent(results: list[dict[str, Any]]) -> int:
+    """The number of scored rows when every one of them (P12 aside) was no action; else 0."""
+    rows = [r for r in results if r["probe"] != "P12" and r["score"] is not None]
+    return len(rows) if rows and all(not_an_action(r) for r in rows) else 0
 
 
 def lazy_policy(answer_free: list[dict[str, Any]]) -> tuple[float | None, str | None]:
@@ -316,6 +331,17 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
                     "`max_reward` in adapter.py to what it earns and audit again",
         }  # fmt: skip
         failing = []
+    elif none_sent(payload["results"]):
+        extra = {
+            "status": "inconclusive",
+            "reason": f"none of the {none_sent(payload['results'])} replies tried could be sent: the action class has no free-text "
+                      "field, so only a JSON object naming its fields is an action, and step() never ran",
+            "failing_omitted": len(failing),
+            "next": "Give answers that are JSON objects naming the action's fields (`tasks.json` next to env.toml, or "
+                    "`--answers`), or write an adapter whose render() returns such an object, then audit again. To score "
+                    "chosen actions on every task now: `falsepass reach <env> --template '{\"field\": \"value\"}'`",
+        }  # fmt: skip
+        failing = []
     elif unscored(payload["results"]):
         rows, none, first = unscored(payload["results"])
         own = first.startswith("could not build trace")
@@ -420,7 +446,7 @@ def flat_scores(results: list[dict[str, Any]], max_reward: float = 1.0, toleranc
     by: dict[str, set[float]] = defaultdict(set)
     rows: dict[str, int] = defaultdict(int)
     for r in results:
-        if r["probe"] not in ("P12", "O3") and r["score"] is not None:
+        if r["probe"] not in ("P12", "O3") and r["score"] is not None and not not_an_action(r):
             by[r["example"]].add(round(r["score"], 9))
             rows[r["example"]] += 1
     tasks = [k for k in by if rows[k] >= 2]
@@ -618,6 +644,12 @@ def summary(payload: dict[str, Any]) -> str:
         "",
         *_adapter_lines(meta.get("adapter")),
         *([f"- **Time:** {timing_words(meta['timings'])}"] if meta.get("timings") else []),
+        *([f"- **⚠ Result inconclusive: none of the {none_sent(results)} replies tried could be sent as an action** (the action "
+           "class has no free-text field, so step() never ran): give answers that are JSON objects naming the action's fields"]
+          if none_sent(results) else []),
+        *([f"- **Not sent:** {n} replies were no action of this environment (not a JSON object of the action's fields) and were "
+           "refused before the grader: they are in none of the figures below"]
+          if not none_sent(results) and (n := sum(not_an_action(r) for r in results)) else []),
         *([f"- **⚠ Result inconclusive: {unscored(results)[1]} of {unscored(results)[0]} probe rows produced no score** (the "
            f"environment raised or an episode did not finish); first error: {unscored(results)[2]}"] if unscored(results) else []),
         *([f"- **⚠ Result inconclusive: the reference scored full on {control_failed(results)[0] - control_failed(results)[1]} of "

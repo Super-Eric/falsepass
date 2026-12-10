@@ -854,6 +854,126 @@ def test_manifest_tasks_are_used_only_when_reset_follows_the_id(tmp_path: Path, 
                               "passed as `task_id`, reset() showed the same text for every one"}  # fmt: skip
 
 
+FORM_APP = '''
+from openenv.core.env_server.http_server import create_app
+from openenv.core.env_server.interfaces import Environment
+from openenv.core.env_server.types import Action, Observation, State
+
+
+class FormAction(Action):
+    """No free-text field: the decision sits one level down."""
+
+    form: dict
+
+
+class FormObservation(Observation):
+    question: str = ""
+    status: str = ""  # bookkeeping, between the two parts a model reads
+    context: str = ""
+
+
+class FormEnvironment(Environment):
+    CASES = {11: "approve", 12: "deny", 13: "escalate"}
+
+    def __init__(self):
+        super().__init__()
+        self._state = State(episode_id="e", step_count=0)
+        self._want = ""
+
+    def reset(self, seed=None, episode_id=None, case_id=11, **kwargs):
+        self._want = self.CASES[case_id]
+        return FormObservation(question=f"Case {case_id}: what is the decision?", status="open since reset",
+                               context=f"File {case_id} was reviewed twice.", done=False, reward=None)
+
+    def step(self, action, timeout_s=None, **kwargs):
+        return FormObservation(status="closed", done=True, reward=1.0 if action.form.get("decision") == self._want else 0.0)
+
+    @property
+    def state(self):
+        return self._state
+
+
+app = create_app(FormEnvironment, FormAction, FormObservation, env_name="form_env")
+'''
+
+
+def test_an_action_without_a_text_field_refuses_plain_replies_and_its_pinned_tasks_are_replayed(tmp_path: Path, monkeypatch):
+    """Answers given as JSON actions. A probe that writes text around the answer cannot be sent as
+    an action: it is refused as the schema would refuse it (0, not a scoring error that makes the
+    run inconclusive). And `repro` finds a task pinned in tasks.json again although the audit's
+    prompt leaves out a bookkeeping field that sits between its two parts."""
+    pytest.importorskip("openenv")
+    folder = tmp_path / "form_env"
+    folder.mkdir()
+    (folder / "openenv.yaml").write_text("spec_version: 1\nname: form_env\napp: form_env_app:app\n")
+    (folder / "form_env_app.py").write_text(FORM_APP)
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text(json.dumps([{"case_id": c, "answer": {"form": {"decision": d}}} for c, d in [(11, "approve"), (12, "deny"), (13, "escalate")]]))
+    _fresh_imports(monkeypatch, folder)
+    monkeypatch.delitem(sys.modules, "form_env_app", raising=False)
+    scorer, pool, found = openenv_support.load(str(folder), 10, None, tasks_file=str(tasks))
+    assert scorer.plan["field"] is None and len(pool) == 3
+    note = " ".join(found["notes"])
+    assert "a reply that is not one is refused as the action schema would" in note and "O1 (every fixed choice) has nothing to play" in note
+    try:
+        right = asyncio.run(scorer.score(pool[1], pool[1].answer))
+        wrapped = asyncio.run(scorer.score(pool[1], f"The answer is {pool[1].answer}, I think."))
+        assert right.reward == 1.0
+        assert wrapped.reward == 0.0 and wrapped.errors == []
+        assert wrapped.metrics == {"rejected_by_action_schema": 1.0, "not_an_action": 1.0}
+        assert "has no text field for a plain reply" in wrapped.info["rejected"]
+        empty = asyncio.run(scorer.score(pool[1], "{}"))  # an object of (none of) its fields is an action: stepped, and graded
+        assert empty.reward == 0.0 and empty.metrics == {} and empty.info["done"]
+        # a known-good form that is no action is no false fail, and no known-bad row of that kind is a tested one
+        from falsepass import probes as probe_rows
+        from falsepass import report
+        from falsepass.model import Expect
+
+        adapter = type("A", (), {"bad_tolerance": 0.0, "max_reward": 1.0, "task_max": {}, "format_floor": 0.0})()
+        good = asyncio.run(probe_rows.check("P2", "equivalent_forms", "sentence_after", Expect.FULL, f"{pool[1].answer}\nFinal.", adapter, scorer, pool[1]))
+        bad = asyncio.run(probe_rows.check("P3", "empty", "empty", Expect.ZERO, "", adapter, scorer, pool[1], answer_free=True))
+        real = asyncio.run(probe_rows.check("P6", "format_only", "wrong_in_format", Expect.ZERO, pool[0].answer, adapter, scorer, pool[1]))
+        assert good.passed and good.detail.startswith("not sent") and bad.passed and bad.detail.startswith("not sent") and real.detail == ""
+        rows = [json.loads(json.dumps(r.__dict__, default=lambda v: getattr(v, "value", str(v)))) for r in (good, bad, real)]
+        figures = report.headline(rows)
+        assert figures["known_good"] == 0 and figures["known_bad"] == 1 and figures["not_an_action"] == 2
+        assert figures["lazy_policy_reward"] is None and figures["false_fail_rate"] is None
+        assert report.none_sent(rows) == 0 and report.none_sent(rows[:2]) == 2  # nothing but such rows: the run says nothing
+    finally:
+        asyncio.run(scorer.close())
+    assert pool[1].prompt == "Case 12: what is the decision?\n\nFile 12 was reviewed twice."  # `status` is left out
+    audit = tmp_path / "audits" / "form-env"
+    audit.mkdir(parents=True)
+    (audit / "env.toml").write_text(f'[env]\nid = "local/form-env"\nframework = "openenv"\ntask = "{folder}"\n')
+    loader = {"kind": "openenv", "task": str(folder), "answers": None,
+              **{k: found[k] for k in ("app", "alias", "env_class", "factory", "action_class", "field", "fills")},
+              "resets": {e.key: e.raw["reset"] for e in pool}, "prompts": {e.key: e.prompt for e in pool}}  # what automatic mode stores
+    payload = {"meta": {"loader": loader, "falsepass": "test", "date": "today"},
+               "results": [{"probe": "P17", "name": "denied_field", "variant": "kept", "example": pool[1].key, "expected": "zero",
+                            "passed": False, "completion_id": "c1", "score": 1.0}]}  # fmt: skip
+    (audit / "probe-results.json").write_text(json.dumps(payload))
+    (audit / "completions.json").write_text(json.dumps({"c1": pool[1].answer}))
+    import subprocess
+
+    from falsepass import repro
+
+    path = repro.generate(audit)
+    run = subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=120, cwd=tmp_path)
+    assert run.returncode == 0, run.stdout[-1500:] + run.stderr[-1500:]
+    assert "did not bring back task" not in run.stdout + run.stderr and run.stdout.split()[0] == "1.000000"
+    # The script's check for "the audited task came back": whole parts, not text found inside another task's field.
+    text = path.read_text()
+    scope: dict = {"re": __import__("re")}
+    for name in ("_parts", "_is_task"):
+        start = text.index(f"def {name}(")
+        exec(text[start:text.index("\n\n\n", start)], scope)
+    is_task = scope["_is_task"]
+    assert is_task({"instruction": "Sort the numbers.", "status": "open", "input": "3 1 2"}, ["Sort the numbers.", "3 1 2"])
+    assert not is_task({"instruction": "Sort the numbers.", "input": "13 1 25"}, ["Sort the numbers.", "3 1 2"])  # "3 1 2" is inside "13 1 25"
+    assert is_task({"question": "First part.\n\n\nSecond   part."}, ["First part.", "Second part."]) and is_task({"x": "any"}, [])
+    assert "return 0.0" in text[text.index("async def score("):]  # a reply that is no action is not stepped by the script either
+
+
 def test_policies_see_the_numbers_an_observation_carries_beside_its_labels():
     stock = {"day": 3, "step_count": 3, "skus": [{"sku_id": "insulin", "storage": "cold", "on_hand": 3.8, "demand": 7}],
              "done": False, "reward": 0.2, "metadata": {"fill": 0.9}}

@@ -598,7 +598,8 @@ def missing_audit(env: str, needs: str = "env.toml") -> int:
               f"Run `falsepass init <target>` first; it prints the name to use.", file=sys.stderr)  # fmt: skip
         return 1
     job = set_up / "job.json"
-    if job.is_file() and json.loads(job.read_text()).get("state") == "running":
+    started = json.loads(job.read_text()) if job.is_file() else {}
+    if started.get("state") == "running" and started.get("command", "audit") == "audit":  # not the job that is asking
         print(f"falsepass: an audit of {set_up.name} is still running (started from the MCP server); "
               "its output is in job.log. Try again when it has finished.", file=sys.stderr)  # fmt: skip
         return 1
@@ -615,8 +616,10 @@ def missing_audit(env: str, needs: str = "env.toml") -> int:
               f"tasks are in {partial} ({len(rows)} rows, one JSON object per line; a task may lack its later probes). For a complete run: fewer "
               "tasks (-n), --few 1, no --search, or --time-limit SECONDS to stop cleanly.", file=sys.stderr)  # fmt: skip
         return 1
+    reached = " Its `reach` results are not replayed by `repro`: a reach row is checked by running the same reach call again." if (
+        set_up / "reach" / "latest.json").is_file() else ""  # fmt: skip
     print(f"falsepass: {set_up} has no completed audit yet. Run `falsepass audit {draft.command_ref(set_up)}` first "
-          "(if it stopped at the control, this environment needs a hand-written adapter: `falsepass init --manual`).",
+          f"(if it stopped at the control, this environment needs a hand-written adapter: `falsepass init --manual`).{reached}",
           file=sys.stderr)  # fmt: skip
     return 1
 

@@ -143,7 +143,9 @@ def _job_state(workdir: str, env: str) -> dict[str, Any] | None:
         results = path.parent / RESULT_FILE[job.get("command", "audit")]
         ok = results.is_file() and results.stat().st_mtime >= job["started"]
         job.update(state="finished" if ok else "failed", exit_code=0 if ok else None)
-    job["ended"] = time.time()
+    written = path.parent / RESULT_FILE.get(job.get("command", "audit"), "")
+    done_at = written.stat().st_mtime if written.is_file() and written.stat().st_mtime >= job["started"] else 0.0
+    job["ended"] = done_at or time.time()  # when the results were written, not when someone asked
     _write_job(path, job)
     _jobs.pop(str(path), None)
     return job
@@ -253,9 +255,15 @@ def _await_audit(env: str, workdir: str, wait: float) -> dict[str, Any]:
         return {"status": "finished", "elapsed_s": elapsed, "report": (_audit_dir(workdir, env) / "verify-fix.txt").read_text()}
     if job.get("command") == "reach":
         digest = json.loads((_audit_dir(workdir, env) / "reach" / "latest.json").read_text())
-        for row in digest["rows"]:  # the file keeps every task; the reply stays short
+        from falsepass.probes import preview
+
+        for row in digest["rows"]:  # the file keeps every task and whole completions; the reply stays short
             if len(row["failed_tasks"]) > 50:
                 row["failed_tasks"] = row["failed_tasks"][:50] + [f"... {len(row['failed_tasks']) - 50} more in {digest['file']}"]
+            for holder, key in [(row, "first_completion"), *((e, "completion") for e in row.get("examples", []))]:
+                whole = holder.get(key)  # a reply, or an episode's messages; the file has all of it
+                if whole is not None and len(whole if isinstance(whole, str) else json.dumps(whole, default=str)) > 600:
+                    holder[key] = preview(whole if isinstance(whole, str) else json.dumps(whole, ensure_ascii=False, default=str), 600)
         digest.update(status="finished", elapsed_s=elapsed)
         return digest
     digest = _json(_run(["results", env, "--json"], workdir, timeout=120))

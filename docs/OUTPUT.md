@@ -150,6 +150,13 @@ policy run whose tool calls all failed, or whose solver (X0) earned less than th
 at least half the tasks, is `inconclusive`; probe-results.json keeps the counts under
 `meta.tool_calls` (`tool_calls`, `failed`, `first_failure`).
 
+`headline.not_an_action` (OpenEnv, an action class with no free-text field) counts replies
+that were not a JSON object of the action's fields: refused before any `step()`, scored 0
+with the terms `rejected_by_action_schema` and `not_an_action`, their rows passed with a
+detail that starts `not sent`, and left out of the ceiling, the lazy-policy reward, the
+false-fail rate and the `known_good` / `known_bad` counts. When no reply at all could be
+sent the run is `inconclusive`.
+
 `reward_terms` (when the reward has named terms) says which part of the reward paid on
 known-bad and fixed-strategy rows: `{"term": "format_reward", "weight": 0.2, "nonzero_share":
 0.82, "mean": 0.164}` per term, the same as summary.md's "Reward terms" table. A correctness
@@ -193,7 +200,11 @@ With `--source` (MCP `source`) the result carries `source` and the output is sto
 `<script>.source.output.txt`, apart from the unpatched baseline. When every case raised, the
 result has `inconclusive` (the first exception line) and MCP returns status `inconclusive`.
 `cases` and `reproduced` appear for scripts `falsepass repro` wrote: `reproduced` counts the
-cases that still miss what a correct verifier gives. A first run that fails gives `error`
+cases that still miss what a correct verifier gives. Each line of the output is
+`<observed>  expected <bound>  <probe> <name>/<variant> on <task>`: the bound is `0`, `full`,
+or, for a row that must earn less than the reference (`below_reference`), the reference's
+own score on that task (`<1.000000`). `repro` replays audit rows only; a `reach` row
+is checked by running the same reach call again. A first run that fails gives `error`
 and `stderr` instead, and nothing is stored.
 
 ## reach/<probe>.json
@@ -222,6 +233,11 @@ exceed `failed`. `not_applicable` counts tasks where the probe writes no such co
 (P16 on a task with no free-text field, for example), so `tasks` can be smaller than
 `tasks_counted`. The answer format is inferred again for this run; `note` says so when
 it differs from the audit's. `latest.json` is the same document plus `file`, its path.
+The MCP reply is that document made short: `failed_tasks` holds the first 50 and a last
+entry `"... N more in <file>"`, and a completion longer than 600 characters is a preview
+of its start and end, `first_completion` included (the file has all of it; reach
+completions are not in `completions.json`). A row has `not_an_action` when replies were
+refused before the grader, see `headline.not_an_action` above.
 
 `meta.timings` is the audit's (total, set-up, seconds per phase: `load`, `prepare`, `catalog`,
 `reach`, `close`; `jobs`; `hub_checked`), and the text output ends with a `time:` line.

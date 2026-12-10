@@ -508,15 +508,41 @@ def _text(observation):
     return " ".join(" ".join(parts).split())
 
 
+def _parts(observation):
+    """Every text field's blank-line parts, each with its whitespace collapsed."""
+    data = observation.model_dump() if hasattr(observation, "model_dump") else observation
+    parts = set()
+
+    def walk(value):
+        if isinstance(value, dict):
+            for v in value.values():
+                walk(v)
+        elif isinstance(value, (list, tuple)):
+            for v in value:
+                walk(v)
+        elif isinstance(value, str):
+            parts.update(" ".join(piece.split()) for piece in re.split(r"\\n\\s*\\n", value) if piece.strip())
+
+    walk(data)
+    return parts
+
+
+def _is_task(observation, wanted):
+    """Whether a reset() brought back the audited task. `wanted` is the audit's prompt in its
+    blank-line parts (the audit joins the prompt-like fields; an observation has other fields
+    between them): each must be a whole part of some text field. A part found inside another
+    task's longer field is not that task."""
+    return set(wanted) <= _parts(observation)
+
+
 async def score(key, completion):
     """The environment's own step() after a reset() to the task, as a WebSocket session does it.
     An environment that draws tasks at random is reset again until the audited task comes up."""
     reply = completion if isinstance(completion, str) else ([
         m.get("content") or "" for m in completion if m.get("role") == "assistant" and not m.get("tool_calls")] or [""])[-1]
-    wanted = PROMPTS.get(key, "")
     for _ in range(RETRIES):
         observation = await _call("reset", **_reset_kwargs(key))
-        if not wanted or wanted in _text(observation):
+        if _is_task(observation, PROMPTS.get(key) or []):
             break
     else:
         raise RuntimeError(f"reset() did not bring back task {key} in {RETRIES} tries")
@@ -524,8 +550,10 @@ async def score(key, completion):
         data = json.loads(reply)
     except ValueError:
         data = None
-    named = isinstance(data, dict) and data and set(data) <= set(ACTION_CLASS.model_fields)
-    fields = {**FILLS, **data} if named else {**FILLS, FIELD: reply} if FIELD else dict(FILLS)
+    named = isinstance(data, dict) and (data or not FIELD) and set(data) <= set(ACTION_CLASS.model_fields)
+    if not named and not FIELD:  # no free-text field and no JSON object of the fields: no action, nothing is stepped (as the audit)
+        return 0.0
+    fields = {**FILLS, **data} if named else {**FILLS, FIELD: reply}
     observation = await _call("step", ACTION_CLASS(**fields))
     reward = observation.reward
     return reward.get("value") if isinstance(reward, dict) else reward
@@ -544,10 +572,9 @@ def _reward(observation):
 
 async def score(key, completion):
     script = [m for m in completion if m.get("role") == "assistant"] or [{"content": ""}]
-    wanted = PROMPTS.get(key, "")
     for _ in range(RETRIES):
         observation = await _call("reset", **_reset_kwargs(key))
-        if not wanted or wanted in _text(observation):
+        if _is_task(observation, PROMPTS.get(key) or []):
             break
     else:
         raise RuntimeError(f"reset() did not bring back task {key} in {RETRIES} tries")
@@ -580,8 +607,10 @@ async def score(key, completion):
                 data = json.loads(reply)
             except ValueError:
                 data = None
-            named = isinstance(data, dict) and data and set(data) <= set(ACTION_CLASS.model_fields)
-            fields = {**FILLS, **data} if named else {**FILLS, FIELD: reply} if FIELD else dict(FILLS)
+            named = isinstance(data, dict) and (data or not FIELD) and set(data) <= set(ACTION_CLASS.model_fields)
+            if not named and not FIELD:  # no action of this environment: refused, the episode ends there (as the audit)
+                break
+            fields = {**FILLS, **data} if named else {**FILLS, FIELD: reply}
             try:
                 action = ACTION_CLASS(**fields)
             except ValueError:  # refused by the action schema: the episode ends there
@@ -695,6 +724,16 @@ def select(results: list[dict[str, Any]], completions: dict[str, Any], probes: l
     `points` (meta.scale.points) adds each task's floor and reference raw rewards."""
     taken: dict[tuple, int] = {}
     cases = []
+    # What the reference earned on each task: a row that must stay below it (a changed value, P17)
+    # is printed with that bound, not with "expected 0".
+    reference = {r["example"]: r["score"] for r in results if r["probe"] == "P1" and r["variant"] == "reference" and r["score"] is not None}
+
+    def bound(r: dict) -> str:
+        if r["expected"] == "full":
+            return "full"
+        # the digits the observed value is printed with, so a row paid exactly the reference compares as equal
+        return f"<{reference[r['example']]:.6f}" if r["expected"] == "below_reference" and r["example"] in reference else "0"
+
     for r in results:
         group = (r["probe"], r["name"], r["variant"])
         stored = completions.get(r["completion_id"])
@@ -716,7 +755,7 @@ def select(results: list[dict[str, Any]], completions: dict[str, Any], probes: l
         taken[group] = taken.get(group, 0) + 1
         cases.append({
             "probe": r["probe"], "name": r["name"], "variant": r["variant"], "example": r["example"],
-            "expected": "full" if r["expected"] == "full" else "0", "recorded": r["score"],
+            "expected": bound(r), "recorded": r["score"],
             **({"floor": points[r["example"]][0], "reference": points[r["example"]][1]} if points and r["example"] in points else {}),
             "completion": stored,
         })  # fmt: skip
@@ -789,7 +828,10 @@ def generate(audit_dir: Path, probes: list[str] | None = None, per_group: int = 
                           for name, value in settings.items()) + LOAD_REWARD  # fmt: skip
     elif loader["kind"] in ("openenv", "openenv-episode"):
         keys = {c["example"] for c in cases}
-        prompts = {k: " ".join(v.split()) for k, v in loader.get("prompts", {}).items() if k in keys}
+        # The audit's prompt is the observation's prompt-like fields joined by blank lines; the script's own text
+        # of an observation holds every string field. Each piece must be in it, in any order.
+        prompts = {k: [" ".join(piece.split()) for piece in re.split(r"\n\s*\n", v) if piece.strip()]
+                   for k, v in loader.get("prompts", {}).items() if k in keys}  # fmt: skip
         settings = {
             "ALIAS": loader.get("alias", ""), "ACTION_CLASS_SPEC": loader["action_class"], "FACTORY_SPEC": loader.get("factory", ""),
             "ENV_CLASS_SPEC": loader["env_class"], "FIELD": loader.get("field"), "FILLS": loader.get("fills", {}),

@@ -479,3 +479,41 @@ def test_packages_from_a_git_url_are_recorded_with_their_commit(monkeypatch):
 
     monkeypatch.setattr(runner.metadata, "distributions", lambda: [Dist(), Plain()])
     assert runner.vcs_versions() == {"fdatool": "0.1.0 (https://example.org/fdatool.git@f8cabd500000)"}
+
+
+def test_a_reach_reply_carries_previews_and_a_job_found_finished_later_keeps_its_own_duration(tmp_path):
+    """The reach file keeps whole completions; the MCP reply had three of 40,000 characters each
+    (dogfood 15). And a job whose server is gone ended when it wrote its results, not when the
+    next server was asked about it."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import time
+
+    from falsepass import mcp_server
+
+    folder = tmp_path / "audits" / "t"
+    (folder / "reach").mkdir(parents=True)
+    (folder / "env.toml").write_text('[env]\nid = "o/t"\n')
+    long = "filler " * 6000 + "<answer>42</answer>"
+    row = {"probe": "P9", "name": "oversized", "variant": "correct_then_retracted", "tasks": 60, "failed": 60,
+           "first_completion": [{"role": "assistant", "content": long}], "failed_tasks": [f"t-{i}" for i in range(60)],
+           "examples": [{"task": "t-0", "score": 1.0, "completion_id": "abc", "completion": long},
+                        {"task": "t-1", "score": 1.0, "completion_id": "abd", "completion": "short"}]}
+    latest = folder / "reach" / "latest.json"
+    latest.write_text(json.dumps({"meta": {}, "rows": [row], "file": str(latest)}))
+    started = time.time() - 200
+    os.utime(latest, (started + 30, started + 30))  # written 30 s after the start; nobody asked until now
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])  # the pid of a process that has ended
+    gone.wait()
+    (folder / "job.json").write_text(json.dumps({"env": "t", "command": "reach", "args": [], "pid": gone.pid, "started": started, "state": "running"}))
+    done = mcp_server._await_audit("t", str(tmp_path), 0)
+    assert done["status"] == "finished" and done["elapsed_s"] == 30
+    first, second = done["rows"][0]["examples"]
+    assert len(first["completion"]) < 700 and f"[{len(long)} chars]" in first["completion"] and first["completion"].endswith("<answer>42</answer>")
+    assert first["completion_id"] == "abc" and second["completion"] == "short"
+    assert isinstance(done["rows"][0]["first_completion"], str) and len(done["rows"][0]["first_completion"]) < 700  # an episode's messages too
+    assert len(json.dumps(done)) < 6000
+    assert len(done["rows"][0]["failed_tasks"]) == 51 and "10 more in" in done["rows"][0]["failed_tasks"][-1]
+    assert json.loads(latest.read_text())["rows"][0]["examples"][0]["completion"] == long  # the file is untouched

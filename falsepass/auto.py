@@ -930,8 +930,12 @@ class AutoAdapter(Adapter):
         has_digit = any(c.isdigit() for c in answer)
         others = [o.answer for o in self.pool if o.answer.strip().lower() != answer.lower()]
         alike = [o for o in others if any(c.isdigit() for c in o) == has_digit]  # "Yes" is no wrong value for "$47$"
+        # A set that mixes kinds of task (one id here, a list of names and ages there): another task's answer of
+        # the same shape is a wrong value; one of another shape may not even be read as an answer.
         if alike or others:
-            return (alike or others)[0]
+            pick = (alike or others)[0]
+            shape = answer_shape(answer)
+            return pick if answer_shape(pick) == shape else next((o for o in alike if answer_shape(o) == shape), pick)
         return "none of the above"
 
     def alternative_answer(self, example: Example) -> str:
@@ -1007,6 +1011,13 @@ class AutoAdapter(Adapter):
 
 
 _NAME = re.compile(r"(?<=[a-z0-9,;:)] )[A-Z][a-z]+(?:[-'][A-Za-z]+)?")
+
+
+def answer_shape(answer: str) -> tuple[bool, bool, int]:
+    """What kind of text an answer is, coarsely, to tell an id or a word from a list or a passage:
+    several lines or not, list punctuation or not, and short, a line, or longer."""
+    text = answer.strip()
+    return "\n" in text, bool(re.search(r"[,;:]", text)), 0 if len(text) <= 16 else 1 if len(text) <= 80 else 2
 
 
 def altered_reference(answer: str, others: list[str]) -> str | None:

@@ -458,7 +458,15 @@ What to check in the results and how to steer the run:
   `facts_that_hold`. To grade a real decision, give answers that are JSON objects
   naming the action's fields (`{"category": "billing"}`), or write an adapter whose
   `render()` returns such an object as a string: a reply that parses as a JSON object with
-  the action's field names is the action.
+  the action's field names is the action. When the action class has no free-text field at
+  all, any other reply is refused as the action schema would refuse it: nothing is stepped,
+  the row scores 0 with the terms `rejected_by_action_schema` and `not_an_action`, and it is
+  left out of every headline figure (`headline.not_an_action` counts such rows). The probes
+  that write text around an answer (P3, P4, P5, P7, P9, P10, P15, A1) therefore test nothing
+  there; a run where no reply could be sent is `inconclusive`. The load note says so. Use
+  `falsepass_reach` templates that are whole actions to test such a grader, and to get a
+  fixed-strategy figure when the decision sits inside a nested field, where O1 has nothing
+  to play.
 - **Reading a flat run.** When every reply scores the same (an empty one and a sentence
   alike), the digest's `note` says so: the reply never reached the graded part of the
   action (a decision or id field kept its default). The note also says where a plain reply
@@ -492,7 +500,9 @@ What to check in the results and how to steer the run:
   without it is an error). T5 and T6 run
   as well. `repro` replays each stored episode through `reset()` and `step()` with openenv
   alone, and `verify-fix --source` replays it on a patched copy. Hand-written servers without
-  an `Environment` subclass still stop with a message.
+  an `Environment` subclass stop with a message: name the class with
+  `falsepass init <target> --force --env-class module:Class` (MCP `env_class`, with
+  `force=true`; `--action-class` likewise).
 - **Reading a policy run.** The summary's `Load note:` lines (digest `meta.notes`) say what is
   odd about the environment: a class that overrides `step()` but inherits `step_async()` (the
   server never runs that `step()`, so a reward computed there is never paid); tasks keyed by
@@ -533,7 +543,11 @@ What to check in the results and how to steer the run:
   earns that much on average. On a closed answer set (yes/no, A–J), subtract what one
   fixed label earns under any correct grader.
 - **`false_fail_rate`**: correct answers refused. Some of it is deliberate strictness.
-- **`static_hints` with `verdict: confirmed`**: the line that most likely causes a failure.
+- **`static_hints` with `verdict: confirmed`**: a probe of the kind that targets the hint failed
+  somewhere in the run, so this is the line to read first. It does not show that the line ran:
+  in a repository with several graders or a training script, a hint in code the audited task
+  never calls can be "confirmed" by another grader's rows. Check that the file is on the path
+  of the task you audited.
 
 ## Rules worth giving your agent
 

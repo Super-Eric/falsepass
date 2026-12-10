@@ -175,6 +175,8 @@ async def check(
         passed = judge(expected, score.reward, adapter, "" if probe == "P1" else example.key,
                        0.0 if probe == "P6" else getattr(adapter, "format_floor", 0.0))
         detail = "" if passed else f"expected {expected.value}, got {score.reward}"
+    if score.metrics.get("not_an_action"):  # refused before the grader (OpenEnv, no free-text field): no judgement
+        passed, detail = True, "not sent: the reply is no action of this environment (not a JSON object of the action's fields)"
     return ProbeResult(
         probe, name, variant, example.key, expected, score.reward, passed,
         detail, preview(completion), score.metrics, score.errors, answer_free,

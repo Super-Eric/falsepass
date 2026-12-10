@@ -390,3 +390,20 @@ def test_a_requirement_is_checked_the_way_pep_440_orders_versions():
              ("1.0.0", "openenv @ git+https://example.invalid/x.git"), ("1!1.0", "openenv>=2,<1!0")]  # fmt: skip
     assert [pair for pair in met if not hub.satisfies(*pair)] == []
     assert [pair for pair in unmet if hub.satisfies(*pair)] == []
+
+
+def test_a_folder_with_no_audit_is_not_said_to_be_running_by_the_job_that_asks(tmp_path: Path, monkeypatch, capsys):
+    """Started from the MCP server, `repro` is itself a running job in job.json. On a folder that has
+    only `reach` results it said "an audit is still running"; it now says what is missing."""
+    monkeypatch.chdir(tmp_path)
+    audit = tmp_path / "audits" / "only-reach"
+    (audit / "reach").mkdir(parents=True)
+    (audit / "env.toml").write_text('[env]\nid = "local/x"\npackage = "x"\n')
+    (audit / "reach" / "latest.json").write_text("{}")
+    (audit / "job.json").write_text(json.dumps({"state": "running", "command": "repro", "pid": 1, "started": 0}))
+    assert cli.main(["repro", "only-reach"]) == 1
+    said = capsys.readouterr().err
+    assert "still running" not in said and "has no completed audit yet" in said and "a reach row is checked by running the same reach call again" in said
+    (audit / "job.json").write_text(json.dumps({"state": "running", "command": "audit", "pid": 1, "started": 0}))
+    assert cli.main(["repro", "only-reach"]) == 1
+    assert "an audit of only-reach is still running" in capsys.readouterr().err

@@ -473,6 +473,28 @@ def test_the_prompts_own_format_rule_decides_what_a_harmless_sentence_is():
     assert letters._answer_rule(letters.pool) == ("", "")
 
 
+def test_the_wrong_value_has_the_shape_of_the_right_one_where_a_set_mixes_kinds_of_task():
+    """One kind of task wants an id, another a list of names and ages. An id task's wrong value is
+    another id, not a list in which the right id may be the only id there is."""
+    from falsepass.auto import AutoAdapter, answer_shape
+
+    adapter = AutoAdapter({"id": "toy/mixed", "package": "toy"})
+    adapter.pool = [Example("row-0", "Who is how old?", "Max: 21, Ada: 65"), Example("row-1", "Which moment cannot be?", "S03"),
+                    Example("row-2", "Who is how old?", "Bo: 30, Cy: 44"), Example("row-3", "Which moment cannot be?", "S17")]
+    adapter._classify_pool()
+    assert adapter.wrong_answer(adapter.pool[1]) == "S17" and adapter.wrong_answer(adapter.pool[0]) == "Bo: 30, Cy: 44"
+    assert answer_shape("S03") == answer_shape("S17") != answer_shape("Max: 21, Ada: 65")
+    plain = AutoAdapter({"id": "toy/plain", "package": "toy"})  # one kind of task: the pick it always made, whatever the spelling
+    plain.pool = [Example("row-0", "q", "Paris"), Example("row-1", "q", "New York"), Example("row-2", "q", "Berlin"),
+                  Example("row-3", "q", "1/2"), Example("row-4", "q", "7"), Example("row-5", "q", "2/4")]
+    plain._classify_pool()
+    assert plain.wrong_answer(plain.pool[0]) == "New York" and plain.wrong_answer(plain.pool[3]) == "7"
+    lone = AutoAdapter({"id": "toy/lone", "package": "toy"})
+    lone.pool = [Example("row-0", "q", "S03"), Example("row-1", "q", "Max: 21, Ada: 65")]
+    lone._classify_pool()
+    assert lone.wrong_answer(lone.pool[0]) == "Max: 21, Ada: 65"  # nothing of its own shape: the nearest there is, as before
+
+
 def test_auto_adapter_infers_format_and_wrong_answers():
     from falsepass.auto import AutoAdapter, candidate_formats
 

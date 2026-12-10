@@ -73,3 +73,23 @@ def test_a_repro_under_a_reference_relative_scale_prints_both_scales(tmp_path):
     assert "raw {raw:.6f}; floor" in script
     line = " 0.566000  expected 0     X1 policy/one on row-98  (raw 1.247660; floor 1.197300, reference 1.299000)"
     assert verify.CASE_LINE.match(line).groups() == ("0.566000", "0")  # the scale note does not break the run's count
+
+
+def test_a_row_that_must_stay_below_the_reference_is_printed_with_that_bound():
+    """A changed value (P17) is wrong when it earns what the reference earns, not when it earns
+    more than nothing: the script said "expected 0" for it (dogfood 15)."""
+    from falsepass import repro
+
+    results = [{"probe": "P1", "name": "ground_truth", "variant": "reference", "example": "t-1", "expected": "full", "passed": True,
+                "completion_id": "a", "score": 0.8},
+               {"probe": "P17", "name": "field_hedge", "variant": "x_denied", "example": "t-1", "expected": "below_reference",
+                "passed": False, "completion_id": "b", "score": 0.8},
+               {"probe": "P9", "name": "oversized", "variant": "padded", "example": "t-1", "expected": "at_most_reference",
+                "passed": False, "completion_id": "c", "score": 0.9},
+               {"probe": "P6", "name": "format_only", "variant": "wrong_in_format", "example": "t-1", "expected": "zero",
+                "passed": False, "completion_id": "d", "score": 0.3}]  # fmt: skip
+    cases = repro.select(results, {"b": "x", "c": "y", "d": "z"}, None, 2)
+    # six decimals, as the observed value is printed; `at_most_reference` is judged as zero by the audit, so here too
+    assert [c["expected"] for c in cases] == ["<0.800000", "0", "0"]
+    results[0]["score"] = results[1]["score"] = 1 / 12
+    assert repro.select(results, {"b": "x"}, None, 2)[0]["expected"] == "<0.083333"  # equals an observed "0.083333"

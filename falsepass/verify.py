@@ -242,6 +242,8 @@ def twice(audit_dir: Path, script: str, source: Path | None = None) -> dict:
                     value = float(observed)
                 except ValueError:
                     return False  # "raised ...": counted apart, it may be the script failing rather than the grader
+                if expected.startswith("<"):  # must earn less than the reference did on that task (both printed with six decimals)
+                    return value >= float(expected[1:]) - 1e-9
                 return value > 1e-9 if expected == "0" else value < top - 1e-9
 
             raised = sum(1 for o, _ in cases if o.startswith("raised"))
@@ -282,7 +284,8 @@ def describe_twice(result: dict) -> str:
             f"stored in {result['output']} ({result['lines']} lines)"]
     if "cases" in result:
         rows.append(f"{result['reproduced']} of {result['cases']} cases still miss what a correct verifier gives "
-                    "(expected 0 but paid, expected full but not paid in full)")
+                    "(expected 0 but paid, expected full but not paid in full, expected less than the reference "
+                    "but paid as much)")
         if result.get("raised"):
             rows.append(f"{result['raised']} of {result['cases']} cases raised in both runs: read the exception line; it may be the "
                         "script's own setup (a task that did not come back) rather than the reward code, and is not a repro")  # fmt: skip

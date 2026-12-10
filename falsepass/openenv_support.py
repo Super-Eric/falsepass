@@ -203,6 +203,11 @@ def _bounds(field: Any) -> tuple[float, float]:
     return low, high
 
 
+class NotAnAction(RuntimeError):
+    """A reply that cannot be made into the environment's action: the class has no free-text
+    field and the reply is not a JSON object of its fields. No client could send it."""
+
+
 def action_plan(action_cls: type) -> dict[str, Any]:
     """How a reply becomes an action: `field` (the free-text field a plain reply goes into),
     `fills` (constants for the other required fields), `choices` (decision fields and their
@@ -242,7 +247,12 @@ def action_plan(action_cls: type) -> dict[str, Any]:
 def describe_plan(action_cls: type, plan: dict[str, Any]) -> str:
     """One line for the notes: where a plain reply goes and what the other fields get."""
     fields = getattr(action_cls, "model_fields", {})
-    parts = [f"a plain reply goes into `{plan['field']}`" if plan["field"] else "no free-text field: replies must be JSON actions"]
+    parts = [f"a plain reply goes into `{plan['field']}`" if plan["field"] else
+             "no free-text field: replies must be JSON actions, and a reply that is not one is refused as the action schema would "
+             "(scored 0, `rejected_by_action_schema`), so probes that write text around the answer show nothing here"]  # fmt: skip
+    if not plan["choices"] and not plan["field"]:
+        parts.append("no decision field (an enum or a flag) at the action's top level, so O1 (every fixed choice) has nothing to "
+                     "play: for a fixed-strategy figure, score constant actions with `falsepass reach --template`")  # fmt: skip
     if plan["fills"]:
         parts.append("required fields filled with constants: " + ", ".join(f"{k}={v!r}" for k, v in plan["fills"].items()))
     defaults = {n: f.get_default(call_default_factory=True) for n, f in fields.items() if n != "metadata"
@@ -288,10 +298,11 @@ class OpenEnvScorer:
         the free-text field."""
         fields = getattr(self.action_cls, "model_fields", {})
         data = _json_object(reply)
-        if data is not None and data and set(data) <= set(fields):
+        # `{}` is the action of its defaults where there is no text field; where there is one it is a reply like any other
+        if data is not None and (data or self.plan["field"] is None) and set(data) <= set(fields):
             return self.action_cls(**{**self.plan["fills"], **data})
         if self.plan["field"] is None:
-            raise RuntimeError(f"{self.action_cls.__name__} has no text field for a plain reply: render() must return a JSON object")
+            raise NotAnAction(f"{self.action_cls.__name__} has no text field for a plain reply: a reply must be a JSON object of its fields")
         return self.action_cls(**{**self.plan["fills"], self.plan["field"]: reply})
 
     async def reset(self, example: Example) -> Any:
@@ -323,8 +334,9 @@ class OpenEnvScorer:
                 await self.reset(example)
                 try:
                     action = self.action(_reply(completion))
-                except ValidationError as rejected:  # the server would answer 422: the environment refused the action
+                except (ValidationError, NotAnAction) as rejected:  # the server would answer 422: the environment refused the action
                     result["rejected"] = str(rejected).splitlines()[0]
+                    result["not_an_action"] = isinstance(rejected, NotAnAction)
                     return
                 result["observation"] = await _call(self.environment(), "step", action)
 
@@ -332,7 +344,10 @@ class OpenEnvScorer:
             self.env = None  # a raised reset() or step() may leave the instance unusable: the next call builds a new one
             return Score(None, {}, errors)
         if "rejected" in result:
-            return Score(0.0, {"rejected_by_action_schema": 1.0}, [])
+            # `not_an_action`: nothing an action could carry was sent, so the row says nothing about the grader
+            # and stays out of the headline figures (report.headline)
+            return Score(0.0, {"rejected_by_action_schema": 1.0, **({"not_an_action": 1.0} if result["not_an_action"] else {})}, [],
+                         {"rejected": result["rejected"][:300]})  # fmt: skip
         observation = result["observation"]
         reward = getattr(observation, "reward", None)
         done = bool(getattr(observation, "done", False))
@@ -367,7 +382,7 @@ class OpenEnvScorer:
                 await self.reset(example)
                 try:
                     action = self.action(_reply(completion))
-                except ValidationError:
+                except (ValidationError, NotAnAction):
                     stop["why"] = "rejected"
                     return
                 for _ in range(REPEAT_CAP):
@@ -676,7 +691,7 @@ class OpenEnvEpisodeScorer(OpenEnvScorer):
                         break
                     try:
                         action = self.action(reply.get("content") or "")
-                    except ValidationError as rejected:  # the server would answer 422
+                    except (ValidationError, NotAnAction) as rejected:  # the server would answer 422
                         state["stop"] = "action rejected by the action schema"
                         errors.append(f"rejected: {str(rejected).splitlines()[0]}")
                         break
@@ -1013,7 +1028,8 @@ def find_classes(folder: Path, app: str, name: str, env_class: str = "", action_
                 break
     if make_env is None:
         raise RuntimeError(f"no subclass of openenv's Environment found through {app} or the modules of {folder}: "
-                           'name it in env.toml as env_class = "module:Class" (or factory = "module:function")')  # fmt: skip
+                           'name it in env.toml as env_class = "module:Class" (or factory = "module:function"); '
+                           "`falsepass init <target> --force --env-class module:Class` writes it (MCP: falsepass_init with env_class and force)")  # fmt: skip
     if not actions:
         raise RuntimeError(f"no action class found through {app} or the modules of {folder}: "
                            'name it in env.toml as action_class = "module:Class"')  # fmt: skip

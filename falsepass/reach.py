@@ -146,6 +146,7 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
             "mean_terms": {term: round(sum(r.metrics.get(term, 0.0) for r in group) / len(group), 6)
                            for term in sorted({t for r in group for t in r.metrics})},
             "skipped": sum(1 for r in group if r.score is None and any("returned None" in e for e in r.errors)),
+            **({"not_an_action": n} if (n := sum(1 for r in group if r.metrics.get("not_an_action"))) else {}),
             "failed_tasks": [r.example for r in failing],
             "examples": [{"task": r.example, "score": r.score, "completion_id": r.completion_id,
                           "completion": probes.STORE.get(r.completion_id, r.completion)} for r in failing[:EXAMPLES_KEPT]],
@@ -210,6 +211,8 @@ def describe(payload: dict[str, Any]) -> str:
                      f"(full reward {row['full_reward']}, errors {row['errors']}, mean {row['mean_reward']:.3f}"
                      + (f"; {row['same_as_good']} identical to the reference reply, not counted" if row["same_as_good"] else "")
                      + (f"; {row['not_applicable']} tasks have no such completion" if row.get("not_applicable") else "")
+                     + (f"; {row['not_an_action']} not sent: no action of this environment (not a JSON object of the action's fields)"
+                        if row.get("not_an_action") else "")
                      + ")")  # fmt: skip
     if meta.get("timings"):
         from falsepass.report import timing_words
