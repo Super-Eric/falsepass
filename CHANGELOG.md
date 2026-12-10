@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.20.0 — 2026-12-10
 
 - Works with verifiers 0.5 (0.5.1, 2026-12-10) and openenv 1.0.0 (2026-12-10) without a change to the tool: CI now runs the episode tests on verifiers 0.5.1 next to 0.4.0, and the OpenEnv tests on the newest release.
 - OpenEnv: when `reset()` takes `task_id` (or `task`, `task_name`, `task_key`, `scenario`, `scenario_id`, `scenario_name`) and the folder's `openenv.yaml` lists ids under `tasks:`, those ids are the tasks, without a `tasks.json` written by hand. Until now such a Space was walked through repeated `reset()` calls on its default set-up, with a warning. An id `reset()` refuses (a task of another mode) is left out and named. The list is not used, and a note says why, when `reset()` refuses half of the ids or more, shows the same text for two of them, or brings another task back for the same id (every id is reset a second time; details that vary per episode do not count as another task).
@@ -23,6 +23,7 @@
 - MCP: a `reach` reply carries a preview of each long completion (the file named in the reply keeps them whole); a job found finished by a later server reports the time until its results were written, not until it was asked about.
 - The message for a server without an `Environment` subclass names the `init` option and the MCP argument that set the class.
 - rewardlint's reference-swap check is skipped when the reward reads the reference from somewhere other than the `answer` column (a field inside a JSON answer, another column): the swap changed nothing there and was reported as a false-negative rate.
+- The README's demo excerpt, `examples/toy-env/summary.md` and the digest example in `docs/OUTPUT.md` are from this version's `falsepass demo` (they were from 0.2.0: lazy-policy reward 0, where the answer-free probe added since finds 0.7).
 
 ## 0.19.0 — 2026-12-01
 

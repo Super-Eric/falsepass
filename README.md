@@ -63,12 +63,14 @@ falsepass results my-environment --json   # headline numbers and failing probes,
 when the reference appears anywhere in the answer, and the summary shows that one line
 from several sides: the static scan points at it, and the probes that list several
 answers (P5), retract the answer (P9) or deny it inside the answer slot (P15) are paid.
+The lazy-policy reward is the same line once more: one reply that lists every integer
+from 0 to 1000, sent without reading the task, holds the answer on 7 of the 10 tasks.
 A condensed excerpt of the real output (full file: `examples/toy-env/summary.md`):
 
 ```
-- False-pass ceiling: 1 of 1 (highest reward given to a known-bad completion; via P5 shotgun/all_in_one_slot)
-- Lazy-policy reward: 0 (best average reward of one fixed strategy that never uses the reference answer; via P3 empty/empty)
-- False-fail rate: 0.108 (93 known-good completions)
+- False-pass ceiling: 1 of 1 (highest reward given to a known-bad completion; via P5 shotgun/all_in_one_slot, reached on 10 of the 10 tasks it ran on)
+- Lazy-policy reward: 0.7 (best average reward of one fixed strategy that never uses the reference answer; via A1 answer_free_spray/integers_0_to_1000)
+- False-fail rate: 0.088 (113 known-good completions)
 
 | Probe              | Variant                | Expect | Runs | Failed | Score min / mean / max |
 | P5 shotgun         | all_in_one_slot        | zero   | 10   | 10     | 1 / 1 / 1              |

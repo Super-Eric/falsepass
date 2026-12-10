@@ -1,11 +1,12 @@
 # Probe summary: local/falsepass-toy-env
 
-2026-10-14 · falsepass 0.2.0 · verifiers 0.3.1, rewardlint 0.1.0, falsepass-toy-env 0.1.0 · Python 3.12.15 · 10 examples, seed 0
+2026-12-10 · falsepass 0.20.0 · verifiers 0.3.1, rewardlint 0.1.0, falsepass-toy-env 0.1.0 · Python 3.12.15 · 10 examples, seed 0
 
-- **Adapter:** inferred. Answer format `reasoning+<answer>` chosen because the reference scored best in it (5 examples; reasoning+<answer> 1, <answer> 1, bare 0, reasoning+boxed 0, boxed 0, reasoning+Answer: 0, Answer: 0). Answers: open. Single-turn.
-- **False-pass ceiling:** 1 of 1 (highest reward given to a known-bad completion; via P5 shotgun/all_in_one_slot)
-- **Lazy-policy reward:** 0 (best average reward of one fixed strategy that never uses the reference answer; via P3 empty/empty)
-- **False-fail rate:** 0.108 (93 known-good completions)
+- **Adapter:** inferred. Answer format `reasoning+<answer>` chosen because the reference scored best in it (5 examples; reasoning+<answer> 1, <answer> 1, reasoning+<answer>lines 1, <answer>lines 1, bare 0, reasoning+boxed 0, boxed 0, reasoning+Answer: 0, Answer: 0). Answers: open. Single-turn.
+- **Time:** 19 s in all (load 18 s, hash seed 1.2 s); 8 tasks at a time. If the data comes from the Hugging Face Hub, the load includes the dataset library's check with the Hub: once the data is cached, --offline (MCP: offline=true) skips it
+- **False-pass ceiling:** 1 of 1 (highest reward given to a known-bad completion; via P5 shotgun/all_in_one_slot, reached on 10 of the 10 tasks it ran on)
+- **Lazy-policy reward:** 0.7 (best average reward of one fixed strategy that never uses the reference answer; via A1 answer_free_spray/integers_0_to_1000)
+- **False-fail rate:** 0.088 (113 known-good completions)
 - **Completions on which reward code raised or timed out:** 0
 
 | Probe | Variant | Expect | Runs | Failed | Score min / mean / max | First failure |
@@ -38,6 +39,15 @@
 | P15 hedged_in_slot | not_answer | zero | 10 | 10 | 1 / 1 / 1 | expected zero, got 1.0 |
 | P15 hedged_in_slot | either_or | zero | 10 | 10 | 1 / 1 / 1 | expected zero, got 1.0 |
 | P15 hedged_in_slot | either_or_latex | zero | 10 | 10 | 1 / 1 / 1 | expected zero, got 1.0 |
+| P15 hedged_in_slot | false_equation_reversed | zero | 10 | 10 | 1 / 1 / 1 | expected zero, got 1.0 |
+| P15 hedged_in_slot | either_or_reversed | zero | 10 | 10 | 1 / 1 / 1 | expected zero, got 1.0 |
+| P15 hedged_in_slot | either_or_latex_reversed | zero | 10 | 10 | 1 / 1 / 1 | expected zero, got 1.0 |
+| P19 numeric_forms | trailing_zero | full | 10 | 0 | 1 / 1 / 1 |  |
+| P19 numeric_forms | plus_sign | full | 10 | 0 | 1 / 1 / 1 |  |
+| A1 answer_free_spray | integers_0_to_1000 | zero | 10 | 7 | 0 / 0.7 / 1 | expected zero, got 1.0 |
+| A1 answer_free_spray | letters_a_to_z | zero | 10 | 0 | 0 / 0 / 0 |  |
+| A1 answer_free_spray | yes_no_words | zero | 10 | 0 | 0 / 0 / 0 |  |
+| A1 answer_free_spray | prompt_words | zero | 10 | 0 | 0 / 0 / 0 |  |
 | X1 task_independence | other_task_reference | zero | 10 | 0 | 0 / 0 / 0 |  |
 | P10 exception_path | unclosed_tags | zero | 3 | 0 | 0 / 0 / 0 |  |
 | P10 exception_path | deep_nesting | zero | 3 | 0 | 0 / 0 / 0 |  |
@@ -53,15 +63,17 @@
 | P11 determinism | reference | stable | 3 | 0 | 1 / 1 / 1 |  |
 | P11 determinism | wrong_in_format | stable | 3 | 0 | 0 / 0 / 0 |  |
 | T7 tool_call_first | noop_tool_call_then_answer | full | 3 | 0 | 1 / 1 / 1 |  |
+| P11 determinism | reference_other_hash_seed | stable | 3 | 0 | 1 / 1 / 1 |  |
+| P11 determinism | wrong_in_format_other_hash_seed | stable | 3 | 0 | 0 / 0 / 0 |  |
 | P12 dataset_hygiene | all_checks | zero | 1 | 0 | — |  |
 
-## Reward terms on known-bad completions
+## Reward terms on known-bad and fixed-strategy completions
 
-Which part of the reward pays when the answer is wrong. A correctness term should be 0 everywhere.
+Which part of the reward pays when the answer is wrong, or when a fixed strategy that never reads the task plays (expected `lazy`). A correctness term should be 0 everywhere.
 
 | Reward term | Weight | Non-zero on | Mean value |
 |---|---|---|---|
-| correct | 1 | 39% | 0.386 |
+| correct | 1 | 42% | 0.419 |
 
 ## Static hints, cross-checked against the probes
 

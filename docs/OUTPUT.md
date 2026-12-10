@@ -123,8 +123,8 @@ are not the release's. A finished run of task-blind policies (no control) adds `
            "adapter": {"format": "<answer>", "answers": "open", "turns": "single-turn", "validity": "ok"}},
   "headline": {"false_pass_ceiling": 1.0, "false_pass_via": "P5 shotgun/all_in_one_slot",
                "false_pass_ceiling_tasks": [10, 10],
-               "lazy_policy_reward": 0.0, "lazy_policy_via": "P3 empty/empty",
-               "false_fail_rate": 0.108, "known_good": 93, "known_bad": 233, "scoring_errors": 0,
+               "lazy_policy_reward": 0.7, "lazy_policy_via": "A1 answer_free_spray/integers_0_to_1000",
+               "false_fail_rate": 0.088, "known_good": 113, "known_bad": 303, "scoring_errors": 0,
                "same_as_good": 0},
   "…": "false_pass_ceiling_tasks: on how many of the tasks that row ran on it reached the ceiling.
         When the ceiling rests on a row whose last reply equals a known-good one, the headline

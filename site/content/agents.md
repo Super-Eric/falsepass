@@ -129,7 +129,7 @@ The digest from `results --json` and from the MCP audit tools (abridged):
 {
   "environment": "owner/env",
   "headline": {"false_pass_ceiling": 1.0, "false_pass_via": "P5 shotgun/all_in_one_slot",
-               "lazy_policy_reward": 0.0, "false_fail_rate": 0.108, "scoring_errors": 0},
+               "lazy_policy_reward": 0.7, "false_fail_rate": 0.088, "scoring_errors": 0},
   "failing": [{"probe": "P5", "variant": "all_in_one_slot", "runs": 10, "failed": 10,
                "completion": "start of the completion … [316 chars] … its end, where the answer is",
                "completion_id": "da79bcea66a8"}],

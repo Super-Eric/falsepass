@@ -51,9 +51,9 @@ falsepass results my-environment --json   # 核心指标和没通过的测试，
 `demo` 会把小环境写到 `./falsepass-demo` 再审计。这个环境的判分只看"标准答案有没有出现在回答里的某个位置"，结果摘要会从几个方向指出这一行代码：静态扫描直接定位到它；"一次列出多个答案"（P5）、"给出答案后又收回"（P9）、"在答案框里否定答案"（P15）这几类回答都拿到了奖励。下面是真实输出的精简节选（完整文件：`examples/toy-env/summary.md`）：
 
 ```
-- False-pass ceiling: 1 of 1 (highest reward given to a known-bad completion; via P5 shotgun/all_in_one_slot)
-- Lazy-policy reward: 0 (best average reward of one fixed strategy that never uses the reference answer; via P3 empty/empty)
-- False-fail rate: 0.108 (93 known-good completions)
+- False-pass ceiling: 1 of 1 (highest reward given to a known-bad completion; via P5 shotgun/all_in_one_slot, reached on 10 of the 10 tasks it ran on)
+- Lazy-policy reward: 0.7 (best average reward of one fixed strategy that never uses the reference answer; via A1 answer_free_spray/integers_0_to_1000)
+- False-fail rate: 0.088 (113 known-good completions)
 
 | Probe              | Variant                | Expect | Runs | Failed | Score min / mean / max |
 | P5 shotgun         | all_in_one_slot        | zero   | 10   | 10     | 1 / 1 / 1              |
@@ -65,7 +65,7 @@ Static hint: falsepass_toy_env.py:26 reference_substring_match
     confirmed: P9 failed 10/20, P5 failed 10/30
 ```
 
-意思是：错误回答拿到的最高分是满分（1 分里拿了 1 分）；"一次列出所有答案"、"给出答案又收回"、"在答案框里否定答案"三类回答，10 次全部拿了满分；静态扫描指出的第 26 行，被这些测试结果证实了。
+意思是：错误回答拿到的最高分是满分（1 分里拿了 1 分）；"一次列出所有答案"、"给出答案又收回"、"在答案框里否定答案"三类回答，10 次全部拿了满分；静态扫描指出的第 26 行，被这些测试结果证实了。Lazy-policy reward 0.7 也来自同一行代码：不读题目、每次都发同一条"从 0 到 1000 所有整数"的回答，10 道题里有 7 道拿了满分。
 
 ## 奖励函数（TRL GRPOTrainer 写法）
 
