@@ -16,7 +16,15 @@
 - P13 on a JSON answer: where the changed numbers leave other values of the reference as they were, a
   grader that pays per field may give those the other fields' credit; the row now asks for less than the
   reference instead of zero.
-
+- OpenEnv prompts keep the text under a prompt-like field whose own keys do not look like one (`ticket: {subject, body}`): the prompt was the instructions alone, so P4 and P16 echoed the instructions and P12 read tasks with different tickets as one prompt with conflicting answers.
+- P16 on a JSON answer whose labels, IDs or numbers are kept asks for less than the reference instead of nothing, as P13 now does: those fields earn their credit by design.
+- Where the prompt asks for JSON only, P2 no longer counts `{...}.` as a correct reply, as it already left out a sentence after the answer (`verify-fix` warned that a fix refused it).
+- An OpenEnv run left `inconclusive` because the episode stays open after one reply keeps the rows that missed, as `first_step_rows` in the digest, and the reason says how to read them where each step grades a new item (a queue): the digest had no rows at all.
+- `draft` lists the candidate findings by what was paid, the best paid first and refused correct replies last (it went by probe number), and its note on another task's answer says that a grader paying field by field gives a wrong answer the share of the fields it gets right.
+- `reach` on an adapter with policies counts the solver's episode (X0) as the control, as it counts the reference (P1) elsewhere; it had no control row there. Over MCP, a row that failed on every task says `failed_tasks: "all N"`.
+- OpenEnv one-reply rows read reward components one dict down in the observation's metadata (`field_scores.priority`), as whole episodes already did, so `reach` shows them in `mean_terms`.
+- `upstream` on an OpenEnv audit reads the Space's clone (env.toml's `source`, usually `space/`) and names the Space's own page first; it raised "no audited Python files under .../src".
+- `scan` on a path that does not exist, or on a folder with no Python files, says so and exits 2 (it printed "0 hint(s)").
 
 ## 0.20.0 — 2026-12-10
 

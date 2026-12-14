@@ -1142,6 +1142,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "scan":
         from falsepass import static
 
+        if not args.path.exists():
+            print(f"falsepass scan: {args.path} does not exist (give a .py file or a folder of reward code)", file=sys.stderr)
+            return 2
+        if args.path.is_dir() and not any(args.path.rglob("*.py")):
+            print(f"falsepass scan: no Python files under {args.path}", file=sys.stderr)
+            return 2
         hints = static.scan(args.path)
         if args.json:
             print(json.dumps([h.to_dict() for h in hints], indent=1))
@@ -1160,6 +1166,10 @@ def main(argv: list[str] | None = None) -> int:
         audit_dir = find_audit(args.env)
         if audit_dir is None:
             return missing_audit(args.env)
+        env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
+        if space := upstream.hosted_space(env.get("id", "")):
+            print(f"The audited source is the Space itself: {space} (a fix can go there as a pull request on the Hub). "
+                  "Repositories on GitHub that hold the same files:")
         print(upstream.describe(upstream.locate(audit_dir, repo=args.repo, limit=args.limit)))
         return 0
 

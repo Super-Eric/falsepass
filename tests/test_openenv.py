@@ -60,6 +60,10 @@ def test_observation_text_references_and_tasks_file(tmp_path: Path):
     assert text({"question": "2+2?", "instructions": "number only", "status": "ready", "metadata": {"hint": "x"}}) == "2+2?\n\nnumber only"
     assert text({"status": "ready", "feedback": "", "summary": "Echo ready!"}) == "Echo ready!"
     assert text({"post": {"text": "spam", "author_id": "u1"}, "episode_id": "e"}) == "spam"
+    # the item under a prompt-like key keeps its own field names (it lost the ticket and kept only the instructions)
+    ticket = {"task_instructions": "Triage it.", "ticket": {"ticket_id": "T-1", "customer_name": "Ana", "subject": "Refund",
+                                                            "body": "Charged twice."}, "metadata": {"tier": "gold"}}
+    assert text(ticket) == "Triage it.\n\nAna\n\nRefund\n\nCharged twice."
     reference = openenv_support.reference_for
     assert reference({"id": "t-1", "answer": 42}, {}, "test-1", 0) == "42"
     assert reference({"id": "t-1"}, {"t-1": "x"}, "test-1", 0) == "x" and reference({}, ["a", "b"], "seed-1", 1) == "b"

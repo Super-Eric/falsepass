@@ -206,6 +206,14 @@ ANSWER_SLOT = re.compile(r"\b(?:inside|within|between)\b|\bin (?:a |an |the |one
                          r"|<\w+>|\\boxed|```", re.I)  # fmt: skip
 
 
+def _json_document(text: str) -> bool:
+    """A JSON object or array (not a bare number or string)."""
+    try:
+        return isinstance(json.loads(text), (dict, list))
+    except (ValueError, TypeError):
+        return False
+
+
 def reply_keys(prompt: str) -> list[str]:
     """Keys of the JSON object a prompt shows as the reply's shape: those written inside a tag pair
     (`<plan>{"route": [...]}</plan>`) first, then the others, the last one written first (the
@@ -1038,6 +1046,8 @@ class AutoAdapter(Adapter):
             del forms["sentence_after"]
         if position == "last":
             forms["sentence_before"] = f"Here is my final answer.\n{correct}"
+        if position == "alone" and _json_document(a):  # "JSON only": `{...}.` is not that document any more
+            del forms["trailing_period_inside_slot"]
         if a.isalpha() and a.swapcase() != a:
             forms["answer_case_swapped"] = self.format(a.swapcase())
         if getattr(self, "json_references", False):  # a JSON action: only forms that are still that object

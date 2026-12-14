@@ -148,7 +148,9 @@ customer-service simulation or a tool task has none: the reward depends on what 
 does over several turns. There, an audit ends `"status": "inconclusive"` (the reference
 and an empty reply earned about the same) or, for tool tasks, runs only the generic tool
 policies. The digest then lists only `facts_that_hold`: rows built without the answer,
-such as "an empty reply earned 1.0 on 20 of 20 tasks", which are true either way. A finished
+such as "an empty reply earned 1.0 on 20 of 20 tasks", which are true either way. An OpenEnv episode
+that stays open after the first reply adds `first_step_rows`: where each step grades a new item (a queue
+of tickets) they are grades of the first item; elsewhere they say only how the first step pays. A finished
 run of task-blind policies also carries `facts_that_hold` (each policy's mean, and on how
 many tasks it earned the maximum or nothing), `not_counted` (the tasks where doing nothing
 earns the maximum, with a completion id each, so you can read them) and `next`.

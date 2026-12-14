@@ -267,7 +267,9 @@ def _await_audit(env: str, workdir: str, wait: float) -> dict[str, Any]:
         from falsepass.probes import preview
 
         for row in digest["rows"]:  # the file keeps every task and whole completions; the reply stays short
-            if len(row["failed_tasks"]) > 50:
+            if row["failed_tasks"] and len(row["failed_tasks"]) == row.get("tasks"):
+                row["failed_tasks"] = f"all {row['tasks']}"
+            elif len(row["failed_tasks"]) > 50:
                 row["failed_tasks"] = row["failed_tasks"][:50] + [f"... {len(row['failed_tasks']) - 50} more in {digest['file']}"]
             for holder, key in [(row, "first_completion"), *((e, "completion") for e in row.get("examples", []))]:
                 whole = holder.get(key)  # a reply, or an episode's messages; the file has all of it

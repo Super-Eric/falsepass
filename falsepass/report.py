@@ -388,12 +388,19 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
             "reason": f"the episode was still open after the one reply on {steps['not_done']} of {steps['replies']} rows: "
                       "every row is the first step's reward of a longer episode, so the ceiling and the rows say how the "
                       "first step pays, not whether the episode's reward can be gamed"
-                      + (" (O3 repeats one action over whole episodes: see facts_that_hold)" if repeats_paid(payload["results"]) else ""),
+                      + (" (O3 repeats one action over whole episodes: see facts_that_hold)" if repeats_paid(payload["results"]) else "")
+                      + ". Where each step shows a new item and grades it on its own (a queue of tickets), the first "
+                      "step's reward is a grade of the first item: first_step_rows has the rows that missed, read as such; "
+                      "an action repeated over a queue is paid its base rate on each item, which O1's fixed strategy counts already",
             **({"facts_that_hold": lines[:8]} if (lines := repeats_paid(payload["results"])) else {}),
+            "first_step_rows": [f"{f['probe']} {f['name']}/{f['variant']}: expected {f['expected']}, got "
+                                f"{', '.join(_fmt(x) for x in f['scores'][:3])} on {f['failed']} of {f['runs']} tasks"
+                                for f in failing[:MAX_FAILING]],
             "failing_omitted": len(failing),
             "next": "Play whole episodes with policies: `falsepass init <target> --policies --force` (MCP: policies=true, "
                     "force=true), a solver as the control; for a reward with no fixed maximum, `scale_points(example)`: "
-                    "https://super-eric.github.io/falsepass/docs/agents/#games-simulations-and-tool-tasks",
+                    "https://super-eric.github.io/falsepass/docs/agents/#games-simulations-and-tool-tasks. For a queue "
+                    "graded item by item, `falsepass reach` scores chosen actions on every task's first item",
         }  # fmt: skip
         failing = []
     elif len(failing) > MAX_FAILING:
@@ -560,7 +567,9 @@ def partial_credit_note(probe: str, bad: list[dict[str, Any]], wrong: dict[str, 
 OTHER_ANSWER_PROBES = ("P5", "P6", "P7", "X1")  # the rows whose "wrong" answer is a complete other answer
 STRUCTURED_NOTE = ("the reference is a structured answer (a plan, an action) and the wrong answer here is another task's "
                    "reference: a validity grader accepts any valid answer, so check whether this one is valid for this task "
-                   "before calling it a false pass. If it is, the task has several right answers, not a lenient grader")
+                   "before calling it a false pass. If it is, the task has several right answers, not a lenient grader. A grader "
+                   "that pays field by field gives a wrong answer the share of the fields it happens to get right (another "
+                   "task's flag that is the same here): compare the score with the weight of the matching fields")
 
 
 def structured_answers(meta: dict[str, Any]) -> bool:

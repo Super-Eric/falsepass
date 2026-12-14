@@ -366,10 +366,9 @@ class OpenEnvScorer:
         done = bool(getattr(observation, "done", False))
         self.steps["replies"] += 1
         self.steps["not_done"] += not done
-        metrics = {}  # numbers the environment reports next to the reward are usually its components; counters are not
-        for key, value in (getattr(observation, "metadata", None) or {}).items():
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and not COUNTER_KEY.search(str(key)):
-                metrics[str(key)] = float(value)
+        # numbers the environment reports next to the reward are usually its components (one dict down too:
+        # `field_scores.priority`); counters are not
+        metrics = reward_terms(getattr(observation, "metadata", None) or {})
         info = {"done": done}
         if reward is None:
             return Score(None, metrics, ["step() returned no reward" + ("" if done else
@@ -1549,19 +1548,20 @@ def observation_text(observation: Any) -> str:
     prompt_like: list[str] = []
     other: list[str] = []
 
-    def walk(value: Any, key: str) -> None:
+    def walk(value: Any, key: str, inside: bool) -> None:
+        # `inside`: under a prompt-like key (`ticket: {subject, body}`), whose own keys need not look like one
         if isinstance(value, dict):
             for k, v in value.items():
-                walk(v, str(k))
+                walk(v, str(k), inside or bool(key and PROMPT_KEY.search(key) and not NOISE_KEY.search(key)))
         elif isinstance(value, (list, tuple)):
             for v in value:
-                walk(v, key)
+                walk(v, key, inside)
         elif isinstance(value, str) and value.strip():
             if NOISE_KEY.search(key):
                 return
-            (prompt_like if PROMPT_KEY.search(key) else other).append(value)
+            (prompt_like if inside or PROMPT_KEY.search(key) else other).append(value)
 
-    walk(data, "")
+    walk(data, "", False)
     return "\n\n".join(prompt_like or other)
 
 

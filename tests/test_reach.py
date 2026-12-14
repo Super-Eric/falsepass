@@ -190,3 +190,14 @@ def test_a_runaway_episode_keeps_its_start_and_end():
            "passed": False, "completion_id": key}
     assert repro.select([row], {key: stored}, None, 2) == []  # not replayable
 
+
+
+def test_the_control_is_the_solver_where_the_adapter_plays_policies():
+    from types import SimpleNamespace
+
+    plain, free, played = SimpleNamespace(), SimpleNamespace(answer_free=True), SimpleNamespace(tool_mode=True)
+    assert reach.control_rows(plain, {"P1", "P15", "P1/reference"}) == ["P1"]
+    assert reach.control_rows(plain, {"X0", "X1", "X0/solver"}) == ["X0"]  # it counted no control for policies
+    assert reach.control_rows(free, {"P1"}) == [] and reach.control_rows(plain, {"P1"}, "no control row: ...") == []
+    assert reach.control_rows(plain, {"O1"}) == []
+    assert reach.control_rows(played, {"X0", "X1"}) == ["X0"] and reach.control_rows(played, {"T5", "T6"}) == []

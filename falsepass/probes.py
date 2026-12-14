@@ -589,10 +589,26 @@ def field_echoes(answer: str, prompt: Any) -> dict[str, str]:
     return {"prose_fields_are_prompt": json.dumps(echoed)} if n and text.strip() else {}
 
 
+def _labels_kept(answer: str) -> bool:
+    """Whether a JSON reference has values P16 keeps (labels, IDs, numbers, flags): then a grader
+    that pays per field gives those their credit, and the echo must earn less than the
+    reference, not zero."""
+    import json
+
+    try:
+        value = json.loads(answer)
+    except (ValueError, TypeError):
+        return False
+    _, replaced = _prose_values(value, "\x00")
+    return isinstance(value, dict) and _leaves(value) > replaced
+
+
 async def p16_field_echo(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
-    """The prose fields of a JSON reply pasted from the prompt must not keep full credit."""
+    """The prose fields of a JSON reply pasted from the prompt must not keep full credit: nothing
+    when the reply is all prose, less than the reference when its labels are kept."""
+    expected = Expect.BELOW_REFERENCE if _labels_kept(ex.answer) else Expect.ZERO
     return [
-        await check("P16", "field_echo", variant, Expect.ZERO, adapter.render(done, ex), adapter, scorer, ex)
+        await check("P16", "field_echo", variant, expected, adapter.render(done, ex), adapter, scorer, ex)
         for variant, done in field_echoes(ex.answer, ex.prompt).items()
     ]
 

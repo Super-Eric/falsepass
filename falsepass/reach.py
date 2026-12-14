@@ -52,6 +52,16 @@ def _probe_list(adapter: Any) -> list:
     return probes.PER_EXAMPLE + list(getattr(adapter, "per_example_probes", [])) + probes.OUTPUT_FILE
 
 
+def control_rows(adapter: Any, known: set[str], no_control: str = "") -> list[str]:
+    """The control counted next to the rows asked for: the reference reply (P1), or for an adapter
+    with policies the solver's episode (X0); none for answer-free or tool-only runs."""
+    if getattr(adapter, "answer_free", False) or no_control:
+        return []
+    if "X0" in known:  # policies (`tool_mode`): the solver's episode
+        return ["X0"]
+    return ["P1"] if "P1" in known and not getattr(adapter, "tool_mode", False) else []
+
+
 def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int = 0, jobs: int = DEFAULT_JOBS,
         out: Path | None = None, templates: list[str] | None = None, expect: str = "zero") -> dict[str, Any]:  # fmt: skip
     """Score the probes in `wanted` ("P15" or "P15/denied") and the completion `templates`
@@ -114,7 +124,7 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
         if unknown:
             raise RuntimeError(f"no per-example probe row matches {unknown}; this environment has: "
                                + ", ".join(sorted({f"{r.probe}/{r.variant}" for r in catalog})))  # fmt: skip
-        control = [] if getattr(adapter, "answer_free", False) or getattr(adapter, "tool_mode", False) or no_control else ["P1"]
+        control = control_rows(adapter, known, no_control)
         probes.ONLY = set(wanted) | set(control)
         parallel = jobs > 1 and concurrent_ok(adapter, scorer)
         with watch.phase("reach"):

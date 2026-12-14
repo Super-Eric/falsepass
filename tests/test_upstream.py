@@ -96,3 +96,20 @@ def test_a_file_of_the_same_name_with_unrelated_content_does_not_name_the_source
     assert text.startswith("no repository found that holds the audited files") and "same name, unrelated content: demo/grade.py" in text
     assert upstream.related("a = 1\nb = 2\nc = 3\n", "a = 1\nx = 9\ny = 8\n")  # a third of the lines shared: a rewrite, still related
 
+
+
+def test_an_openenv_audit_is_read_from_its_space_clone(tmp_path: Path):
+    audit = tmp_path / "my-space"
+    (audit / "space" / "server").mkdir(parents=True)
+    (audit / "env.toml").write_text('[env]\nid = "hf/someone/my-space"\nframework = "openenv"\nversion = "1"\n'
+                                    f'source = "{audit / "space"}"\n')
+    (audit / "space" / "server" / "env.py").write_text("a = 1\n")
+    folder, package, owner = upstream.source_of(audit, {"id": "hf/someone/my-space", "framework": "openenv",
+                                                        "source": str(audit / "space")})
+    assert (folder, package, owner) == (audit / "space", "my-space", "someone")  # it raised: no audited files under src
+    assert upstream.source_of(audit, {"id": "hf/someone/my-space", "framework": "openenv"})[0] == audit / "space"
+    assert upstream.hosted_space("hf/someone/my-space") == "https://huggingface.co/spaces/someone/my-space"
+    assert upstream.hosted_space("o/demo") == ""
+    gh = FakeGitHub({"server/env.py": "a = 1\n"})
+    [match] = upstream.locate(audit, gh, repo="someone/envs")
+    assert match.same == ["server/env.py"]

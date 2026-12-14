@@ -91,6 +91,14 @@ def test_scan_json_on_the_bundled_toy_environment(capsys):
     assert [h["rule"] for h in json.loads(capsys.readouterr().out)] == ["reference_substring_match"]
 
 
+def test_scan_says_when_there_is_nothing_to_read(tmp_path: Path, capsys):
+    assert cli.main(["scan", str(tmp_path / "no-such-folder")]) == 2
+    assert "does not exist" in capsys.readouterr().err  # it printed "0 hint(s)"
+    (tmp_path / "notes.txt").write_text("x")
+    assert cli.main(["scan", str(tmp_path), "--json"]) == 2
+    assert "no Python files" in capsys.readouterr().err
+
+
 def test_verify_fix_lays_a_plain_folder_over_the_release(tmp_path: Path):
     """An audit's own `src/` has no pyproject.toml: the release stays installed (its
     dependencies are right) and the patched modules come first on PYTHONPATH."""

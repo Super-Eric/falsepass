@@ -280,7 +280,7 @@ the commands with `uv run`; `uv run pytest` runs the kit's own tests.
 | P13 | `NaN`, `Infinity`, an integer answer plus 0.9 (JSON answers: floats set to NaN, integers plus 0.9 or Infinity) | gives nothing and does not raise; in a JSON answer whose other values stay correct, less than the reference |
 | P14 | the correct answer, with the answer tag or `\boxed{}` also named in prose before or after it | gives full reward |
 | P15 | the answer denied, or named next to a wrong value, inside the answer slot (`\boxed{R \text{ is wrong}}`, `\boxed{W = R}`) | gives nothing |
-| P16 | JSON answers: the reference with every free-text value (two words or more) replaced by the prompt; labels, IDs and numbers kept | gives (close to) nothing |
+| P16 | JSON answers: the reference with every free-text value (two words or more) replaced by the prompt; labels, IDs and numbers kept | gives less than the reference (nothing when the answer is all prose) |
 | P17 | JSON answers: one short string field (a label, a date, an ID) followed by "(this is wrong)" everywhere it occurs, one field at a time | gives less than the reference |
 | P18 | Edit tasks (the reference is a text from the prompt with some lines changed): each replaced or deleted line kept just before its replacement, so the reply keeps what it should have changed (not run on fenced or Python code; in a config, a repeated key is left out, since the later one usually wins) | gives (close to) nothing |
 | P19 | a plain number written another way with the same value (`36.0`, `+36`, `12,000`, `−5`); no separator below five digits (years), nothing for leading-zero codes (`0830`) | gives full reward |

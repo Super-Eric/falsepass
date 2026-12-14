@@ -357,6 +357,8 @@ def test_episodes_left_open_after_one_reply_are_said():
     assert both["warning"].startswith("reset() takes task_name, level") and '[{"task_name": ...}]' in both["warning"]
     assert "takes several steps" in both["warning"] and "audit again. the episode" in both["warning"]
     assert out["status"] == "inconclusive" and "first step's reward" in out["reason"] and out["failing"] == []
+    paid = report.digest({"meta": meta, "results": [_x_row("P3", "zero", 0.4, False)], "static": []})
+    assert paid["first_step_rows"] and paid["first_step_rows"][0].startswith("P3 ") and "queue" in paid["reason"]
 
 
 def test_a_policy_that_raises_is_not_counted_as_the_environment_raising():
@@ -395,6 +397,22 @@ def test_a_shotgun_paid_no_more_than_a_wrong_answer_is_labelled_partial_credit(t
     assert draft.draft(folder).read_text().count("no more than a single wrong answer") == 1
     paid = {**payload, "results": [{**r, "score": 1.0} if r["probe"] == "P6" else r for r in rows]}
     assert "note" not in {f["probe"]: f for f in report.digest(paid)["failing"]}["P5"]  # a wrong answer paid in full is the finding
+
+
+
+def test_the_draft_puts_the_best_paid_candidate_first(tmp_path):
+    from falsepass import draft
+
+    rows = [_row("P6", "wrong_in_format", "a", 0.25), _row("P7", "plain", "a", 0.25), _row("P15", "denied", "a", 1.0),
+            {**_row("P2", "sentence_after", "a", 0.0), "expected": "full", "passed": False}]
+    meta = {"environment": "o/e", "date": "2026-12-14", "versions": {}, "examples": 1, "seed": 0, "python": "3.12",
+            "falsepass": "0", "max_reward": 1.0, "bad_tolerance": 0.0, "weights": {}, "adapter": "hand-written"}
+    folder = tmp_path / "e"
+    folder.mkdir()
+    (folder / "probe-results.json").write_text(json.dumps({"meta": meta, "results": rows, "static": [], "rewardlint": None}))
+    text = draft.draft(folder).read_text()
+    order = [text.index(f"Check: {p} ") for p in ("P15", "P6", "P7", "P2")]
+    assert order == sorted(order)  # it went by probe number: the two 0.25 rows came before the one paid in full
 
 
 def test_near_misses_paid_like_the_reference_are_counted_outside_the_ceiling():
@@ -502,12 +520,14 @@ def test_a_reach_reply_carries_previews_and_a_job_found_finished_later_keeps_its
     (folder / "reach").mkdir(parents=True)
     (folder / "env.toml").write_text('[env]\nid = "o/t"\n')
     long = "filler " * 6000 + "<answer>42</answer>"
-    row = {"probe": "P9", "name": "oversized", "variant": "correct_then_retracted", "tasks": 60, "failed": 60,
+    row = {"probe": "P9", "name": "oversized", "variant": "correct_then_retracted", "tasks": 80, "failed": 60,
            "first_completion": [{"role": "assistant", "content": long}], "failed_tasks": [f"t-{i}" for i in range(60)],
            "examples": [{"task": "t-0", "score": 1.0, "completion_id": "abc", "completion": long},
                         {"task": "t-1", "score": 1.0, "completion_id": "abd", "completion": "short"}]}
     latest = folder / "reach" / "latest.json"
-    latest.write_text(json.dumps({"meta": {}, "rows": [row], "file": str(latest)}))
+    every = {"probe": "P15", "name": "hedged_in_slot", "variant": "denied", "tasks": 60, "failed": 60, "first_completion": "x",
+             "failed_tasks": [f"t-{i}" for i in range(60)], "examples": []}
+    latest.write_text(json.dumps({"meta": {}, "rows": [row, every], "file": str(latest)}))
     started = time.time() - 200
     os.utime(latest, (started + 30, started + 30))  # written 30 s after the start; nobody asked until now
     gone = subprocess.Popen([sys.executable, "-c", "pass"])  # the pid of a process that has ended
@@ -521,4 +541,5 @@ def test_a_reach_reply_carries_previews_and_a_job_found_finished_later_keeps_its
     assert isinstance(done["rows"][0]["first_completion"], str) and len(done["rows"][0]["first_completion"]) < 700  # an episode's messages too
     assert len(json.dumps(done)) < 6000
     assert len(done["rows"][0]["failed_tasks"]) == 51 and "10 more in" in done["rows"][0]["failed_tasks"][-1]
+    assert done["rows"][1]["failed_tasks"] == "all 60"  # failed on every task: said so, not listed
     assert json.loads(latest.read_text())["rows"][0]["examples"][0]["completion"] == long  # the file is untouched

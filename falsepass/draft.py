@@ -123,7 +123,14 @@ def draft(audit_dir: Path) -> Path:
     wrong = report.single_wrong_scores(results)
     lines += ["", "## Candidate findings", ""]
     number = 0
-    for (probe, name), rows in groups.items():
+
+    def rank(item: tuple[tuple[str, str], list[dict[str, Any]]]) -> tuple[bool, float]:
+        # known-bad rows that were paid first, the best paid on top; then correct replies that were refused
+        missed = [r for r in item[1] if not r["passed"]]
+        paid = max((r["score"] or 0.0 for r in missed), default=0.0)
+        return (bool(missed) and missed[0]["expected"] in ("full", "stable"), -paid)
+
+    for (probe, name), rows in sorted(groups.items(), key=rank):
         failed = [r for r in rows if not r["passed"]]
         if not failed:
             continue

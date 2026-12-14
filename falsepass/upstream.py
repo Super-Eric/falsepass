@@ -228,16 +228,35 @@ def facts(gh: GitHub, repo: str, info: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def source_of(audit_dir: Path, env: dict[str, Any]) -> tuple[Path, str, str]:
+    """(audited source folder, package name to search for, owner to try first). An OpenEnv
+    audit keeps the Space's clone where env.toml's `source` (or `task`) points, usually
+    `space/`; its id is `hf/<owner>/<space>`."""
+    if env.get("framework") == "openenv":
+        where = env.get("source") or env.get("task") or "space"
+        folder = Path(where) if Path(where).is_absolute() else audit_dir / where
+        parts = env["id"].split("/")
+        return folder, parts[-1], parts[-2] if len(parts) > 2 else parts[0]
+    return audit_dir / "src", env["package"], env["id"].split("/")[0]
+
+
+def hosted_space(env_id: str) -> str:
+    """The Space's own page for an OpenEnv audit id (`hf/owner/space`), else ''."""
+    parts = env_id.split("/")
+    return f"https://huggingface.co/spaces/{parts[1]}/{parts[2]}" if len(parts) == 3 and parts[0] == "hf" else ""
+
+
 def locate(audit_dir: Path, gh: GitHub | None = None, repo: str | None = None, limit: int = 10) -> list[Match]:
     """Candidate repositories, best match first. Each match's facts carry the audited
     release's version (`audited_version`) next to the upstream pyproject's."""
     gh = gh or GhCli()
     env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
-    files = audited_files(audit_dir / "src")
+    src, package, owner = source_of(audit_dir, env)
+    files = audited_files(src)
     if not files:
-        raise RuntimeError(f"no audited Python files under {audit_dir / 'src'}")
-    named = declared(audit_dir / "src", env.get("project_urls", []))
-    searched = [] if repo else candidates(gh, env["package"], env.get("module", ""), env["id"].split("/")[0], files, limit)
+        raise RuntimeError(f"no audited Python files under {src}")
+    named = declared(src, env.get("project_urls", []))
+    searched = [] if repo else candidates(gh, package, env.get("module", ""), owner, files, limit)
     repos = [repo] if repo else [*named, *(r for r in searched if r.lower() not in {n.lower() for n in named})]
     matches = [compare(gh, r, files) for r in repos]
     for m in matches:

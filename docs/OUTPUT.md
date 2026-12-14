@@ -110,7 +110,8 @@ A digest of the same run, small enough to hand to a model (numbers from `falsepa
 When the control failed, at least half the probe rows produced no score, or (with no
 control) every reply scored the same on each task, the digest has
 `"status": "inconclusive"`, a `reason`, `next`, and no headline (see the agents page);
-otherwise `status` is `"finished"`. When a later run stopped, these are still the results of
+an OpenEnv episode left open after one reply also adds `first_step_rows` (the rows that missed, read as the first
+step's reward: a grade of the first item where each step grades a new one); otherwise `status` is `"finished"`. When a later run stopped, these are still the results of
 the run before it, and `latest_run` says so with the reason (`summary` output starts with
 the same line). `audited_copy` names the folder when the run used `--source`, so its numbers
 are not the release's. A finished run of task-blind policies (no control) adds `facts_that_hold`, `not_counted` and

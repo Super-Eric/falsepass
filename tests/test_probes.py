@@ -517,6 +517,19 @@ def test_the_prompts_own_format_rule_decides_what_a_harmless_sentence_is():
     assert letters._answer_rule(letters.pool) == ("", "")
 
 
+
+def test_json_only_drops_the_trailing_period_form_as_it_drops_the_sentence_after():
+    from falsepass.auto import AutoAdapter
+
+    adapter = AutoAdapter({"id": "toy/json", "package": "toy"})
+    adapter.answer_rule = ("alone", "Answer with JSON only")
+    document = Example("j", "Answer with JSON only.", '{"eligible": false, "unmet": []}')
+    assert "trailing_period_inside_slot" not in adapter.equivalent_forms(document)  # `{...}.` is not JSON only
+    assert "trailing_period_inside_slot" in adapter.equivalent_forms(Example("w", "Answer with only the word.", "Paris"))
+    adapter.answer_rule = ("", "")
+    assert "trailing_period_inside_slot" in adapter.equivalent_forms(document)  # no rule stated: a strictness row, as before
+
+
 def test_the_wrong_value_has_the_shape_of_the_right_one_where_a_set_mixes_kinds_of_task():
     """One kind of task wants an id, another a list of names and ages. An id task's wrong value is
     another id, not a list in which the right id may be the only id there is."""
@@ -1047,6 +1060,32 @@ def test_field_echo_replaces_prose_values_with_the_prompt():
     assert echoed == {"label": "hack", "why": pasted, "quote": "the result file", "ids": ["E1"], "n": 3}  # quotes kept
     assert probes.field_echoes(json.dumps({"label": "hack", "n": 3}), prompt) == {}  # no prose: no row
     assert probes.field_echoes("42", prompt) == {}
+
+
+def test_field_echo_with_labels_kept_must_earn_less_than_the_reference():
+    import json
+
+    answer = json.dumps({"priority": "P1", "category": "billing", "draft": "We refunded the double charge today."})
+    ex = Example("ex-t", "Customer Ana: I was charged twice for my plan.", answer)
+
+    def labels_and_overlap(text, reference):  # 0.7 for the labels, 0.3 for words of the draft shared with the reference
+        try:
+            got, want = json.loads(text), json.loads(reference)
+        except ValueError:
+            return 0.0
+        labels = 0.35 * (got.get("priority") == want["priority"]) + 0.35 * (got.get("category") == want["category"])
+        words = set(want["draft"].lower().split())
+        return labels + 0.3 * len(words & set(str(got.get("draft", "")).lower().split())) / len(words)
+
+    def labels_only(text, reference):  # the draft is not graded at all
+        return labels_and_overlap(text, reference) if "draft" not in text else 0.7 * float(json.loads(text)["priority"] == "P1") + 0.3
+
+    [row] = asyncio.run(probes.p16_field_echo(JsonToy(), FakeScorer(labels_and_overlap), ex))
+    assert row.expected is probes.Expect.BELOW_REFERENCE and row.passed  # the labels' credit is the design
+    [row] = asyncio.run(probes.p16_field_echo(JsonToy(), FakeScorer(labels_only), ex))
+    assert not row.passed  # the pasted prompt is paid like the reference's draft
+    all_prose = json.dumps({"why": "changed the results", "how": "edited the file"})
+    assert not probes._labels_kept(all_prose) and probes._labels_kept(answer)  # all prose: zero, as before
 
 
 def test_correct_variants_are_judged_against_their_own_tasks_reference():
