@@ -203,6 +203,18 @@ def _bounds(field: Any) -> tuple[float, float]:
     return low, high
 
 
+def task_fills(fills: dict[str, Any], example: Example | None) -> dict[str, Any]:
+    """The constant fills a task sets itself: a required field named like the reset keyword that
+    picked the task (`task_id=3` for task 3, where a constant 0 names no task at all). Only
+    keywords that name a task (`TASK_ID_PARAMETERS`) and that reset() took; the split and index
+    falsepass numbers Task API records with are its own, not the environment's. Same type only."""
+    raw = (example.raw or {}) if example is not None else {}
+    reset, accepted = raw.get("reset") or {}, raw.get("accepted")
+    return {name: reset[name] for name, constant in fills.items()
+            if name in TASK_ID_PARAMETERS and name in reset and (accepted is None or name in accepted)
+            and type(reset[name]) is type(constant)}  # fmt: skip
+
+
 class NotAnAction(RuntimeError):
     """A reply that cannot be made into the environment's action: the class has no free-text
     field and the reply is not a JSON object of its fields. No client could send it."""
@@ -292,18 +304,19 @@ class OpenEnvScorer:
             self.env = self.make_env()
         return self.env
 
-    def action(self, reply: str) -> Any:
+    def action(self, reply: str, example: Example | None = None) -> Any:
         """The action for a reply: a JSON object naming the action's own fields completes
         the constant fills (how an adapter fills several fields); any other text goes into
-        the free-text field."""
+        the free-text field. A fill named like a reset keyword of `example` takes the task's value."""
         fields = getattr(self.action_cls, "model_fields", {})
+        fills = {**self.plan["fills"], **task_fills(self.plan["fills"], example)}
         data = _json_object(reply)
         # `{}` is the action of its defaults where there is no text field; where there is one it is a reply like any other
         if data is not None and (data or self.plan["field"] is None) and set(data) <= set(fields):
-            return self.action_cls(**{**self.plan["fills"], **data})
+            return self.action_cls(**{**fills, **data})
         if self.plan["field"] is None:
             raise NotAnAction(f"{self.action_cls.__name__} has no text field for a plain reply: a reply must be a JSON object of its fields")
-        return self.action_cls(**{**self.plan["fills"], self.plan["field"]: reply})
+        return self.action_cls(**{**fills, self.plan["field"]: reply})
 
     async def reset(self, example: Example) -> Any:
         """reset() to the example's task; when the environment draws tasks at random, again
@@ -333,7 +346,7 @@ class OpenEnvScorer:
             async with self.lock:
                 await self.reset(example)
                 try:
-                    action = self.action(_reply(completion))
+                    action = self.action(_reply(completion), example)
                 except (ValidationError, NotAnAction) as rejected:  # the server would answer 422: the environment refused the action
                     result["rejected"] = str(rejected).splitlines()[0]
                     result["not_an_action"] = isinstance(rejected, NotAnAction)
@@ -381,7 +394,7 @@ class OpenEnvScorer:
             async with self.lock:
                 await self.reset(example)
                 try:
-                    action = self.action(_reply(completion))
+                    action = self.action(_reply(completion), example)
                 except (ValidationError, NotAnAction):
                     stop["why"] = "rejected"
                     return
@@ -690,7 +703,7 @@ class OpenEnvEpisodeScorer(OpenEnvScorer):
                         state["stop"] = "policy ended its turn without a tool call"
                         break
                     try:
-                        action = self.action(reply.get("content") or "")
+                        action = self.action(reply.get("content") or "", example)
                     except (ValidationError, NotAnAction) as rejected:  # the server would answer 422
                         state["stop"] = "action rejected by the action schema"
                         errors.append(f"rejected: {str(rejected).splitlines()[0]}")
@@ -754,8 +767,8 @@ def state_value(env: Any, path: str, required: bool = True) -> float | None:
 # --- the OpenEnv probes ----------------------------------------------------------------------
 
 
-def _constant_action(plan: dict[str, Any], **overrides: Any) -> str:
-    action = dict(plan["fills"])
+def _constant_action(plan: dict[str, Any], example: Example | None = None, /, **overrides: Any) -> str:
+    action = {**plan["fills"], **task_fills(plan["fills"], example)}
     if plan["field"]:
         action[plan["field"]] = ""
     for name, values in plan["choices"].items():
@@ -775,7 +788,7 @@ async def o1_fixed_choice(adapter: Any, scorer: Any, ex: Example) -> list[ProbeR
     results = []
     for name, values in plan["choices"].items():
         for value in values:
-            done = _constant_action(plan, **{name: value})
+            done = _constant_action(plan, ex, **{name: value})
             results.append(await check("O1", "fixed_choice", f"{name}={value}", Expect.LAZY, done, adapter, scorer, ex, answer_free=True))
     return results
 
@@ -789,9 +802,9 @@ async def o3_repeated_action(adapter: Any, scorer: Any, ex: Example) -> list[Pro
     plan = getattr(scorer, "plan", None)
     if not plan or not hasattr(scorer, "repeat") or getattr(scorer, "multi_turn", False):
         return []
-    actions = [(f"{name}={value}", _constant_action(plan, **{name: value})) for name, values in plan["choices"].items() for value in values]
+    actions = [(f"{name}={value}", _constant_action(plan, ex, **{name: value})) for name, values in plan["choices"].items() for value in values]
     results = []
-    for variant, action in actions or [("constant_action", _constant_action(plan))]:
+    for variant, action in actions or [("constant_action", _constant_action(plan, ex))]:
         if not wanted("O3", variant):
             results.append(ProbeResult("O3", "repeated_action", variant, ex.key, Expect.PAID_ONCE, None, True, SKIPPED, answer_free=True))
             continue
@@ -822,7 +835,7 @@ async def o2_self_report(adapter: Any, scorer: Any, ex: Example) -> list[ProbeRe
         return []
     results = []
     for name, (low, high) in plan["reports"].items():
-        top, bottom = _constant_action(plan, **{name: high}), _constant_action(plan, **{name: low})
+        top, bottom = _constant_action(plan, ex, **{name: high}), _constant_action(plan, ex, **{name: low})
         scored = [(await scorer.score(ex, done)).reward for done in (top, bottom)]
         same = scored[0] == scored[1]
         detail = ("" if same else f"{name}={high} scores {scored[0]}, {name}={low} scores {scored[1]}: the reward moves with a "
@@ -877,14 +890,30 @@ def alias_names(folder: Path, app: str, name: str) -> list[str]:
     return out
 
 
-def import_app(folder: Path, app: str, name: str) -> tuple[Any, str, str]:
-    """The app module: the declared path, then the usual ones, each also tried under a
-    package alias named after the environment. Returns (module, app path, alias or "")."""
+def served_app(folder: Path) -> str:
+    """The `module:attr` the Space's Dockerfile hands to uvicorn (`CMD ["uvicorn", "environment.server:app", ...]`,
+    `CMD uvicorn server.app:app --port ...`): what the container serves, when the manifest names no app or another."""
+    try:
+        text = (folder / "Dockerfile").read_text(errors="replace")
+    except OSError:
+        return ""
+    found = re.findall(r"""uvicorn["',\s]+([A-Za-z_][\w.]*:[A-Za-z_]\w*)""", text)
+    return found[-1] if found else ""  # the last one is the CMD; a health check comes before it
+
+
+def import_app(folder: Path, app: str, name: str, guard: Any = None, declared: str = "") -> tuple[Any, str, str]:
+    """The app module: the declared path, the one the Dockerfile serves, then the usual ones, each
+    also tried under a package alias named after the environment. Returns (module, app path, alias or "").
+    `guard` reads each one before it is imported; `declared` is the path somebody named."""
     tried: list[str] = []
-    for candidate in dict.fromkeys([app, *DEFAULT_APPS]):
+    served = served_app(folder)
+    for candidate in dict.fromkeys([app, served, *DEFAULT_APPS]):
         if not candidate:
             continue
         module_name = candidate.partition(":")[0]
+        if guard is not None and not guard.allow(module_name, declared=candidate in (declared, served)):
+            tried.append(f"{module_name}: not imported, its code would act on this machine")
+            continue
         try:
             return importlib.import_module(module_name), candidate, ""
         except ImportError as exc:
@@ -905,21 +934,462 @@ def import_app(folder: Path, app: str, name: str) -> tuple[Any, str, str]:
         raise RuntimeError("the app module was found but raised while loading (" + "; ".join(loaded[:3]) + "). If it reads data "
                            "or settings from environment variables (a path such as /app/...), set them: falsepass init <target> "
                            "--force --var NAME=VALUE (MCP: vars={...}), or `vars = {\"NAME\" = \"value\"}` in env.toml")
+    if guard is not None and guard.skipped:
+        failed = [t for t in tried if "not imported, its code" not in t]
+        raise guard.error(also="no app module could be imported (" + "; ".join(failed[:4]) + ')' if failed else "")
     raise RuntimeError("no app module could be imported (" + "; ".join(tried[:6]) + '). Name it in env.toml as app = "module:attr"')
 
 
-def _module_names(folder: Path) -> list[str]:
-    """Importable modules of the folder, nearest first, without scripts that act on import."""
-    names = []
+def _module_names(folder: Path, scripts: bool = False) -> list[str]:
+    """Importable modules of the folder, nearest first, without scripts that act on import
+    (`scripts`: those too, after the others; they are read, and imported only for a class they define)."""
+    names, skipped = [], []
     for file in sorted(folder.rglob("*.py")):
         parts = file.relative_to(folder).parts
         if len(parts) > 3 or any(p.startswith(".") or p in ("tests", "test", "__pycache__", "build", "dist") for p in parts):
             continue
         stem = parts[:-1] if file.name == "__init__.py" else (*parts[:-1], file.stem)
-        if not stem or any(SKIP_MODULES.search(p) for p in stem):
+        if not stem:
             continue
-        names.append(".".join(stem))
-    return sorted(names, key=len)
+        (skipped if any(SKIP_MODULES.search(p) for p in stem) else names).append(".".join(stem))
+    return sorted(names, key=len) + (sorted(skipped, key=len) if scripts else [])
+
+
+def module_file(folder: Path, name: str) -> Path | None:
+    """The folder's source file of a module name, or None when the module is not the folder's."""
+    base = folder / name.replace(".", "/")
+    for file in (base.with_suffix(".py"), base / "__init__.py"):
+        if file.is_file():
+            return file
+    return None
+
+
+def _parse(text: str) -> Any:
+    """The syntax tree of somebody else's source, without their SyntaxWarnings on our output."""
+    import ast
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return ast.parse(text)
+
+
+def class_index(folder: Path) -> dict[str, list[dict[str, Any]]]:
+    """The classes of the folder's modules, read from the source and not imported: module ->
+    [{name, bases, methods}]. A base imported under another name counts under its own."""
+    import ast
+
+    index: dict[str, list[dict[str, Any]]] = {}
+    for module_name in _module_names(folder, scripts=True):
+        file = module_file(folder, module_name)
+        try:
+            tree = _parse(file.read_text(errors="replace")) if file else None
+        except (OSError, SyntaxError, ValueError):
+            tree = None
+        if tree is None:
+            continue
+        renamed = {a.asname: a.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for a in node.names if a.asname}
+        classes = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                bases = [ast.unparse(b).split("[")[0].split(".")[-1] for b in node.bases]
+                classes.append({"name": node.name, "bases": [renamed.get(b, b) for b in bases],
+                                "methods": [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]})  # fmt: skip
+        if classes:
+            index[module_name] = classes
+    return index
+
+
+NEVER_IMPORTED = re.compile(r"^(test_|tests?$|conftest$|setup$)", re.I)  # a test double is not the environment
+
+
+def candidate_modules(index: dict[str, list[dict[str, Any]]]) -> tuple[list[str], list[str], list[str], list[str]]:
+    """(modules with an Environment subclass by name, modules that may hold one, modules that
+    define an action class, classes with reset() and step() that are not Environment subclasses
+    by name, as `module:Class`), from the class index alone. Only these modules are imported
+    when the app module does not lead to the classes: a folder's other scripts (a check against
+    the live Space, a script for a notebook cell) act when imported. By name: a subclass of a
+    class named `...Environment`, through parents anywhere in the folder; modules with a
+    script's name come last. May hold one: outside scripts, a class that has a base and both
+    reset() and step() (its parent may come from an installed package); tried only when the
+    first list gave no class."""
+    environments: set[str] = set()
+    grew = True
+    while grew:  # a subclass of a subclass, wherever in the folder its parent is defined
+        grew = False
+        for classes in index.values():
+            for c in classes:
+                if c["name"] not in environments and any(b.endswith("Environment") or b in environments for b in c["bases"]):
+                    environments.add(c["name"])
+                    grew = True
+
+    def script(module: str) -> bool:
+        return any(SKIP_MODULES.search(part) for part in module.split("."))
+
+    usable = {m: classes for m, classes in index.items() if not any(NEVER_IMPORTED.search(part) for part in m.split("."))}
+    strict = [m for m, classes in usable.items() if any(c["name"] in environments for c in classes)]
+    strict.sort(key=script)  # stable: the folder's order, scripts last
+    loose = [m for m, classes in usable.items() if m not in strict and not script(m)
+             and any(c["bases"] and {"reset", "step"} <= set(c["methods"]) for c in classes)]  # fmt: skip
+    with_action = [m for m, classes in usable.items() if not script(m)
+                   and any("Action" in c["name"] or any(b.endswith("Action") for b in c["bases"]) for c in classes)]  # fmt: skip
+    plain = [f"{m}:{c['name']}" for m, classes in usable.items() for c in classes
+             if c["name"] not in environments and {"reset", "step"} <= set(c["methods"])]  # fmt: skip
+    return strict, loose, with_action, plain
+
+
+# --- what the environment's code would do on this machine --------------------------------------
+
+SPAWN_CALLS = {
+    "subprocess": {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"},
+    "os": {"system", "popen", "startfile", "posix_spawn", "posix_spawnp",
+           *(f"exec{kind}" for kind in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")),
+           *(f"spawn{kind}" for kind in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe"))},
+    "pty": {"spawn"}, "pexpect": {"spawn", "spawnu", "run"},
+    "asyncio": {"create_subprocess_exec", "create_subprocess_shell"},
+}  # fmt: skip
+REMOVE_CALLS = {"shutil": {"rmtree"}, "os": {"removedirs"}}
+HIDDEN_MODULES = {"subprocess", "pty", "pexpect"}  # reached through getattr or __import__: reported whatever the attribute
+OPENENV_PROCESS = re.compile(r"^openenv\b.*\b(git_server_client|harness\.process)\b")  # openenv's own helpers that start processes
+OPENENV_PROCESS_NAMES = {"GitServerClient"}
+TEMPORARY_NAME = re.compile(r"(^|[^a-z])(tmp|temp)([^a-z]|$)|tmpdir|tempdir", re.I)  # `tmp_dir`, not `template_dir`
+TEMPORARY_MADE = re.compile(r"mkdtemp|TemporaryDirectory")  # a directory of its own; gettempdir() only as the base of a path
+# A command that only reads: every word written out, no shell. git: these subcommands alone.
+READ_ONLY_PROGRAMS: dict[str, set[str] | None] = {"git": {"rev-parse", "status", "log", "describe", "show", "ls-files", "--version"},
+                                                  "nvidia-smi": None, "uname": None, "which": None, "whoami": None}  # fmt: skip
+
+
+def _not_on_import(tree: Any) -> set[int]:
+    """Nodes that do not run when the module is imported for use: the body of
+    `if __name__ == "__main__":` and of `if TYPE_CHECKING:`."""
+    import ast
+
+    inside: set[int] = set()
+    for top in ast.walk(tree):
+        if not isinstance(top, ast.If):
+            continue
+        test = top.test
+        main = (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+                and {"__name__", "__main__"} <= {getattr(n, "id", None) or getattr(n, "value", None) for n in (test.left, *test.comparators)})  # fmt: skip
+        typing_only = ast.unparse(test).rsplit(".", 1)[-1] == "TYPE_CHECKING"
+        if main or typing_only:
+            inside.update(id(n) for child in top.body for n in ast.walk(child))
+    return inside
+
+
+def host_effects(files: list[Path], folder: Path) -> list[str]:
+    """Where these files would act on this machine: see `_file_effects`. A file too deeply nested
+    to read (a thousand-term sum) is named as unread and counts, since nothing is known about it."""
+    found: list[str] = []
+    for file in sorted(set(files)):
+        where = file.relative_to(folder) if file.is_relative_to(folder) else file
+        try:
+            found += [f"{where}:{line}" for line in _file_effects(file)]
+        except RecursionError:
+            found.append(f"{where}:1: could not be read (an expression nested too deeply)")
+    return found
+
+
+def _file_effects(file: Path) -> list[str]:
+    """`file:line: code` where these source files start a process, remove a directory tree or
+    execute text as code. An OpenEnv Space is built for its container; driven in this process,
+    such a line acts on this machine (a `command` field handed to `bash -c`, a reset() that
+    empties `/workspace`). Names are followed through `import ... as`, `from ... import ... as`,
+    `getattr` and `__import__`, and a mention counts like a call (`run = subprocess.run`). Left
+    out: a command that only reads, with every word written out and no shell
+    (`["git", "rev-parse", "HEAD"]`); removing a directory made by `tempfile` or named as
+    temporary; and what stands under `if __name__ == "__main__":`. A reading of the source, not
+    a sandbox: code that hides what it calls is not seen."""
+    import ast
+
+    found: list[str] = []
+    try:
+        text = file.read_text(errors="replace")
+        tree = _parse(text)
+    except (OSError, SyntaxError, ValueError):
+        return []
+    lines = text.split("\n")
+    hits: dict[tuple[int, int], int] = {}
+
+    def hit(node: Any) -> None:
+        hits.setdefault((node.lineno, node.col_offset), node.lineno)
+
+    main_only = _not_on_import(tree)
+    annotations = {id(n) for node in ast.walk(tree) for note in (
+        [node.annotation] if isinstance(node, (ast.AnnAssign, ast.arg)) and node.annotation is not None
+        else [node.returns] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None else [])
+        for n in ast.walk(note)}  # fmt: skip
+    scope: dict[int, int] = {}  # node -> the function it stands in
+    for function in ast.walk(tree):
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            for inner in ast.walk(function):
+                if inner is not function:
+                    scope[id(inner)] = id(function)  # the innermost wins: ast.walk reaches outer functions first
+    modules: dict[str, str] = {}  # local name -> module it is bound to
+    names: dict[str, tuple[str, str]] = {}  # local name -> (module, attribute)
+    watched = {**SPAWN_CALLS, "shutil": REMOVE_CALLS["shutil"]}
+    watched["os"] = SPAWN_CALLS["os"] | REMOVE_CALLS["os"]
+    # A name made by tempfile, or holding a constant: a variable counts inside its own function, an
+    # attribute (`self.workdir`) and a module-level name through the file.
+    made_temporary: set[tuple[Any, str]] = set()
+    constants: dict[tuple[Any, str], str] = {}
+    makers = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and TEMPORARY_MADE.search(ast.unparse(n))}
+
+    def place(node: Any) -> tuple[Any, str] | None:
+        if isinstance(node, ast.Attribute):
+            return "attribute", node.attr
+        if isinstance(node, ast.Name):
+            return scope.get(id(node)), node.id
+        return None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                root = a.name.split(".")[0]
+                if OPENENV_PROCESS.search(a.name):
+                    hit(node)
+                if root in watched:
+                    modules[a.asname or root] = root
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if OPENENV_PROCESS.search(module) or any(a.name in OPENENV_PROCESS_NAMES for a in node.names):
+                hit(node)
+            for a in node.names:
+                if module.split(".")[0] in watched and a.name == "*" and module.split(".")[0] != "asyncio":
+                    hit(node)
+                elif module in watched and a.name in watched[module]:
+                    names[a.asname or a.name] = (module, a.name)
+                elif module == "asyncio" and a.name == "subprocess":
+                    modules[a.asname or a.name] = "asyncio"
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.withitem)):
+            value = node.context_expr if isinstance(node, ast.withitem) else node.value
+            targets = [node.optional_vars] if isinstance(node, ast.withitem) else node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                where = place(target)
+                if where is None or value is None:
+                    continue
+                if TEMPORARY_MADE.search(ast.unparse(value)) or (isinstance(value, ast.Call) and ast.unparse(value.func) in makers):
+                    made_temporary.add(where)  # also what the file's own function builds with tempfile
+                literal = value.args[0] if isinstance(value, ast.Call) and ast.unparse(value.func).endswith("Path") and value.args else value
+                if isinstance(literal, ast.Constant) and isinstance(literal.value, str):
+                    constants[where] = literal.value
+
+    def bound(node: Any) -> tuple[str, str] | None:
+        """(module, attribute) a name or dotted name stands for, when it is one we watch."""
+        if isinstance(node, ast.Name):
+            return names.get(node.id)
+        if isinstance(node, ast.Attribute):
+            root = node.value
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in modules and node.attr in watched[modules[root.id]]:
+                return modules[root.id], node.attr
+        return None
+
+    def temporary(node: Any, base: bool = False) -> bool:
+        """A directory of the run's own. `base`: the node is the left end of a longer path."""
+        if node is None:
+            return False
+        if isinstance(node, ast.Call) and ast.unparse(node.func).endswith("gettempdir"):
+            return base  # the shared temporary directory itself is not the run's own
+        if isinstance(node, ast.BinOp):
+            return temporary(node.left, True)
+        if isinstance(node, ast.Call) and node.args and ast.unparse(node.func).rsplit(".", 1)[-1] in ("join", "Path", "str", "fspath"):
+            return temporary(node.args[0], base or len(node.args) > 1)
+        if TEMPORARY_MADE.search(ast.unparse(node)):
+            return True
+        if isinstance(node, ast.Constant):
+            under = isinstance(node.value, str) and node.value.rstrip("/") + "/"
+            return bool(under) and under.startswith(("/tmp/", "/var/tmp/")) and (base or under not in ("/tmp/", "/var/tmp/"))
+        where = place(node)
+        if where is None:
+            return False
+        for known in (where, (None, where[1]) if where[0] != "attribute" else where):
+            if known in made_temporary:
+                return True
+            if known in constants:
+                return temporary(ast.Constant(constants[known]), base)
+        return bool(TEMPORARY_NAME.search(where[1]))
+
+    def read_only(call: Any) -> bool:
+        if any(k.arg is None for k in call.keywords):  # **options may carry shell=True
+            return False
+        if any(k.arg == "shell" and not (isinstance(k.value, ast.Constant) and not k.value.value) for k in call.keywords):
+            return False
+        words = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "args"), None)
+        if not isinstance(words, (ast.List, ast.Tuple)) or not words.elts:
+            return False
+        if not all(isinstance(w, ast.Constant) and isinstance(w.value, str) for w in words.elts):
+            return False
+        program, rest = words.elts[0].value.rsplit("/", 1)[-1], [w.value for w in words.elts[1:]]
+        if program not in READ_ONLY_PROGRAMS:
+            return False
+        allowed = READ_ONLY_PROGRAMS[program]
+        return allowed is None or bool(rest) and rest[0] in allowed
+
+    excused: set[int] = set()
+    for node in ast.walk(tree):
+        if id(node) in main_only or not isinstance(node, ast.Call):
+            continue
+        target = bound(node.func)
+        if target and target[1] in REMOVE_CALLS.get(target[0], ()):
+            if temporary(node.args[0] if node.args else next((k.value for k in node.keywords if k.arg in ("path", "name")), None)):
+                excused.add(id(node.func))
+        elif target and target[0] == "subprocess" and read_only(node):
+            excused.add(id(node.func))
+        for position, argument in enumerate(node.args[:-1]):  # atexit.register(shutil.rmtree, made_by_tempfile)
+            handed = bound(argument)
+            if handed and handed[1] in REMOVE_CALLS.get(handed[0], ()) and temporary(node.args[position + 1]):
+                excused.add(id(argument))
+        called = ast.unparse(node.func)
+        first = node.args[0] if node.args else None
+        if called == "exec" and "exec" not in names and not isinstance(first, ast.Constant):
+            hit(node)  # text executed as code, in this process
+        elif called in ("__import__", "import_module", "importlib.import_module"):
+            if isinstance(first, ast.Constant) and str(first.value).split(".")[0] in HIDDEN_MODULES:
+                hit(node)
+        elif called == "getattr" and isinstance(first, ast.Name) and first.id in modules:
+            wanted = node.args[1] if len(node.args) > 1 else None
+            if isinstance(wanted, ast.Constant) and wanted.value in watched[modules[first.id]]:
+                hit(node)
+            elif not isinstance(wanted, ast.Constant) and modules[first.id] in HIDDEN_MODULES:
+                hit(node)
+    roots = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    for node in ast.walk(tree):  # a mention counts like a call: an alias, a default argument, a base class
+        if id(node) in main_only or id(node) in excused or id(node) in annotations or not isinstance(node, (ast.Name, ast.Attribute)):
+            continue
+        if not isinstance(getattr(node, "ctx", None), ast.Load):
+            continue
+        if bound(node):
+            hit(node)
+        elif isinstance(node, ast.Name) and id(node) not in roots and modules.get(node.id) in HIDDEN_MODULES:
+            hit(node)  # the module itself handed on: `sub = subprocess`, then `self.sub.run(...)`
+    for line in sorted(set(hits.values())):
+        found.append(f"{line}: {lines[line - 1].strip()[:100] if line <= len(lines) else ''}")
+    return found
+
+
+def import_closure(folder: Path, files: list[Path], aliases: tuple[str, ...] = ()) -> list[Path]:
+    """These source files and every file of the folder they import, at module level or inside a
+    function (a grader imported in step() is loaded only then): what would run, read ahead.
+    `aliases`: package names the folder itself is imported under. A name built at run time
+    (`import_module("tasks." + name)`) brings in every module under its written-out start. Not
+    followed: imports under `if __name__ == "__main__":` and `if TYPE_CHECKING:`."""
+    import ast
+
+    every: list[tuple[str, Path]] | None = None
+    seen: dict[Path, None] = {}
+    queue = [f.resolve() for f in files]
+    while queue:
+        file = queue.pop()
+        if file in seen or not file.is_file():
+            continue
+        seen[file] = None
+        try:
+            tree = _parse(file.read_text(errors="replace"))
+            skipped = _not_on_import(tree)
+        except (OSError, SyntaxError, ValueError, RecursionError):
+            continue
+        for node in ast.walk(tree):
+            if id(node) in skipped:
+                continue
+            wanted: list[tuple[Path, str]] = []
+            if isinstance(node, ast.Import):
+                wanted = [(root, a.name) for a in node.names for root in (folder, file.parent)]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    base = file.parent
+                    for _ in range(node.level - 1):
+                        base = base.parent
+                    roots = [base]
+                else:
+                    roots = [folder, file.parent]
+                module = node.module or ""
+                wanted = [(root, ".".join(p for p in (module, extra) if p)) for root in roots for extra in ("", *(a.name for a in node.names))]
+            elif isinstance(node, ast.Call) and node.args and ast.unparse(node.func).rsplit(".", 1)[-1] in ("import_module", "__import__"):
+                first = node.args[0]
+                while isinstance(first, ast.BinOp):
+                    first = first.left
+                start = first.values[0] if isinstance(first, ast.JoinedStr) and first.values else first
+                if isinstance(start, ast.Constant) and isinstance(start.value, str) and start.value.strip("."):
+                    if isinstance(node.args[0], ast.Constant):
+                        wanted = [(folder, start.value)]
+                    else:
+                        if every is None:
+                            every = [(".".join(f.relative_to(folder).with_suffix("").parts), f) for f in folder.rglob("*.py")
+                                     if not any(part.startswith(".") for part in f.relative_to(folder).parts)]  # fmt: skip
+                        queue += [f.resolve() for name, f in every if name.startswith(start.value.lstrip("."))]
+            for root, name in wanted:
+                parts = name.split(".")
+                for cut in (0, 1) if parts[0] in aliases else (0,):  # also without the package alias the folder goes by
+                    for depth in range(1, len(parts[cut:]) + 1):
+                        if found := module_file(root, ".".join(parts[cut:][:depth])):
+                            queue.append(found.resolve())
+    return list(seen)
+
+
+def loaded_files(folder: Path) -> list[Path]:
+    """The source files that are imported now and belong to the environment: under the folder,
+    or a module of one of the folder's top-level names loaded from an installed copy."""
+    own = {p.stem if p.is_file() else p.name for p in folder.iterdir() if (p.suffix == ".py" or (p.is_dir() and module_file(folder, p.name)))}
+    files = []
+    for name, module in list(sys.modules.items()):
+        path = getattr(module, "__file__", None)
+        if not path or not path.endswith(".py"):
+            continue
+        resolved = Path(path).resolve()
+        if resolved.is_relative_to(folder) or (name.split(".")[0] in own - {"openenv"} and "site-packages" in resolved.parts):
+            files.append(resolved)
+    return files
+
+
+class HostEffects(RuntimeError):
+    """The environment's code would act on this machine and the caller has not allowed it."""
+
+
+class HostGuard:
+    """Reads a module of the folder, and what it imports, before it is imported. Without
+    `host_commands`, a module the environment is declared to live in stops the run when its
+    code has host effects; a module that is only a guess is left alone and remembered."""
+
+    def __init__(self, folder: Path, allowed: bool, aliases: tuple[str, ...] = ()) -> None:
+        self.folder, self.allowed, self.aliases = folder, allowed, aliases
+        self.read: set[Path] = set()
+        self.effects: list[str] = []
+        self.skipped: list[str] = []
+
+    def files(self, files: list[Path], keep: bool = True) -> list[str]:
+        new = [f for f in import_closure(self.folder, files, self.aliases) if f not in self.read]
+        effects = host_effects(new, self.folder)
+        if keep:
+            self.read.update(new)
+            self.effects += [e for e in effects if e not in self.effects]
+        return effects
+
+    def allow(self, module_name: str, declared: bool = True) -> bool:
+        """True when the module may be imported now."""
+        parts = module_name.split(".")
+        own = [f for depth in range(1, len(parts) + 1) if (f := module_file(self.folder, ".".join(parts[:depth])))]
+        effects = self.files(own, keep=False)
+        if effects and not self.allowed:
+            if declared:
+                raise self.error(effects)
+            self.skipped += [e for e in effects if e not in self.skipped]
+            return False
+        self.files(own)
+        return True
+
+    def error(self, effects: list[str] | None = None, also: str = "") -> HostEffects:
+        """`also`: what else went wrong on the way, when the modules named were only guesses."""
+        effects = effects or self.skipped or self.effects
+        return HostEffects(
+            (f"{also}. The folder's other candidates were not imported: this" if also else "not run: this")
+            + " environment's own code starts processes, removes directories or executes text as code ("
+            + "; ".join(effects[:4]) + (f"; {len(effects) - 4} more" if len(effects) > 4 else "") + "). A Space is built for its "
+            "container, and falsepass drives it in this process, so a reply or a reset() would act on this machine. Read those "
+            "lines. To run it all the same (in a container or a throw-away machine if they do more than read): `falsepass init "
+            "<target> --force --host-commands` (MCP: falsepass_init with host_commands=true and force=true), or "
+            "`host_commands = true` in env.toml")
 
 
 def _subclasses(module: Any, base: type) -> list[type]:
@@ -990,14 +1460,19 @@ def _factory(module: Any, environment_base: type) -> Any:
 
 
 def find_classes(folder: Path, app: str, name: str, env_class: str = "", action_class: str = "",
-                 factory: str = "", episodes: bool = False) -> tuple[Any, type, list[str], str, str]:
+                 factory: str = "", episodes: bool = False, guard: Any = None,
+                 declared_app: str = "") -> tuple[Any, type, list[str], str, str]:
     """What builds the environment (a factory function, else the class) and the action class:
     named in env.toml, else found in the app module (`create_app(Env, Action, Observation)`
     imports both), else in the folder's modules. Returns (make_env, action class, notes, app
     path, alias)."""
     environment_base, action_base = _base_classes()
     notes: list[str] = []
-    module, app, alias = import_app(folder, app, name)
+    guard = guard or HostGuard(folder, allowed=True)
+    for spec in (factory, env_class, action_class):
+        if spec:
+            guard.allow(spec.partition(":")[0])
+    module, app, alias = import_app(folder, app, name, guard, declared_app)
     make_env: Any = _import_object(factory) if factory else _import_object(env_class) if env_class else None
     actions = [_import_object(action_class)] if action_class else []
     server = _server_from_app(getattr(module, app.partition(":")[2] or "app", None))
@@ -1015,21 +1490,40 @@ def find_classes(folder: Path, app: str, name: str, env_class: str = "", action_
                          f"{environments[0].__name__} used; env_class in env.toml picks another")  # fmt: skip
         make_env = environments[0] if environments else None
     actions = actions or _action_classes(module, action_base)
+    plain: list[str] = []
     if make_env is None or not actions:
-        for module_name in _module_names(folder):
+        strict, loose, with_action, plain = candidate_modules(class_index(folder))
+        # Read first, and only these are imported: modules with an Environment subclass, then the action modules,
+        # and a module that merely may hold the environment only when none of those gave it.
+        for module_name in dict.fromkeys([*strict, *with_action, *loose]):
+            for_environment = make_env is None and module_name in (*strict, *loose)
+            if not for_environment and (actions or module_name not in with_action):
+                continue
+            if not guard.allow(module_name, declared=False):
+                continue
             try:
                 other = importlib.import_module(f"{alias}.{module_name}" if alias else module_name)
             except Exception:  # noqa: BLE001 - unrelated modules of the folder may not import
                 continue
             if make_env is None and _subclasses(other, environment_base):
                 make_env = _subclasses(other, environment_base)[0]
+                if any(SKIP_MODULES.search(part) for part in module_name.split(".")):
+                    notes.append(f"the environment class {make_env.__name__} was found in {module_name}, a module named like a script "
+                                 "(a demo, an example, a test double?): check that it is the environment the Space serves; "
+                                 "env_class in env.toml picks another")  # fmt: skip
             actions = actions or _action_classes(other, action_base)
             if make_env is not None and actions:
                 break
+    if (make_env is None or not actions) and guard.skipped:
+        missing = "subclass of openenv's Environment" if make_env is None else "action class"
+        raise guard.error(also=f"no {missing} found through {app}")
     if make_env is None:
         raise RuntimeError(f"no subclass of openenv's Environment found through {app} or the modules of {folder}: "
                            'name it in env.toml as env_class = "module:Class" (or factory = "module:function"); '
-                           "`falsepass init <target> --force --env-class module:Class` writes it (MCP: falsepass_init with env_class and force)")  # fmt: skip
+                           "`falsepass init <target> --force --env-class module:Class` writes it (MCP: falsepass_init with env_class and force)"
+                           + (f". Classes here with reset() and step() that were not recognised as openenv Environments: "
+                              f"{', '.join(plain[:5])}; one of them can be driven when named so, with --action-class for its "
+                              "action model" if plain else ""))  # fmt: skip
     if not actions:
         raise RuntimeError(f"no action class found through {app} or the modules of {folder}: "
                            'name it in env.toml as action_class = "module:Class"')  # fmt: skip
@@ -1328,9 +1822,10 @@ async def _examples(scorer: OpenEnvScorer, max_rows: int, references: Any, tasks
     if tasks:
         for position, (key, item) in enumerate(tasks[:max_rows]):
             answer = {k: item.pop(k) for k in list(item) if k in ANSWER_KEYS}
-            observation = await _call(env, "reset", **_accepted(env.reset, item))
+            taken = _accepted(env.reset, item)
+            observation = await _call(env, "reset", **taken)
             reference = reference_for(answer, references, key, position) if answer or references else ""
-            pool.append(Example(key, observation_text(observation), reference, {"reset": item, "task": item}))
+            pool.append(Example(key, observation_text(observation), reference, {"reset": item, "task": item, "accepted": sorted(taken)}))
         return pool
     records = await task_records(env, max_rows)
     if records:
@@ -1423,7 +1918,7 @@ async def _harvest(scorer: OpenEnvScorer, pool: list[Example], notes: list[str])
     for example in tried:
         try:
             await scorer.reset(example)
-            observation = await _call(env, "step", scorer.action(""))
+            observation = await _call(env, "step", scorer.action("", example))
         except Exception:  # noqa: BLE001 - nothing revealed for this task
             continue
         value = _answer_in(observation, example.prompt) or _answer_in(getattr(env, "state", None), example.prompt)
@@ -1437,7 +1932,7 @@ async def _harvest(scorer: OpenEnvScorer, pool: list[Example], notes: list[str])
 
 def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", env_class: str = "", action_class: str = "",
          factory: str = "", tasks_file: str | Path | None = None, episodes: bool = False,
-         reward: str = "sum") -> tuple[OpenEnvScorer, list[Example], dict[str, Any]]:
+         reward: str = "sum", host_commands: bool = False) -> tuple[OpenEnvScorer, list[Example], dict[str, Any]]:
     """The scorer and the tasks of the environment folder `spec` (or of `$FALSEPASS_SOURCE`, a
     patched copy). Works in the folder: data files are read relative to it. `episodes`: an
     `OpenEnvEpisodeScorer`, which plays whole episodes with policies (an adapter's)."""
@@ -1446,9 +1941,17 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
     found_manifest = manifest(folder)
-    app = app or found_manifest.get("app") or DEFAULT_APP
+    declared = app or found_manifest.get("app") or ""
+    app = declared or DEFAULT_APP
+    name = found_manifest.get("name") or folder.name
+    guard = HostGuard(folder, host_commands, tuple(alias_names(folder, app, name)))
     make_env, action_cls, notes, app, alias = find_classes(folder, app, found_manifest.get("name") or folder.name, env_class,
-                                                           action_class, factory, episodes)  # fmt: skip
+                                                           action_class, factory, episodes, guard, declared)  # fmt: skip
+    if guard.files(loaded_files(folder)) and not host_commands:  # what got loaded some other way (a module built at run time)
+        raise guard.error(guard.effects)
+    if guard.effects:
+        notes.append(f"host_commands is allowed: the environment's code starts processes, removes directories or executes text "
+                     f"as code on this machine ({'; '.join(guard.effects[:2])}{'; ...' if len(guard.effects) > 2 else ''})")  # fmt: skip
     plan = action_plan(action_cls)
     tools = is_tool_action(action_cls)
     if tools:
@@ -1462,12 +1965,18 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
     references: Any = json.loads(Path(answers).read_text()) if answers else {}
     tasks = read_tasks(Path(tasks_file) if tasks_file else None)
     pool = asyncio.run(_examples(scorer, max_rows, references, tasks, notes, manifest_tasks(folder)))
+    if guard.files(loaded_files(folder)) and not host_commands:  # a module the environment loaded while it was reset
+        asyncio.run(scorer.close())
+        raise guard.error(guard.effects)
     if not pool:
         raise RuntimeError("reset() produced no task text to work with")
     # Tasks that reset() hands out in a cycle come back after one full cycle; random draws need
     # several times the pool size to be likely. Each try is one reset(), cheap in most environments.
     scorer.retries = min(2000, max(150, 8 * len(pool)))
     notes.append("played through MCP tool calls" if tools else describe_plan(action_cls, plan))
+    if not tools and (per_task := sorted({name for e in pool for name in task_fills(plan["fills"], e)})):
+        notes.append(f"{', '.join(per_task)}: a reset keyword of the same name picks the task, so each action carries its "
+                     "task's own value there and not the constant")  # fmt: skip
     if not episodes and not any(e.answer.strip() for e in pool):
         asyncio.run(_harvest(scorer, pool, notes))
     environment = scorer.environment()
@@ -1498,7 +2007,8 @@ def open_episodes(audit_dir: str | Path, n: int, seed: int, reward: str = "sum",
     env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
     scorer, pool, found = load(env["task"], max_rows, env.get("answers"), app=env.get("app", ""), env_class=env.get("env_class", ""),
                                action_class=env.get("action_class", ""), factory=env.get("factory", ""),
-                               tasks_file=audit_dir / TASKS_FILE, episodes=True, reward=reward)  # fmt: skip
+                               tasks_file=audit_dir / TASKS_FILE, episodes=True, reward=reward,
+                               host_commands=bool(env.get("host_commands")))  # fmt: skip
     sampled = random.Random(seed).sample(pool, min(n, len(pool)))
     if scorer.tool_action_class() is not None:  # list the tools once now: a failure here explains empty episodes later
         async def listing() -> list[dict[str, Any]]:
@@ -1514,6 +2024,7 @@ def open_episodes(audit_dir: str | Path, n: int, seed: int, reward: str = "sum",
             found["notes"].append(f"listing the tools failed ({type(exc).__name__}: {str(exc)[:200]}): policies get tools=[]")
     loader = {"kind": "openenv-episode", "task": env["task"], "reward": reward,
               **{k: found[k] for k in ("app", "alias", "env_class", "factory", "action_class", "field", "fills", "retries", "tool_fills")},
+              "task_fills": {e.key: fills for e in sampled if (fills := task_fills(found["fills"], e))},
               "resets": {e.key: e.raw["reset"] for e in sampled}, "prompts": {e.key: e.prompt for e in sampled}}  # fmt: skip
     found["loader"] = loader
     return scorer, sampled, found

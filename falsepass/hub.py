@@ -494,6 +494,7 @@ def wrapped_packages(sources: dict[str, bytes]) -> list[str]:
 
 
 SPACES_API = "https://huggingface.co/api/spaces"
+DISCOVER_WORKERS = 6  # environments described at once (one wheel download each)
 
 
 def discover_spaces(days: int = 90, limit: int = 40, tag: str = "openenv") -> list[dict]:
@@ -537,8 +538,8 @@ def discover(days: int = 90, min_releases: int = 2, limit: int = 40, min_stars: 
             break
     recent = [r for r in recent if r.get("stars", 0) >= min_stars]
     recent.sort(key=lambda r: (-r.get("stars", 0), r["environment"]))
-    found = []
-    for row in recent[:limit]:
+
+    def inspect(row: dict) -> dict:
         entry = {"id": row["environment"], "stars": row.get("stars", 0), "updated": row["updated_at"][:10],
                  "description": (row.get("description") or "")[:100]}  # fmt: skip
         try:
@@ -548,5 +549,21 @@ def discover(days: int = 90, min_releases: int = 2, limit: int = 40, min_stars: 
                          active=len(info["releases"]) >= min_releases)  # fmt: skip
         except Exception as exc:  # no wheel, private index, network
             entry.update(error=f"{type(exc).__name__}: {exc}"[:120], active=False, automatic=False)
-        found.append(entry)
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                entry["gone"] = True  # listed, but its package index is gone: deleted or never published
+        return entry
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    # A listed environment whose index answers 404 cannot be installed by anyone: it takes no place
+    # among the `limit` inspected (in one listing 114 of 211 entries were deleted test packages, 84 in a row).
+    found: list[dict] = []
+    with ThreadPoolExecutor(max_workers=DISCOVER_WORKERS) as pool:
+        for start in range(0, len(recent), DISCOVER_WORKERS):
+            wanted = limit - sum(1 for e in found if not e.get("gone"))
+            if wanted <= 0:
+                break
+            for entry in pool.map(inspect, recent[start:start + DISCOVER_WORKERS]):
+                if entry.get("gone") or sum(1 for e in found if not e.get("gone")) < limit:
+                    found.append(entry)
     return found

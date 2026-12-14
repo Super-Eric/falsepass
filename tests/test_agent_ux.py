@@ -175,6 +175,11 @@ def test_results_while_a_job_runs_keep_the_last_digest(tmp_path, monkeypatch):
         digest = mcp_server._results("t", str(tmp_path))
         assert digest["headline"] is not None and digest["job"]["status"] == "running" and digest["job"]["command"] == "reach"
         assert digest["note"].startswith("The last finished audit; a reach job is running now")
+        assert digest["job"]["progress"].startswith("no line from falsepass yet")
+        # the environment's own logging fills the tail; falsepass's last line is given apart from it
+        (folder / "job.log").write_text("falsepass: reach: example 3 of 40 done\n" + "INFO env: step\n" * 30)
+        job = mcp_server._results("t", str(tmp_path))["job"]
+        assert job["progress"] == "reach: example 3 of 40 done" and not any("falsepass" in line for line in job["log_tail"])
     finally:
         mcp_server._cancel("t", str(tmp_path))
 

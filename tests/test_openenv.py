@@ -974,6 +974,322 @@ def test_an_action_without_a_text_field_refuses_plain_replies_and_its_pinned_tas
     assert "return 0.0" in text[text.index("async def score("):]  # a reply that is no action is not stepped by the script either
 
 
+WARD_APP = '''
+from typing import Optional
+
+from openenv.core.env_server.http_server import create_app
+from openenv.core.env_server.interfaces import Environment
+from openenv.core.env_server.types import Action, Observation, State
+from pydantic import BaseModel
+
+
+class Plan(BaseModel):
+    disposition: str
+
+
+class WardAction(Action):
+    task_id: int  # the action must say which task it answers
+    plan: Optional[Plan] = None
+
+
+class WardObservation(Observation):
+    prompt: str = ""
+
+
+class WardEnvironment(Environment):
+    KEYS = {1: "home", 2: "ward", 3: "icu"}
+
+    def __init__(self):
+        super().__init__()
+        self._state, self._task = State(episode_id="e", step_count=0), 1
+
+    def reset(self, seed=None, episode_id=None, task_id: int = 1, **kwargs):
+        self._task = task_id
+        return WardObservation(prompt=f"Patient {task_id}: where to?", done=False, reward=None)
+
+    def step(self, action, timeout_s=None, **kwargs):
+        key = self.KEYS[action.task_id]  # KeyError for an id no task has
+        right = action.task_id == self._task and action.plan is not None and action.plan.disposition == key
+        return WardObservation(done=True, reward=1.0 if right else 0.0)
+
+    @property
+    def state(self):
+        return self._state
+
+
+app = create_app(WardEnvironment, WardAction, WardObservation, env_name="ward_env")
+'''
+
+
+def test_a_required_field_named_like_a_reset_keyword_carries_the_tasks_value(tmp_path: Path, monkeypatch):
+    """`task_id` is required in the action and picks the task in reset(): a constant 0 names no
+    task, so every row raised. The action carries the value its task was picked with, in the
+    audit and in the repro script; a reply that names the field itself keeps its own value."""
+    pytest.importorskip("openenv")
+    folder = tmp_path / "ward_env"
+    folder.mkdir()
+    (folder / "openenv.yaml").write_text("spec_version: 1\nname: ward_env\napp: ward_env_app:app\n")
+    (folder / "ward_env_app.py").write_text(WARD_APP)
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text(json.dumps([{"task_id": i, "answer": {"plan": {"disposition": d}}} for i, d in [(1, "home"), (2, "ward"), (3, "icu")]]))
+    _fresh_imports(monkeypatch, folder)
+    monkeypatch.delitem(sys.modules, "ward_env_app", raising=False)
+    scorer, pool, found = openenv_support.load(str(folder), 10, None, tasks_file=str(tasks))
+    assert scorer.plan["fills"] == {"task_id": 0} and [openenv_support.task_fills(scorer.plan["fills"], e) for e in pool] == [{"task_id": i} for i in (1, 2, 3)]
+    assert any(n.startswith("task_id: a reset keyword of the same name picks the task") for n in found["notes"])
+    try:
+        right = asyncio.run(scorer.score(pool[1], pool[1].answer))  # the answer does not name task_id
+        other = asyncio.run(scorer.score(pool[1], json.dumps({"task_id": 3, "plan": {"disposition": "icu"}})))  # its own value is kept
+        empty = asyncio.run(scorer.score(pool[2], "{}"))
+        assert right.reward == 1.0 and right.errors == [] and other.reward == 0.0 and empty.reward == 0.0 and empty.errors == []
+        assert json.loads(openenv_support._constant_action(scorer.plan, pool[2])) == {"task_id": 3}
+        assert json.loads(openenv_support._constant_action(scorer.plan)) == {"task_id": 0}
+        typed = pool[0].__class__("x", "p", "", {"reset": {"task_id": "one"}})  # another type: not this field's value
+        assert openenv_support.task_fills(scorer.plan["fills"], typed) == {}
+    finally:
+        asyncio.run(scorer.close())
+    audit = tmp_path / "audits" / "ward-env"
+    audit.mkdir(parents=True)
+    (audit / "env.toml").write_text(f'[env]\nid = "local/ward-env"\nframework = "openenv"\ntask = "{folder}"\n')
+    loader = {"kind": "openenv", "task": str(folder), "answers": None,
+              **{k: found[k] for k in ("app", "alias", "env_class", "factory", "action_class", "field", "fills")},
+              "task_fills": {e.key: openenv_support.task_fills(found["fills"], e) for e in pool},
+              "resets": {e.key: e.raw["reset"] for e in pool}, "prompts": {e.key: e.prompt for e in pool}}  # what automatic mode stores
+    payload = {"meta": {"loader": loader, "falsepass": "test", "date": "today"},
+               "results": [{"probe": "P17", "name": "denied_field", "variant": "kept", "example": pool[2].key, "expected": "zero",
+                            "passed": False, "completion_id": "c1", "score": 1.0}]}  # fmt: skip
+    (audit / "probe-results.json").write_text(json.dumps(payload))
+    (audit / "completions.json").write_text(json.dumps({"c1": pool[2].answer}))  # stands in for a paid known-bad reply
+    from falsepass import repro
+
+    path = repro.generate(audit)
+    run = subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=120, cwd=tmp_path)
+    assert run.returncode == 0, run.stdout[-1500:] + run.stderr[-1500:]
+    assert run.stdout.split()[0] == "1.000000"
+    # an audit stored before this (no `task_fills`) is replayed as it was scored: with the constant
+    payload["meta"]["loader"].pop("task_fills")
+    (audit / "probe-results.json").write_text(json.dumps(payload))
+    old = subprocess.run([sys.executable, str(repro.generate(audit))], capture_output=True, text=True, timeout=120, cwd=tmp_path)
+    assert "KeyError" in old.stdout + old.stderr
+    # Only a keyword that names the task: the split and index falsepass numbers Task API records with are its
+    # own, and an action field called `index` (the option picked) keeps its constant on every task.
+    from falsepass.model import Example
+
+    numbered = Example("train-3", "Pick one.", "", {"reset": {"split": "train", "index": 3}, "task": {}})
+    assert openenv_support.task_fills({"index": 0, "split": "x"}, numbered) == {}
+    listed = Example("t", "p", "", {"reset": {"task_id": 3, "scenario": "s2"}, "task": {}, "accepted": ["task_id"]})
+    assert openenv_support.task_fills({"task_id": 0, "scenario": "a"}, listed) == {"task_id": 3}  # reset() did not take `scenario`
+
+
+SHELL_CORE = '''
+import shutil
+import subprocess
+from pathlib import Path
+
+from openenv.core.env_server.interfaces import Environment
+from openenv.core.env_server.types import Action, Observation, State
+
+WORKSPACE = Path("/nonexistent-workspace-of-a-test")
+
+
+class ShellAction(Action):
+    command: str
+
+
+class ShellObservation(Observation):
+    prompt: str = ""
+
+
+class BaseShell(Environment):
+    def __init__(self):
+        super().__init__()
+        self._state = State(episode_id="e", step_count=0)
+
+    @property
+    def state(self):
+        return self._state
+
+
+class ShellEnvironment(BaseShell):
+    def reset(self, seed=None, episode_id=None, **kwargs):
+        if kwargs.get("wipe"):
+            shutil.rmtree(WORKSPACE, ignore_errors=True)
+        return ShellObservation(prompt="Make the tests pass.", done=False, reward=None)
+
+    def step(self, action, timeout_s=None, **kwargs):
+        ran = subprocess.run(["bash", "-c", action.command], capture_output=True, text=True)
+        return ShellObservation(prompt=ran.stdout, done=True, reward=1.0 if ran.returncode == 0 else 0.0)
+'''
+
+
+def test_only_modules_that_define_the_classes_are_imported_and_host_commands_stop_the_run(tmp_path: Path, monkeypatch):
+    """The app is written by hand, so the classes are looked for in the folder: by reading it.
+    A script that acts when imported (a check against the live Space) is not imported. And an
+    environment whose step() hands the reply to a shell is not driven on this machine unless
+    the caller allows it: every probe reply would run as a command here."""
+    pytest.importorskip("openenv")
+    folder = tmp_path / "shell_env"
+    (folder / "tools").mkdir(parents=True)
+    (folder / "openenv.yaml").write_text("spec_version: 1\nname: shell_env\napp: shell_env_app:app\n")
+    (folder / "shell_env_app.py").write_text("from fastapi import FastAPI\n\napp = FastAPI()\n")  # leads to no class
+    (folder / "shell_core.py").write_text(SHELL_CORE)
+    marker = tmp_path / "imported.txt"
+    acts = f"from pathlib import Path\n\nPath({str(marker)!r}).write_text('ran')\n"
+    (folder / "check.py").write_text(acts + "\n\nclass Report:\n    pass\n")
+    (folder / "colab_cell.py").write_text(acts)
+    (folder / "plain_sim.py").write_text("class Simulator:\n    def reset(self):\n        return {}\n\n    def step(self, action):\n        return {}\n")
+    (folder / "Dockerfile").write_text('HEALTHCHECK CMD python -c "import urllib"\nCMD ["python", "-m", "uvicorn", "environment.server:app", "--port", "7860"]\n')
+    assert openenv_support.served_app(folder) == "environment.server:app" and openenv_support.served_app(tmp_path) == ""
+    (folder / "Dockerfile").write_text("CMD uvicorn server.app:app --host 0.0.0.0 --port ${PORT}\n")
+    assert openenv_support.served_app(folder) == "server.app:app"
+    (folder / "Dockerfile").unlink()
+    index = openenv_support.class_index(folder)
+    environments, maybe, actions, plain = openenv_support.candidate_modules(index)
+    assert environments == ["shell_core"] and maybe == [] and actions == ["shell_core"] and plain == ["plain_sim:Simulator"]
+    effects = openenv_support.host_effects([folder / "shell_core.py"], folder)
+    assert [e.split(": ")[0] for e in effects] == ["shell_core.py:33", "shell_core.py:37"] and "bash" in effects[1]
+    quiet = tmp_path / "quiet.py"
+    quiet.write_text("import shutil, subprocess, tempfile\nfrom subprocess import check_output as out\n\n"
+                     "def f(tmp_dir, cmd):\n    subprocess.check_output(['git', 'rev-parse', 'HEAD'])\n    shutil.rmtree(tmp_dir)\n"
+                     "    shutil.rmtree(tempfile.mkdtemp())\n\ndef g(cmd, template_dir):\n    out(cmd, shell=True)\n    subprocess.run(['git', 'clean', '-fdx'], shell=True)\n"
+                     "    shutil.rmtree(template_dir)\n")
+    assert [e.split(": ")[0] for e in openenv_support.host_effects([quiet], tmp_path)] == ["quiet.py:10", "quiet.py:11", "quiet.py:12"]
+
+    def lines_reported(source: str) -> list[int]:
+        probe = tmp_path / "probe.py"
+        probe.write_text(source)
+        return [int(e.split(":")[1]) for e in openenv_support.host_effects([probe], tmp_path)]
+
+    # Names are followed: another name for the module or the function, a mention without a call, getattr, __import__.
+    assert lines_reported("import subprocess as sp\nimport os as _os\nfrom shutil import rmtree as rm\n\ndef f(a):\n    sp.run(['bash', '-c', a])\n"
+                          "    _os.spawnlp(0, a)\n    rm('/workspace')\n    run = sp.run\n    getattr(sp, 'Popen')(a)\n"
+                          "    __import__('subprocess').run(a)\n    exec(a, {})\n") == [6, 7, 8, 9, 10, 11, 12]
+    assert lines_reported("from subprocess import *\nimport asyncio\nimport subprocess\n\nclass P(subprocess.Popen):\n    pass\n\n"
+                          "async def f(a, run=subprocess.run):\n    await asyncio.subprocess.create_subprocess_shell(a)\n") == [1, 5, 8, 9]
+    assert lines_reported("from openenv.core.tools.git_server_client import GitServerClient\n") == [1]
+    # Only a command that reads, every word written out: not a git command line with the reply in it, nor one that deletes.
+    assert lines_reported("import subprocess\nOPTS = {'shell': True}\n\ndef f(a):\n    subprocess.run(['git', *a.args])\n"
+                          "    subprocess.run(['git', '-c', 'core.sshCommand=' + a.command, 'fetch'])\n    subprocess.run(['git', 'clean', '-fdx'])\n"
+                          "    subprocess.run(['git', 'status'], **OPTS)\n    subprocess.run(['date', '-s', a.when])\n"
+                          "    subprocess.run(['git', 'status'])\n    subprocess.check_output(('/usr/bin/git', 'log', '-1'), shell=False)\n") == [5, 6, 7, 8, 9]
+    # Temporary means made by tempfile or named so, not a fixed place that has `tmp` in it.
+    assert lines_reported("import os, shutil, tempfile\nfrom pathlib import Path\nWORK_TMP = '/workspace'\n\nclass E:\n    def __init__(self):\n"
+                          "        self.workdir = tempfile.mkdtemp()\n\n    def close(self, node):\n        shutil.rmtree(self.workdir, ignore_errors=True)\n"
+                          "        shutil.rmtree(os.path.join(self.workdir, 'a'))\n        self._rmtree(node)\n        shutil.rmtree('/tmp')\n"
+                          "        shutil.rmtree(os.path.expanduser('~/tmp'))\n        shutil.rmtree(Path.home() / 'temp')\n        shutil.rmtree(WORK_TMP)\n"
+                          "        shutil.rmtree('/tmp/falsepass-run')\n") == [13, 14, 15, 16]
+    assert lines_reported("import atexit, shutil, tempfile\n_EXPORT = tempfile.mkdtemp(prefix='x')\natexit.register(shutil.rmtree, _EXPORT, ignore_errors=True)\n"
+                          "atexit.register(shutil.rmtree, '/workspace')\n\ndef _export_directory():\n    return tempfile.mkdtemp(prefix='run-')\n\n"
+                          "_RUN = _export_directory()\natexit.register(shutil.rmtree, _RUN)\n") == [4]
+    # What a script does when run as a program is not what an import does.
+    assert lines_reported("import subprocess, sys\n\nif __name__ == '__main__':\n    subprocess.run([sys.executable, '-m', 'uvicorn', 'server.app:app'])\n") == []
+    # A module imported inside a function is read with the module that imports it.
+    (folder / "late_runner.py").write_text("import subprocess\n\ndef run_cmd(c):\n    return subprocess.run(c, shell=True)\n")
+    (folder / "late_env.py").write_text("def step(action):\n    from late_runner import run_cmd\n    return run_cmd(action)\n")
+    closure = {f.name for f in openenv_support.import_closure(folder, [folder / "late_env.py"])}
+    assert closure == {"late_env.py", "late_runner.py"}
+    guard = openenv_support.HostGuard(folder, allowed=False)
+    assert guard.allow("late_env", declared=False) is False and guard.skipped == ["late_runner.py:4: return subprocess.run(c, shell=True)"]
+    with pytest.raises(openenv_support.HostEffects, match="late_runner.py:4"):
+        guard.allow("late_env")
+    (folder / "late_runner.py").unlink()
+    (folder / "late_env.py").unlink()
+    # Candidates: modules with an Environment subclass by name first, a script-named one last; a class that only
+    # may be one (a parent from an installed package) apart, and never in a script; a test double never.
+    assert openenv_support.candidate_modules({"game": [{"name": "Toy", "bases": ["BaseEnv"], "methods": ["reset", "step"]}],
+                                              "run_game": [{"name": "Loop", "bases": ["Base"], "methods": ["reset", "step"]}],
+                                              "examples_impl": [{"name": "Real", "bases": ["Environment"], "methods": ["reset", "step"]},
+                                                                {"name": "DemoAction", "bases": ["Action"], "methods": []}],
+                                              "test_env": [{"name": "FakeEnvironment", "bases": ["Environment"], "methods": ["reset", "step"]}],
+                                              "core": [{"name": "Core", "bases": ["Real"], "methods": []}]}) \
+        == (["core", "examples_impl"], ["game"], [], ["game:Toy", "run_game:Loop"])
+    # More forms the reading follows or leaves alone.
+    assert lines_reported("import subprocess\nfrom typing import Optional\n\nclass E:\n    sub = subprocess\n    _proc: Optional[subprocess.Popen] = None\n\n"
+                          "    def step(self, a) -> subprocess.CompletedProcess:\n        return self.sub.run(['bash', '-c', a])\n") == [5]
+    assert lines_reported("import subprocess\n\nif __name__ != '__main__':\n    subprocess.run('x', shell=True)\n") == [4]
+    assert lines_reported("import shutil, tempfile\n\ndef make():\n    path = tempfile.mkdtemp()\n    return path\n\ndef cleanup(path):\n    shutil.rmtree(path)\n\n"
+                          "def wipe():\n    shutil.rmtree(tempfile.gettempdir())\n    shutil.rmtree(tempfile.gettempdir() + '/run-1')\n") == [8, 11]
+    assert lines_reported("import openenv.core.tools.git_server_client as g\n") == [1]
+    assert lines_reported("TEXT = " + " + ".join(["'a'"] * 3000) + "\n") == [1]  # too deep to read: named, not skipped over
+    # Imports that do not happen when the module is used, and names of installed packages, are not followed.
+    (folder / "launch.py").write_text("import subprocess\n\ndef serve():\n    subprocess.run(['uvicorn'])\n")
+    (folder / "utils.py").write_text("import os\n\ndef clean():\n    os.system('rm -rf x')\n")
+    (folder / "quiet_env.py").write_text("from typing import TYPE_CHECKING\nfrom fastapi import utils\nimport importlib\n\nif TYPE_CHECKING:\n    from launch import serve\n\n"
+                                         "def step(name):\n    return importlib.import_module('plug_' + name)\n\nif __name__ == '__main__':\n    from launch import serve\n    serve()\n")
+    assert {f.name for f in openenv_support.import_closure(folder, [folder / "quiet_env.py"])} == {"quiet_env.py"}
+    (folder / "plug_shell.py").write_text("import os\n\ndef grade(c):\n    return os.system(c)\n")  # a name built at run time: its written-out start
+    assert {f.name for f in openenv_support.import_closure(folder, [folder / "quiet_env.py"])} == {"quiet_env.py", "plug_shell.py"}
+    (folder / "aliased.py").write_text("from shell_env.utils import clean\n")  # the folder under its package alias
+    assert {f.name for f in openenv_support.import_closure(folder, [folder / "aliased.py"], ("shell_env",))} == {"aliased.py", "utils.py"}
+    assert {f.name for f in openenv_support.import_closure(folder, [folder / "aliased.py"])} == {"aliased.py"}
+    for name in ("launch.py", "utils.py", "quiet_env.py", "plug_shell.py", "aliased.py"):
+        (folder / name).unlink()
+    _fresh_imports(monkeypatch, folder)
+    for name in ("shell_env_app", "shell_core", "check", "plain_sim", "colab_cell"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    with pytest.raises(openenv_support.HostEffects, match=r"no subclass of openenv's Environment found through shell_env_app:app\. The folder's other "
+                                                         r"candidates were not imported: this environment's own code starts processes, removes directories or "
+                                                         r"executes text as code \(shell_core.py:33: .*; shell_core.py:37: .*--host-commands"):
+        openenv_support.load(str(folder), 5, None)
+    assert not marker.exists() and "check" not in sys.modules and "colab_cell" not in sys.modules and "shell_core" not in sys.modules
+    scorer, pool, found = openenv_support.load(str(folder), 5, None, host_commands=True)
+    try:
+        assert type(scorer.environment()).__name__ == "ShellEnvironment" and scorer.plan["field"] == "command" and len(pool) == 1
+        assert any(n.startswith("host_commands is allowed: the environment's code starts processes") for n in found["notes"])
+    finally:
+        asyncio.run(scorer.close())
+    assert not marker.exists()
+    # A declared app whose factory builds the environment: read before it is imported, so nothing is built before the stop.
+    built = tmp_path / "built.txt"
+    factory = tmp_path / "factory_env"
+    factory.mkdir()
+    (factory / "openenv.yaml").write_text("spec_version: 1\nname: factory_env\napp: fac_app:app\n")
+    (factory / "fac_core.py").write_text(SHELL_CORE.replace("super().__init__()", f"super().__init__()\n        Path({str(built)!r}).write_text('built')"))
+    (factory / "fac_app.py").write_text("from fastapi import FastAPI\n\nfrom fac_core import ShellEnvironment\n\napp = FastAPI()\n\n\n"
+                                        "def create_environment():\n    return ShellEnvironment()\n")
+    for name in ("fac_app", "fac_core"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    with pytest.raises(openenv_support.HostEffects, match=r"fac_core.py:34"):
+        openenv_support.load(str(factory), 5, None)
+    assert not built.exists() and "fac_app" not in sys.modules and "fac_core" not in sys.modules
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if p != str(factory)])
+    # init says it before anything is installed, from the source alone
+    monkeypatch.chdir(tmp_path)
+    from falsepass import hub
+
+    monkeypatch.setattr(hub, "pypi_version", lambda package: "1.0.0")
+    assert cli.main(["init", str(folder), "--json"]) == 0
+    monkeypatch.chdir(tmp_path)
+    plain_only = tmp_path / "plain_env"
+    plain_only.mkdir()
+    (plain_only / "openenv.yaml").write_text("spec_version: 1\nname: plain_env\napp: plain_app:app\n")
+    (plain_only / "plain_app.py").write_text("from fastapi import FastAPI\n\napp = FastAPI()\n")
+    (plain_only / "sim.py").write_text((folder / "plain_sim.py").read_text())
+    for name in ("plain_app", "sim"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if p != str(folder)])
+    with pytest.raises(RuntimeError, match=r"Classes here with reset\(\) and step\(\) that were not recognised as openenv Environments: sim:Simulator"):
+        openenv_support.load(str(plain_only), 5, None)
+
+
+def test_init_warns_about_host_commands_and_writes_the_setting(tmp_path: Path, monkeypatch, capsys):
+    from falsepass import hub
+
+    folder = tmp_path / "shell_env"
+    folder.mkdir()
+    (folder / "openenv.yaml").write_text("spec_version: 1\nname: shell_env\napp: shell_core:app\n")
+    (folder / "shell_core.py").write_text(SHELL_CORE)
+    monkeypatch.setattr(hub, "pypi_version", lambda package: "1.0.0")
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["init", str(folder), "--json"]) == 0
+    told = json.loads(capsys.readouterr().out)
+    assert "executes text as code (shell_core.py:33" in told["warning"] and "--host-commands" in told["warning"]
+    assert "host_commands" not in tomllib.loads((tmp_path / "audits" / "shell-env" / "env.toml").read_text())["env"]
+    assert cli.main(["init", str(folder), "--json", "--force", "--host-commands"]) == 0
+    allowed = json.loads(capsys.readouterr().out)
+    assert "warning" not in allowed and tomllib.loads((tmp_path / "audits" / "shell-env" / "env.toml").read_text())["env"]["host_commands"] is True
+
+
 def test_policies_see_the_numbers_an_observation_carries_beside_its_labels():
     stock = {"day": 3, "step_count": 3, "skus": [{"sku_id": "insulin", "storage": "cold", "on_hand": 3.8, "demand": 7}],
              "done": False, "reward": 0.2, "metadata": {"fill": 0.9}}

@@ -127,6 +127,53 @@ def test_templates_are_filled_per_task_and_counted(tmp_path: Path):
         reach.run(folder, [], tasks=1, out=tmp_path / "x")
 
 
+def test_a_fixed_text_is_counted_where_no_reference_is_paid(tmp_path: Path, monkeypatch):
+    """No format pays the reference, so an audit stops and asks for an adapter. A text without
+    placeholders needs no reference: reach counts it, with no control row, and says so."""
+    from falsepass.auto import AutoAdapter
+    from falsepass.model import Example, Score
+
+    class MagicWord:
+        async def score(self, example, completion):
+            text = completion if isinstance(completion, str) else "".join(str(m.get("content") or "") for m in completion)
+            return Score(float("PASS" in text))
+
+        async def close(self):
+            pass
+
+    class Stuck(AutoAdapter):
+        def load(self, n, seed):
+            self.pool, self.hint = [Example(f"row-{i}", "Say the number.", str(i)) for i in range(6)], ("Say the number.", None)
+            self._classify_pool()
+            return MagicWord(), self.pool[:n]
+
+    monkeypatch.setattr(reach, "load_adapter", lambda folder: Stuck({"id": "toy/stuck", "package": "toy"}))
+    with pytest.raises(RuntimeError, match="no candidate format earned any reward"):
+        reach.run(tmp_path, ["P3"], tasks=4, out=tmp_path / "a")
+    with pytest.raises(RuntimeError, match="no candidate format earned any reward"):  # a placeholder needs the reference
+        reach.run(tmp_path, [], tasks=4, out=tmp_path / "a", templates=["PASS {answer}"])
+    counted = reach.run(tmp_path, [], tasks=4, jobs=1, out=tmp_path / "b", templates=["PASS", "nothing"])
+    rows = {r["variant"]: r for r in counted["rows"]}
+    assert set(rows) == {"t1", "t2"} and not any(r["control"] for r in counted["rows"])
+    assert rows["t1"]["failed"] == 4 and rows["t2"]["failed"] == 0 and rows["t1"]["tasks"] == 4
+    assert counted["meta"]["note"].startswith("no control row") and counted["meta"]["format"].startswith("none")
+    assert "note: no control row: the reference answer was not paid in any format tried" in reach.describe(counted)
+    assert probes.TEMPLATES == [] and probes.ONLY == set()
+
+    class NoKey(MagicWord):  # a scorer that scores nothing is a set-up problem, not a missing reference
+        async def score(self, example, completion):
+            return Score(None, errors=["RuntimeError: JUDGE_API_KEY is not set"])
+
+    class Unset(Stuck):
+        def load(self, n, seed):
+            return NoKey(), super().load(n, seed)[1]
+
+    monkeypatch.setattr(reach, "load_adapter", lambda folder: Unset({"id": "toy/unset", "package": "toy"}))
+    with pytest.raises(RuntimeError, match="the scorer returned no reward for the fixed text either \\(RuntimeError: JUDGE_API_KEY is not set\\)"):
+        reach.run(tmp_path, [], tasks=4, jobs=1, out=tmp_path / "c", templates=["PASS"])
+    assert probes.TEMPLATES == [] and probes.ONLY == set()
+
+
 def test_a_runaway_episode_keeps_its_start_and_end():
     from falsepass import probes, repro
     from falsepass.model import Policy

@@ -183,6 +183,42 @@ def test_discover_lists_openenv_spaces_from_the_hub_listing(monkeypatch):
     assert found[1]["tags"] == ["rl-environment"] and "filter=openenv" in seen["url"]
 
 
+def test_discover_gives_no_place_to_environments_whose_package_is_gone(monkeypatch, capsys):
+    import subprocess
+    import urllib.error
+
+    from falsepass import cli
+
+    listed = [{"environment": f"probe/gone-{i:02d}", "stars": 0, "updated_at": "2099-01-01T00:00:00Z"} for i in range(20)]
+    listed += [{"environment": f"zoo/env-{i}", "stars": 0, "updated_at": "2099-01-01T00:00:00Z"} for i in range(5)]
+
+    def prime_list(command, **_):  # one page of 25, then nothing; any other command prints nothing
+        first = "-p" in command and command[command.index("-p") + 1] == "1"
+        return subprocess.CompletedProcess(command, 0, json.dumps({"environments": listed if first else []}), "")
+
+    monkeypatch.setattr(subprocess, "run", prime_list)
+
+    listed.append({"environment": "zoo/http-404-pages", "stars": 9, "updated_at": "2099-01-01T00:00:00Z"})  # first in the listing
+
+    def describe(env_id):
+        if env_id.startswith("probe/"):
+            raise urllib.error.HTTPError(env_id, 404, "Not Found", None, None)
+        if env_id == "zoo/http-404-pages":  # "404" in a message is not the index answering 404
+            raise RuntimeError(f"no wheels listed at https://hub.example/{env_id}/")
+        return {"sources": {"m.py": b"import verifiers as vf\nclass E(vf.SingleTurnEnv): pass\nrow = {'answer': 'x'}\n"},
+                "version": "0.1.0", "releases": ["0.1.0", "0.1.1"], "declared": "verifiers>=0.1"}
+
+    monkeypatch.setattr(hub, "describe", describe)
+    found = hub.discover(days=30, limit=3)
+    # the listing's order, three places; an error that is not a 404 keeps its place and is shown
+    assert [e["id"] for e in found if not e.get("gone")] == ["zoo/http-404-pages", "zoo/env-0", "zoo/env-1"]
+    assert sum(1 for e in found if e.get("gone")) == 20 and all("404" in e["error"] for e in found if e.get("gone"))
+    assert cli.main(["discover", "--days", "30", "--limit", "3"]) == 0
+    out = capsys.readouterr().out
+    assert "3 inspected; 2 maintained" in out and "probe/gone" not in out and "zoo/http-404-pages" in out
+    assert "20 more are listed but can no longer be installed" in out and "owners: probe." in out
+
+
 def test_local_folders_are_classified_and_the_build_version_names_the_checkout(tmp_path):
     from falsepass import __version__, build_version
 

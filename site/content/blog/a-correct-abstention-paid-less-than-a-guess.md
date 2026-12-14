@@ -102,11 +102,18 @@ guessing", but the prompt's own example and the ceiling agent both write a value
 abstention, so a stricter scorer would have to change the example too.
 
 Two other things I found on the same audit went in as separate follow-ups at the maintainer's
-request: on the published install path the tasks carry no system prompt, so a model is never
-shown the answer format or the names of the facts (open as a pull request), and the parser
-reads one JSON object and nothing around it (a fenced one first, otherwise the last), so a
-denied object scores like the bare object (recorded as by design; the issue is open). The published package still
-predates the merge; the fix is on the repository's main branch.
+request: a pull request and an issue. The pull request was merged as sent. On the published
+install path the tasks carry no system prompt, so a model is never shown the answer format or
+the names of the facts; the repository's task set now attaches it. The issue was about the
+parser, which read one JSON object and nothing around it (a fenced one first, otherwise the
+last), so a reply that held two different answers was graded on one of them. Of the variants I
+measured there, the maintainer chose the narrow one and asked for it as a pull request, which
+was also merged as sent: a reply may now hold a single decodable object, and one with a second
+object scores 0. The issue's table of reply forms, run on all 1,200 tasks, went in as a test.
+The other half of that issue is unchanged: the words around the object are still not read, so a
+denied object scores like the bare one. That stays recorded as by design, and the issue is
+still open. The published package predates all three merges; the fixes are on the repository's
+main branch. (This paragraph was updated on 2026-12-14, after the second and third merges.)
 
 ## What to take from it
 

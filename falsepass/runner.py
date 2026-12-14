@@ -602,8 +602,21 @@ def main(argv: list[str] | None = None) -> int:
     return 1 if met else 0
 
 
-if __name__ == "__main__":
-    code = main()
+def leave(code: int) -> None:
+    """End the process now: a dataset streamed through `datasets` can leave threads that keep it
+    alive. The named semaphores a library made (a progress bar's lock) are unlinked first, since an
+    exit that skips Python's own shutdown would leave them for multiprocessing's resource tracker,
+    which then warns about "leaked semaphore objects" after the summary."""
     sys.stdout.flush()
     sys.stderr.flush()
-    os._exit(code)  # a dataset streamed through `datasets` can leave threads that keep the process alive
+    util = sys.modules.get("multiprocessing.util")
+    try:
+        if util is not None:
+            util._run_finalizers(0)  # what multiprocessing's own exit handler runs
+    except BaseException:  # never let tidying up change the exit code
+        pass
+    os._exit(code)
+
+
+if __name__ == "__main__":
+    leave(main())

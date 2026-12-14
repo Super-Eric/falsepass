@@ -160,6 +160,14 @@ def _log_tail(workdir: str, env: str, lines: int = 12) -> list[str]:
     return [line for line in text.splitlines() if line.strip() and not bar.match(line)][-lines:]
 
 
+def _progress(workdir: str, env: str) -> str:
+    """falsepass's own last line in the job's log: an environment that logs a lot pushes it out of the tail."""
+    log = _audit_dir(workdir, env) / "job.log"
+    own = [line[len("falsepass: "):] for line in (log.read_text(errors="replace").splitlines() if log.is_file() else [])
+           if line.startswith("falsepass: ")]  # fmt: skip
+    return own[-1] if own else "no line from falsepass yet: the environment is still being installed or loaded"
+
+
 def _start_audit(env: str, args: list[str], workdir: str, command: str = "audit") -> dict[str, Any]:
     folder = _audit_dir(workdir, env)
     if not (folder / "env.toml").is_file():
@@ -228,7 +236,8 @@ def _await_audit(env: str, workdir: str, wait: float) -> dict[str, Any]:
         return {"status": "cancelled", "env": env, "command": job.get("command", "audit"), "elapsed_s": elapsed,
                 "next": "The job was stopped with falsepass_cancel; start it again when wanted."}  # fmt: skip
     if job["state"] == "running":
-        return {"status": "running", "env": env, "elapsed_s": elapsed, "log_tail": _log_tail(workdir, env),
+        return {"status": "running", "env": env, "elapsed_s": elapsed, "progress": _progress(workdir, env),
+                "log_tail": _log_tail(workdir, env),
                 "next": f"The {job.get('command', 'audit')} job continues in the background. Call falsepass_audit_status(env={env!r}) to wait for it."}  # fmt: skip
     ran = _audit_dir(workdir, env) / "repro-run.json"
     if job.get("command") == "repro" and ran.is_file() and ran.stat().st_mtime >= job["started"]:
@@ -282,7 +291,7 @@ def _results(env: str, workdir: str) -> dict[str, Any]:
     digest = _json(_run(["results", env, "--json"], workdir, timeout=120))
     if running:
         command = job.get("command", "audit")
-        digest["job"] = {"command": command, **{k: running[k] for k in ("status", "elapsed_s", "log_tail", "next") if k in running}}
+        digest["job"] = {"command": command, **{k: running[k] for k in ("status", "elapsed_s", "progress", "log_tail", "next") if k in running}}
         digest["note"] = f"The last finished audit; a {command} job is running now (see `job`). " + str(digest.get("note", ""))
     return digest
 
@@ -385,6 +394,8 @@ def build():
                                                     '{"DATA_PATH": "/abs/path/data"} (a relative path is taken from workdir)')] = None,
         env_class: Annotated[str | None, _arg('OpenEnv: "module:Class", the environment class or factory, when detection picks the wrong one')] = None,
         action_class: Annotated[str | None, _arg('OpenEnv: "module:Class", the action class')] = None,
+        host_commands: Annotated[bool, _arg("OpenEnv: run an environment whose own code starts processes, removes directories or executes text as code "
+                                            "(an audit stops at such code and names the lines; it would act on this machine)")] = False,
         dataset: Annotated[str | None, _arg("reward functions: a .jsonl/.json/.csv/.parquet file, hf:owner/name, or call:function in the file")] = None,
         functions: Annotated[list[str] | None, _arg("reward functions: the functions of the file to use (default: all)")] = None,
         weights: Annotated[list[float] | None, _arg("reward functions: one weight per function")] = None,
@@ -420,7 +431,10 @@ def build():
         requirements to install, e.g. ["inspect-evals[math]"]; added to the environment's own),
         `without` (requirement names to drop from the environment's own, e.g. a pin that does
         not resolve), `env_class` / `action_class` (OpenEnv, "module:Class": the environment
-        class or factory and the action class when detection picks the wrong one), `manual` (also write an
+        class or factory and the action class when detection picks the wrong one), `host_commands`
+        (OpenEnv: an audit drives the environment in this process and stops when its own code starts
+        processes, removes directories or executes text as code, naming the lines; true runs it all the same, on this
+        machine), `manual` (also write an
         adapter.py skeleton for a Q&A environment automatic mode cannot script), `policies`
         (the same for games, simulations and tool tasks: a skeleton built around policies;
         use it when an audit comes back "inconclusive", or for a verifiers v1 tool taskset
@@ -447,7 +461,7 @@ def build():
             args += ["--path", folder]
         for weight in weights or []:
             args += ["--weight", str(weight)]
-        args += ["--manual"] * manual + ["--policies"] * policies + ["--force"] * force
+        args += ["--manual"] * manual + ["--policies"] * policies + ["--force"] * force + ["--host-commands"] * host_commands
         manual = manual or policies
         result = _json(_run(args, workdir, timeout=600))
         if manual:

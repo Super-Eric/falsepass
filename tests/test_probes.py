@@ -408,6 +408,33 @@ def test_a_reference_kept_inside_a_json_answer_is_found():
         asyncio.run(holes.prepare(RowScorer(lambda text, answer: float(text.strip() == json.loads(answer).get("reference_patch"))), holes.pool[:5]))
     with pytest.raises(RuntimeError, match="its fields were tried as the reply too \\(reference_patch, vuln_class, difficulty\\)"):
         asyncio.run(nothing.prepare(RowScorer(lambda text, answer: 0.0), nothing.pool[:5]))
+    # The reply is an object of its own and the record holds its value under another name: the key comes from the prompt.
+    asked = 'Reply with JSON like {"route": [0.5, 0.5]} and nothing else.'
+    answers = [json.dumps({"stops": [{"cost": i}, {"cost": 2}], "best_route": [i / 10, 1 - i / 10], "cap": 0.6}) for i in range(1, 7)]
+
+    def route_match(text, answer):
+        try:
+            return float(json.loads(text)["route"] == json.loads(answer)["best_route"])
+        except (ValueError, KeyError, TypeError):
+            return 0.0
+
+    keyed = AutoAdapter({"id": "toy/route", "package": "toy"})
+    keyed.pool, keyed.hint = [Example(f"row-{i}", asked, a, {"answer": a}) for i, a in enumerate(answers)], (asked, None)
+    asyncio.run(keyed.prepare(RowScorer(route_match), keyed.pool[:5]))
+    assert json.loads(keyed.pool[2].answer) == {"route": [0.3, 0.7]} and keyed.reference_field == "answer.best_route"
+    assert keyed.max_reward == 1.0 and 'written under the key the prompt shows (`{"route": ...}`)' in keyed.inferred["note"]
+    assert '{"route": best_route}' in keyed.inferred["note"]
+
+    def any_list(text, answer):  # pays a list under the key, whatever is in it: no field is the reference
+        try:
+            return 0.25 * isinstance(json.loads(text)["route"], list)
+        except (ValueError, KeyError, TypeError):
+            return 0.0
+
+    loose = AutoAdapter({"id": "toy/route", "package": "toy"})
+    loose.pool, loose.hint = [Example(f"row-{i}", asked, a, {"answer": a}) for i, a in enumerate(answers)], (asked, None)
+    with pytest.raises(RuntimeError, match="no candidate format earned any reward"):
+        asyncio.run(loose.prepare(RowScorer(any_list), loose.pool[:5]))
 
 
 def test_the_prompts_own_format_rule_decides_what_a_harmless_sentence_is():
@@ -453,8 +480,25 @@ def test_the_prompts_own_format_rule_decides_what_a_harmless_sentence_is():
                    "Think step by step inside <think> tags, then give only the final answer inside <answer> tags.",
                    "Show your work, then provide just the final number in \\boxed{}.",
                    "Return only the code inside one ```python fence; you may explain it afterwards.",
-                   "Write only the label inside <label> tags and add a short justification below it."]:
+                   "Write only the label inside <label> tags and add a short justification below it.",
+                   "Which of these words end with a vowel?", "Every record should end with a line break. How many records are there?",
+                   "The sprint must finish with all tickets closed. Who is late?",
+                   "Give the answer first. You may finish your response with an explanation.",
+                   "State your answer in the first line. Conclude your response by explaining why.",
+                   "Put the confidence at the end of your response and the answer on the first line.",
+                   "Start with the answer, then finish with a line of dashes.", "The log should end with a line saying DONE. Does it?",
+                   "At the end of the output, what does the program print?", "At the end of the message, the author thanks three people.",
+                   "Each record must close with a semicolon; you must close with care."]:
         assert answer_position(prompt) == ("", ""), prompt
+    for prompt in ["Reason briefly. Finish with the line FINAL: <letter>.", "Conclude your response with 'Answer: <number>'.",
+                   "Your reply should end with the verdict on its own.", "Put the final answer at the very end of your response.",
+                   "Think aloud, then end with a single line: ANSWER=<value>.", "Explain, concluding your response with the final number.",
+                   # what 0.20.0 read as "last" stays so, also beside the word "first"
+                   "You must end with the final answer on its own line.", "The output must end with the answer on its own line.",
+                   "Answer the first question only and end your response with the final answer.",
+                   "Write your answer in the first person and end your reply with the verdict.",
+                   "State the answer first, and repeat it on the last line of your response."]:
+        assert answer_position(prompt)[0] == "last", prompt
     assert answer_position("Answer with a single letter (A, B, C, or D).")[0] == "alone"
     assert answer_position("The last line of your response should be 'Answer: X'.")[0] == "last"
     # One rule for the whole run: a passage in one task that says "on the last line" does not make one.

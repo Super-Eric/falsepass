@@ -708,7 +708,7 @@ def scaffold(args) -> int:
 
         dropped = {requirement_name(w) for w in args.without}
         info["extra"] = [d for d in info.get("extra", []) if requirement_name(d) not in dropped]
-    for key in ("env_class", "action_class"):
+    for key in ("env_class", "action_class", "host_commands"):
         if getattr(args, key, None):
             info[key] = getattr(args, key)
     name = args.name or info["id"].split("/")[-1].lower().replace("_", "-")
@@ -735,7 +735,7 @@ def scaffold(args) -> int:
         shutil.rmtree(audit_dir / "src", ignore_errors=True)
     audit_dir.mkdir(parents=True, exist_ok=True)
     keys = ("id", "framework", "task", "package", "version", "module", "index", "verifiers", "python", "inspect_ai", "hud",
-            "openenv", "openenv_declared", "app", "env_class", "action_class", "factory", "dataset", "split", "dataset_config", "functions", "weights",
+            "openenv", "openenv_declared", "app", "env_class", "action_class", "factory", "host_commands", "dataset", "split", "dataset_config", "functions", "weights",
             "answer_column", "prompt_column", "map", "pythonpath", "source", "answers", "extra", "wheel_sha256",
             "project_urls")  # fmt: skip
     required = ("index",) if info.get("framework", "verifiers") == "verifiers" else ()
@@ -755,6 +755,17 @@ def scaffold(args) -> int:
         no_export = (f"the module {info.get('module')} assigns no `__all__`: verifiers loads a taskset through that export, so a "
                      "normal run addressed by the package's id fails at load (worth telling the maintainer). The audit looks "
                      "for the Taskset subclass in the module itself")  # fmt: skip
+    if info.get("framework") == "openenv" and not info.get("host_commands"):
+        # Read, not imported: what the audit would stop at, said before the environment is installed.
+        index = openenv_support.class_index(local)
+        apps = [a.partition(":")[0] for a in (info.get("app") or "", openenv_support.served_app(local), *openenv_support.DEFAULT_APPS) if a]
+        served = next((f for a in apps if (f := openenv_support.module_file(local, a))), None)  # the app module an audit would import
+        defining = [f for m in openenv_support.candidate_modules(index)[0] if (f := openenv_support.module_file(local, m))]
+        if effects := openenv_support.host_effects(openenv_support.import_closure(local, [*([served] if served else []), *defining]), local):
+            no_export = (f"the environment's code starts processes, removes directories or executes text as code ({'; '.join(effects[:3])}"
+                         f"{'; ...' if len(effects) > 3 else ''}): an audit drives the environment in this process, on this "
+                         "machine, and will stop there. Read those lines; `--force --host-commands` (MCP: host_commands=true, "
+                         "force=true) runs it all the same")  # fmt: skip
     if info.get("framework") == "openenv" and openenv_support.declares_tools(local):
         kind = {"automatic": False, "needs": ["an MCP tool environment (its openenv.yaml or server code uses MCP tools): played through tool calls, "
                                               "not a reply"], "has_reference": True, "turns": "multi-turn", "generation": "openenv",
@@ -923,6 +934,9 @@ def main(argv: list[str] | None = None) -> int:
     init.add_argument("--env-class", dest="env_class", metavar="MODULE:CLASS",
                       help="OpenEnv: the environment class (or factory function) when detection picks the wrong one")
     init.add_argument("--action-class", dest="action_class", metavar="MODULE:CLASS", help="OpenEnv: the action class")
+    init.add_argument("--host-commands", dest="host_commands", action="store_true",
+                      help="OpenEnv: run an environment whose own code starts processes, removes directories or executes text as code. An audit "
+                           "drives it in this process, on this machine, and stops at such code unless this is set")
     init.add_argument("--without", action="append", default=[], metavar="PKG",
                       help="drop this requirement from the ones installed with the environment (repeatable)")
     init.add_argument("--var", dest="vars", action="append", default=[], metavar="NAME=VALUE",
@@ -1108,6 +1122,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.output:
             args.output.write_text(json.dumps(found, indent=1))
         print(f"{'stars':>5} {'updated':10} {'rel':>3} {'gen':3} {'turns':11} {'auto':4} needs / environment")
+        gone = [e["id"] for e in found if e.get("gone")]
+        found = [e for e in found if not e.get("gone")]
         for e in found:
             if "error" in e:
                 print(f"{e['stars']:>5} {e['updated']:10}   ?  ?  ?           no   {e['id']}  ({e['error']})")
@@ -1117,6 +1133,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{e['stars']:>5} {e['updated']:10} {e['releases']:>3} {e['generation']:3} {e['turns']:11} {mark:4} {needs:22} {e['id']}")
         ready = sum(1 for e in found if e.get("automatic") and e.get("active"))
         print(f"{len(found)} inspected; {ready} maintained and auditable without an adapter.")
+        if gone:
+            owners = sorted({i.split("/")[0] for i in gone})
+            print(f"{len(gone)} more are listed but can no longer be installed (their package index answers 404: deleted or "
+                  f"never published) and are not shown; owners: {', '.join(owners[:8])}{', ...' if len(owners) > 8 else ''}.")
         return 0
 
     if args.command == "scan":

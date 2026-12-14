@@ -553,7 +553,8 @@ async def score(key, completion):
     named = isinstance(data, dict) and (data or not FIELD) and set(data) <= set(ACTION_CLASS.model_fields)
     if not named and not FIELD:  # no free-text field and no JSON object of the fields: no action, nothing is stepped (as the audit)
         return 0.0
-    fields = {**FILLS, **data} if named else {**FILLS, FIELD: reply}
+    fills = {**FILLS, **TASK_FILLS.get(key, {})}  # a field named like a reset keyword carries the task's own value
+    fields = {**fills, **data} if named else {**fills, FIELD: reply}
     observation = await _call("step", ACTION_CLASS(**fields))
     reward = observation.reward
     return reward.get("value") if isinstance(reward, dict) else reward
@@ -610,7 +611,8 @@ async def score(key, completion):
             named = isinstance(data, dict) and (data or not FIELD) and set(data) <= set(ACTION_CLASS.model_fields)
             if not named and not FIELD:  # no action of this environment: refused, the episode ends there (as the audit)
                 break
-            fields = {**FILLS, **data} if named else {**FILLS, FIELD: reply}
+            fills = {**FILLS, **TASK_FILLS.get(key, {})}
+            fields = {**fills, **data} if named else {**fills, FIELD: reply}
             try:
                 action = ACTION_CLASS(**fields)
             except ValueError:  # refused by the action schema: the episode ends there
@@ -837,6 +839,7 @@ def generate(audit_dir: Path, probes: list[str] | None = None, per_group: int = 
             "ENV_CLASS_SPEC": loader["env_class"], "FIELD": loader.get("field"), "FILLS": loader.get("fills", {}),
             "RESETS": {k: v for k, v in loader.get("resets", {}).items() if k in keys}, "PROMPTS": prompts,
             "RETRIES": loader.get("retries", 150), "REWARD": loader.get("reward", "sum"), "TOOL_FILLS": loader.get("tool_fills", {}),
+            "TASK_FILLS": {k: v for k, v in loader.get("task_fills", {}).items() if k in keys},
         }  # fmt: skip
         script += "".join(f"{name} = json.loads({json.dumps(json.dumps(value, ensure_ascii=True))})\n"  # null, true: JSON, not Python
                           for name, value in settings.items()) + LOAD_OPENENV  # fmt: skip

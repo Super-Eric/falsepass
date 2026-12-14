@@ -210,7 +210,7 @@ HUD environments.
 ## Sending fixes upstream
 
 Where a maintainer had an active public repository and the fix was small, I sent a
-pull request, with a test wherever the repository had tests for that code. Five have been
+pull request, with a test wherever the repository had tests for that code. Six have been
 merged, including one after the maintainer re-ran the scorer on every task in the set and
 confirmed the numbers, and one the same day it was sent, with the maintainer carrying the
 fix into a third task set of their own. The others are still open. Where the right behaviour was a

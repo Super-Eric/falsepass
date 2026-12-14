@@ -72,6 +72,7 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
         auto.MAX_ROWS = ALL  # the audit samples from the first 2000 rows; reach counts or samples from all of them
     probes.STORE.clear()
     watch = Stopwatch()
+    no_control = ""
     # A hand-written adapter's `load(n)` returns min(n, rows) tasks, as the skeletons do.
     with watch.phase("load"):
         scorer, examples = adapter.load(tasks or ALL, seed)
@@ -80,8 +81,23 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
     try:
         with watch.phase("prepare"):
             if hasattr(adapter, "prepare"):
-                loop.run_until_complete(adapter.prepare(scorer, examples))
-                _use_audit_format(audit_dir, adapter)
+                try:
+                    loop.run_until_complete(adapter.prepare(scorer, examples))
+                except RuntimeError as problem:
+                    # A fixed text needs no reference: where no format pays the reference, count it without a control.
+                    fixed_only = wanted == ["U1"] and not any(probes.PLACEHOLDER.search(t) for t in templates)
+                    if not fixed_only or "no candidate format earned any reward" not in str(problem):
+                        raise
+                    tried = loop.run_until_complete(scorer.score(examples[0], templates[0]))
+                    if tried.reward is None:  # the scorer does not score at all: that is the problem to report, not the reference
+                        raise RuntimeError(f"the scorer returned no reward for the fixed text either ({'; '.join(tried.errors[:2]) or 'no error given'}): "
+                                           f"fix that first. The reference stopped the same way: {problem}") from problem
+                    no_control = ("no control row: the reference answer was not paid in any format tried, so nothing shows that "
+                                  "this set-up can earn the reward at all, and the maximum is assumed to be 1.0. The counts are "
+                                  "of the fixed text as written; an audit of this environment still needs an adapter")  # fmt: skip
+                    adapter.inferred = {"format": "none (no reference that is paid)"}
+                else:
+                    _use_audit_format(audit_dir, adapter)
             scorer, examples, scaled = scale.apply(adapter, scorer, examples, loop,
                                                    jobs if jobs > 1 and concurrent_ok(adapter, scorer) else 1)
         probe_list = _probe_list(adapter) + ([probes.u1_template] if templates else [])
@@ -98,7 +114,7 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
         if unknown:
             raise RuntimeError(f"no per-example probe row matches {unknown}; this environment has: "
                                + ", ".join(sorted({f"{r.probe}/{r.variant}" for r in catalog})))  # fmt: skip
-        control = [] if getattr(adapter, "answer_free", False) or getattr(adapter, "tool_mode", False) else ["P1"]
+        control = [] if getattr(adapter, "answer_free", False) or getattr(adapter, "tool_mode", False) or no_control else ["P1"]
         probes.ONLY = set(wanted) | set(control)
         parallel = jobs > 1 and concurrent_ok(adapter, scorer)
         with watch.phase("reach"):
@@ -170,8 +186,8 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
             "tasks_without_reference": getattr(adapter, "without_reference", 0),
             "max_reward": adapter.max_reward, "bad_tolerance": adapter.bad_tolerance,
             "format": fmt, "audit_format": audited,
-            "note": f"the answer format inferred here ({fmt}) differs from the audit's ({audited}): the counts "
-                    "are for this format" if audited and audited != fmt else "",
+            "note": no_control or (f"the answer format inferred here ({fmt}) differs from the audit's ({audited}): the counts "
+                                   "are for this format" if audited and audited != fmt else ""),
             "versions": {p: v for p in ["verifiers", "inspect-ai", "hud", "openenv"] if (v := _version(p)) != "not installed"},
             **({"scale": {k: v for k, v in scaled.items() if k != "points"}} if scaled else {}),
             "timings": watch.summary(jobs if parallel else 1),
@@ -272,7 +288,6 @@ def _use_audit_format(audit_dir: Path, adapter: Any) -> None:
 
 
 if __name__ == "__main__":
-    code = main()
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(code)  # a dataset streamed through `datasets` can leave threads that keep the process alive
+    from falsepass.runner import leave
+
+    leave(main())

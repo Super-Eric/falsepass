@@ -170,7 +170,22 @@ ANSWER_LAST = re.compile(
     r"|\b(?:last|final) line (?:of (?:your|the) (?:response|reply|answer|output|message|completion)|must|should|has to)\b"
     r"|\byour (?:last|final) line\b|\bend(?:s|ing)? (?:your |the )?(?:response|reply|answer|output|message|completion) with\b"
     r"|\b(?:response|reply|answer|output|message|completion|you) must end with\b"
+    r"|\byour (?:response|reply|answer|output|message|completion) (?:must|should|has to|have to) (?:end|finish|conclude|close) with\b"
     r"|\bthe last thing in your (?:response|reply|answer|output|message)\b", re.I)
+# Looser wordings of the same rule. They also fit a prompt that wants the answer at the start
+# ("Give the answer first. You may finish your response with an explanation."): see ANSWER_FIRST.
+ANSWER_LAST_LOOSE = re.compile(
+    r"\b(?:finish(?:es|ing)?|conclud(?:e|es|ing)|clos(?:e|es|ing)) your (?:response|reply|answer|output|message|completion) with\b"
+    # an instruction of its own ("Finish with the line ..."), not a statement about something else ("the log should end with a line")
+    r"|(?:^|(?<=[.!?:;] )|(?<=\n)|(?<=then )|(?<=and )|(?<=always )|(?<=please ))"
+    r"(?:end|finish|conclude|close) (?:with|on) (?:the|a|one|exactly one) (?:single |final |last |separate )?line\b(?! break| feed| of dashes)"
+    r"|\bat the (?:very )?end of your (?:response|reply|answer|output|message|completion)\b", re.I)
+# The prompt puts the answer at the start, as a position ("the answer first", "answer on the first line"),
+# not "answer the first question" or "answer in the first person".
+ANSWER_FIRST = re.compile(
+    r"\banswer\b[^.!?\n]{0,40}\b(?:first(?! (?:question|person|part|step|item|row|column|word|letter|digit|number|name|one|two|three|\d))"
+    r"|at the (?:start|beginning|top))\b|\b(?:start|begin|open)s? (?:your (?:response|reply|answer|output|message) )?"
+    r"with (?:the |your )?(?:final )?answer\b|\bfirst line\b[^.!?\n]{0,40}\banswer\b", re.I)
 ANSWER_ALONE = re.compile(
     r"\b(?:respond|reply|answer|output|return|give|provide|write|print|say|state|submit|produce)s?(?: me| us| back)? (?:with )?"
     r"(?:only|just) (?:the |your |a |an |one )?(?:final |single |bare )?(?:answer|number|letter|word|value|option|label|json|code|sql|output|result|name)\b"
@@ -188,6 +203,15 @@ ANSWER_SLOT = re.compile(r"\b(?:inside|within|between)\b|\bin (?:a |an |the |one
                          r"|<\w+>|\\boxed|```", re.I)  # fmt: skip
 
 
+def reply_keys(prompt: str) -> list[str]:
+    """Keys of the JSON object a prompt shows as the reply's shape: those written inside a tag pair
+    (`<plan>{"route": [...]}</plan>`) first, then the others, the last one written first (the
+    format is usually stated after the task's data, which may hold JSON of its own)."""
+    key = re.compile(r'"([A-Za-z_][\w-]{0,40})"\s*:')
+    tagged = [k for inside in re.findall(r"<(\w+)>([^<]{0,400})</\1>", prompt) for k in key.findall(inside[1])]
+    return list(dict.fromkeys([*tagged, *reversed(key.findall(prompt))]))
+
+
 def answer_position(prompt: str) -> tuple[str, str]:
     """('alone' | 'last' | '', the phrase): whether the prompt asks for the answer and nothing else,
     or for the answer at the very end, in so many words."""
@@ -196,6 +220,8 @@ def answer_position(prompt: str) -> tuple[str, str]:
         if not ANSWER_SLOT.search(rest):
             return "alone", found.group(0).lstrip(".,;:!(\n ")
     if found := ANSWER_LAST.search(prompt):
+        return "last", found.group(0)
+    if (found := ANSWER_LAST_LOOSE.search(prompt)) and not ANSWER_FIRST.search(prompt):
         return "last", found.group(0)
     return "", ""
 
@@ -388,6 +414,7 @@ class AutoAdapter(Adapter):
             env_class=self.settings.get("env_class", ""), action_class=self.settings.get("action_class", ""),
             factory=self.settings.get("factory", ""),
             tasks_file=f"{audit_dir}/{openenv_support.TASKS_FILE}" if audit_dir else None,
+            host_commands=bool(self.settings.get("host_commands")),
         )  # fmt: skip
         self.load_notes += found["notes"]
         self.walk_capped = found["walk_capped"]
@@ -400,6 +427,7 @@ class AutoAdapter(Adapter):
         self.hint = (sampled[0].prompt, None)
         self.loader = {"kind": "openenv", "task": self.task_spec, "answers": self.answers,
                        **{k: found[k] for k in ("app", "alias", "env_class", "factory", "action_class", "field", "fills")},
+                       "task_fills": {e.key: fills for e in sampled if (fills := openenv_support.task_fills(found["fills"], e))},
                        "resets": {e.key: e.raw["reset"] for e in sampled}, "prompts": {e.key: e.prompt for e in sampled}}  # fmt: skip
         return scorer, sampled
 
@@ -673,6 +701,32 @@ class AutoAdapter(Adapter):
                 found = (table[best], name, table, best)
         if len(shared) > len(tried):
             tried.append(f"{len(shared) - len(tried)} more not tried")
+        key = ""
+        if found is None:
+            # The reply is an object of its own (`{"weights": [...]}`) and the record holds its value under
+            # another name (`best_route`): each key the prompt's own example names, around each field.
+            for wrap in reply_keys(f"{self.hint[0] or ''}\n{trial[0].prompt}")[:2]:
+                for name in shared[:4]:
+                    tried.append(f'{{"{wrap}": {name}}}')
+                    table = {}
+                    for label, fmt in candidate_formats(*self.hint).items():
+                        rewards = [(await scorer.score(ex, fmt(json.dumps({wrap: r[name]}, ensure_ascii=False)))).reward or 0.0
+                                   for ex, r in zip(trial, records)]  # fmt: skip
+                        table[label] = sum(rewards) / len(rewards)
+                    best = max(table, key=lambda label: table[label])
+                    if table[best] <= (found[0] if found else 0):
+                        continue
+                    # A grader that pays the key's mere presence pays any value: the field is the reference only if
+                    # another task's value under the same key earns less here than the task's own.
+                    others = [next((o[name] for o in records if o[name] != r[name]), None) for r in records]
+                    if any(o is None for o in others):
+                        continue
+                    fmt = candidate_formats(*self.hint)[best]
+                    swapped = [(await scorer.score(ex, fmt(json.dumps({wrap: o}, ensure_ascii=False)))).reward or 0.0 for ex, o in zip(trial, others)]
+                    if sum(swapped) / len(swapped) < table[best]:
+                        found, key = (table[best], name, table, best), wrap
+                    else:
+                        tried[-1] += " (paid the same with another task's value)"
         partial = [name for name in dict.fromkeys(n for r in records for n, v in r.items() if v not in (None, "", [], {}) and not isinstance(v, bool))
                    if name not in shared]  # fmt: skip
         if partial and found is None:
@@ -683,12 +737,13 @@ class AutoAdapter(Adapter):
         whole = len(examples)
         for example in {id(e): e for e in [*self.pool, *examples]}.values():
             value = record(example).get(name)
-            example.answer = "" if value in (None, "", [], {}) else text(value)
+            example.answer = "" if value in (None, "", [], {}) else json.dumps({key: value}, ensure_ascii=False) if key else text(value)
         examples[:] = [ex for ex in examples if ex.answer.strip()]
         trial[:] = [ex for ex in trial if ex.answer.strip()]
         self.reference_field = f"answer.{name}"
         self.load_notes.append(
-            f"the `answer` is a JSON object that no format paid as a whole; its `{name}` field is used as the reference "
+            f"the `answer` is a JSON object that no format paid as a whole; its `{name}` field"
+            + (f', written under the key the prompt shows (`{{"{key}": ...}}`),' if key else "") + " is used as the reference "
             f"reply (fields tried: {', '.join(tried)}; it scored {table[best]:g} on {len(trial)} tasks"
             + (f"; {whole - len(examples)} of the {whole} sampled tasks have no such field and were left out" if whole > len(examples) else "")
             + "): check that the control (P1) scores full before reading the rows")  # fmt: skip

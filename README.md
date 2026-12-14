@@ -120,7 +120,11 @@ An OpenEnv environment computes its reward in `step()`, so falsepass drives the
 environment class the way a session on its server does: `reset()` to a task, then `step()`
 with the reply as the action, in-process, with the Space's own requirements installed and no
 Docker. (The server's HTTP `/reset` and `/step` routes build a fresh environment per request,
-so they cannot grade a reset followed by a step.) Tasks: `audits/<name>/tasks.json` lists the
+so they cannot grade a reset followed by a step.) In-process means on your machine: falsepass
+reads the environment's code before importing it, and one that starts processes, removes
+directories or executes text as code is not run until you allow it (`init --force
+--host-commands`); the stop names the lines to read first. That is a reading of the source,
+not a sandbox: run a Space you do not trust in a container. Tasks: `audits/<name>/tasks.json` lists the
 keyword sets `reset()` is called with (most environments pick a task through `task_id`,
 `task_name`, `difficulty` or a seed; each set may carry an `answer`), else the Task API when
 the environment implements it, else the ids its `openenv.yaml` lists under `tasks:` when
@@ -356,6 +360,8 @@ so every row is something to read, not a finding.
 **Discovery.** `falsepass discover` lists Hub environments updated recently with more
 than one published version, and reads each wheel to say what it needs (sandbox, tools,
 LLM judge, API key, reference answers). It needs the `prime` CLI for the listing.
+Listed environments whose package can no longer be installed take no place among the
+`--limit` inspected; one closing line counts them.
 `--hub hf` lists OpenEnv Spaces on the Hugging Face Hub instead (likes, last update, tags,
 and the `hf:owner/space` target for `init`), from the public listing alone.
 

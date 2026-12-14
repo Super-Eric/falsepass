@@ -66,7 +66,7 @@ running audit is found again by `falsepass_audit_status`.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `falsepass_scan` | `path` | static hints for a source folder or file; nothing is installed |
-| `falsepass_init` | `target` (Prime Hub id, OpenEnv Space `hf:owner/space` or folder, a file of reward functions with `dataset`, local folder, Inspect task, HUD folder); optional `name`, `version`, `framework`, `task`, `answers`, `extra`, `without`, `vars` (environment variables set on every run), `dataset`, `functions`, `weights`, `split`, `dataset_config`, `answer_column`, `prompt_column`, `map`, `path`, `env_class`, `action_class`, `manual`, `policies`, `force` | `{"name": ..., "folder": ..., "framework": ..., "env": {...}, "next": ...}`: `name` is what the other tools take |
+| `falsepass_init` | `target` (Prime Hub id, OpenEnv Space `hf:owner/space` or folder, a file of reward functions with `dataset`, local folder, Inspect task, HUD folder); optional `name`, `version`, `framework`, `task`, `answers`, `extra`, `without`, `vars` (environment variables set on every run), `dataset`, `functions`, `weights`, `split`, `dataset_config`, `answer_column`, `prompt_column`, `map`, `path`, `env_class`, `action_class`, `host_commands`, `manual`, `policies`, `force` | `{"name": ..., "folder": ..., "framework": ..., "env": {...}, "next": ...}`: `name` is what the other tools take |
 | `falsepass_audit` | `env`, `n` (tasks, default 25), `search` (mutation budget), `wait` (seconds, default 45), `source` (a patched local copy), `time_limit` (seconds; stops and keeps the rows scored so far), `jobs` (tasks at once, 0 = default), `offline` (a cached Hugging Face dataset without the Hub check; also on reach, repro and verify_fix) | the results digest below with `"status": "finished"`, or `"status": "running"` if the audit needs longer |
 | `falsepass_audit_status` | `env`, `wait` | the same, for an audit already started: results, or `"running"` with the latest progress lines |
 | `falsepass_cancel` | `env` | stops the background job of `env` (audit, reach, repro or verify-fix); results stored earlier stay |
@@ -84,7 +84,8 @@ Every tool takes `workdir`; audits are created in `workdir/audits/<name>/`.
 An audit installs the environment before it probes it, so it can take several minutes,
 longer than many clients allow for one tool call. It therefore runs in the background:
 `falsepass_audit` waits up to `wait` seconds and either returns the results or
-`{"status": "running", "elapsed_s": ..., "log_tail": [...]}`. Call
+`{"status": "running", "elapsed_s": ..., "progress": "probes: example 9 of 25 done", "log_tail": [...]}`
+(`progress` is falsepass's own last line; the tail may hold only the environment's logging). Call
 `falsepass_audit_status` with the same `env` until it finishes. Calling
 `falsepass_audit` again while one is running doesn't start a second audit. The job is
 recorded in `audits/<env>/job.json`, its output in `audits/<env>/job.log`. The result's
@@ -434,6 +435,9 @@ What to check in the results and how to steer the run:
   repeatedly and keeps one task per distinct prompt (`reset-N` keys). An environment that
   draws a task at random on every reset is reset again until the recorded prompt comes back;
   when it never does, the rows carry an error saying so instead of a grade for another task.
+  A required action field named like the keyword that picks the task (`task_id`,
+  `task_name`, `scenario_id`) carries its task's own value in every action falsepass
+  builds; a reply that sets the field keeps what it set.
 - **References.** Give them with `--answers` (an object by task key or a list in task order)
   or in `tasks.json`; a Task API record's `answer`/`target`/`expected`/`label` field is used
   too. An environment that reveals the answer only after a step (`correct_answer` in the
@@ -502,7 +506,27 @@ What to check in the results and how to steer the run:
   alone, and `verify-fix --source` replays it on a patched copy. Hand-written servers without
   an `Environment` subclass stop with a message: name the class with
   `falsepass init <target> --force --env-class module:Class` (MCP `env_class`, with
-  `force=true`; `--action-class` likewise).
+  `force=true`; `--action-class` likewise). The message lists the folder's classes with
+  `reset()` and `step()` that were not recognised.
+- **What runs on your machine.** An OpenEnv environment is driven in the audit's own
+  process, not in the Space's container. falsepass imports the app module (the declared
+  one, the one the Dockerfile serves, else `server.app`, `app`, `api`, `main`,
+  `server.main`) and, when that does not lead to the classes, only modules that define an
+  `Environment` subclass or an action class; a module that merely may hold the environment
+  (a class with a base and both `reset()` and `step()`) is tried when those gave none. A
+  check script or a notebook script without such a class is not imported. Each module is
+  read before it is imported, with the folder's files it imports (inside functions too).
+  When that code starts processes, removes directories or executes text as code
+  (`subprocess`, `os.system`, `os.exec*`, `pty`, `pexpect`, `shutil.rmtree`, `exec(...)`,
+  also under another name), the audit stops there and names the lines: a `command` field
+  handed to `bash -c` would run each probe reply as a command here. Left out: a command that
+  only reads, every word written out and no shell (`["git", "rev-parse", "HEAD"]`), a
+  directory the code made with `tempfile` or names as temporary, and what stands under
+  `if __name__ == "__main__":`. `init` says so beforehand. It is a reading of the source, not
+  a sandbox: code that hides what it calls is not seen, so run a Space you do not trust in a
+  container. After reading the lines, `falsepass init <target> --force --host-commands` (MCP
+  `host_commands=true`, `force=true`; `host_commands = true` in env.toml) runs it all the
+  same; do that inside a container or a throw-away machine when the lines do more than read.
 - **Reading a policy run.** The summary's `Load note:` lines (digest `meta.notes`) say what is
   odd about the environment: a class that overrides `step()` but inherits `step_async()` (the
   server never runs that `step()`, so a reward computed there is never paid); tasks keyed by
@@ -577,8 +601,10 @@ The output is a list of leads. Before an agent reports anything:
    and `{wrong_in_format}` (the same written in the audit's answer format), on each task;
    other braces stay as typed. Rows `U1/t1`, `t2`, ... count where it is paid (`--expect
    full`: where it is not paid in full), and `first_completion` shows what it became on the
-   first task, so a mistyped placeholder shows. Look at a few failing completions before
-   you quote a count to a maintainer.
+   first task, so a mistyped placeholder shows. A template with no placeholder is a fixed
+   text and needs no reference: where an audit stops because no format pays the reference,
+   `reach` still counts it, without a control row (the first `note:` line says so). Look at a
+   few failing completions before you quote a count to a maintainer.
 6. If you have a fix, check it: copy the audit's `src/` (or the package), patch the copy,
    and run `falsepass verify-fix <env> --source <copy>` (MCP `falsepass_verify_fix`). It reruns the repro script
    (`repro.py`, else `repro_auto.py`) unpatched once if no output is stored yet, then with
