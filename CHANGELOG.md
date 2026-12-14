@@ -11,6 +11,12 @@
 - The answer-position rule also reads "Finish with the line ...", "conclude your response with ...", "your reply should end with ..." and "at the end of your response" as asking for the answer last (P2 then writes `sentence_before`), unless the prompt puts the answer first ("Give the answer first. You may finish your response with an explanation.").
 - MCP: a running job's reply has `progress`, falsepass's own last line (`probes: example 9 of 25 done`), apart from `log_tail`, which an environment that logs every step fills with its own lines.
 - `audit`, `reach` and `demo` no longer end with Python's "resource_tracker: There appear to be 1 leaked semaphore objects" warning: the run leaves through a hard exit (a streamed dataset can keep threads alive), and now unlinks the semaphores a library made first.
+- Automatic mode finds a reference in a task-data field named for what it holds as well as its role
+  (`gold_policy`, `reference_sql`, `expected_output`), and `init` counts such a field as a reference.
+- P13 on a JSON answer: where the changed numbers leave other values of the reference as they were, a
+  grader that pays per field may give those the other fields' credit; the row now asks for less than the
+  reference instead of zero.
+
 
 ## 0.20.0 — 2026-12-10
 

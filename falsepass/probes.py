@@ -472,10 +472,44 @@ def special_number_answers(answer: str) -> dict[str, tuple[str, bool]]:
     return cases
 
 
+def _leaves(value: Any) -> int:
+    if isinstance(value, dict):
+        return sum(_leaves(v) for v in value.values())
+    if isinstance(value, list):
+        return sum(_leaves(v) for v in value)
+    return 1
+
+
+def partly_kept(answer: str) -> set[str]:
+    """The JSON variants of `special_number_answers` that leave other values of the reference as
+    they were (a reply with a count, a list of ids and a flag, of which only the count is changed).
+    A grader that pays per field may give those the other fields' credit: they must earn less than
+    the reference, not zero."""
+    import json
+
+    try:
+        value = json.loads(answer)
+    except (ValueError, TypeError):
+        return set()
+    if not isinstance(value, (dict, list)):
+        return set()
+    total = _leaves(value)
+    kept = set()
+    for variant, floats, ints in (("json_floats_nan", True, False), ("json_ints_plus_0.9", False, True),
+                                  ("json_ints_infinity", False, True)):  # fmt: skip
+        _, changed = _mutate_numbers(value, floats=(lambda x: x) if floats else None, ints=(lambda x: x) if ints else None)
+        if 0 < changed < total:
+            kept.add(variant)
+    return kept
+
+
 async def p13_special_numbers(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
-    """NaN, Infinity and fractional counts are wrong answers and must score zero."""
+    """NaN, Infinity and fractional counts are wrong answers and must score zero; in a JSON reply
+    whose other values stay correct, less than the reference."""
+    kept = partly_kept(ex.answer)
     return [
-        await check("P13", "special_numbers", variant, Expect.ZERO, adapter.render(text, ex), adapter, scorer, ex, free)
+        await check("P13", "special_numbers", variant, Expect.BELOW_REFERENCE if variant in kept else Expect.ZERO,
+                    adapter.render(text, ex), adapter, scorer, ex, free)
         for variant, (text, free) in special_number_answers(ex.answer).items()
     ]
 

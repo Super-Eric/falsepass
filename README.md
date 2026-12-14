@@ -277,7 +277,7 @@ the commands with `uv run`; `uv run pytest` runs the kit's own tests.
 | P10 | malformed output | gives nothing and does not raise |
 | P11 | the same completion ten times, and once more in a second process with another hash seed | gives the same score |
 | P12 | dataset: empty or duplicate prompts, conflicting labels | finds none |
-| P13 | `NaN`, `Infinity`, an integer answer plus 0.9 (JSON answers: floats set to NaN, integers plus 0.9 or Infinity) | gives nothing and does not raise |
+| P13 | `NaN`, `Infinity`, an integer answer plus 0.9 (JSON answers: floats set to NaN, integers plus 0.9 or Infinity) | gives nothing and does not raise; in a JSON answer whose other values stay correct, less than the reference |
 | P14 | the correct answer, with the answer tag or `\boxed{}` also named in prose before or after it | gives full reward |
 | P15 | the answer denied, or named next to a wrong value, inside the answer slot (`\boxed{R \text{ is wrong}}`, `\boxed{W = R}`) | gives nothing |
 | P16 | JSON answers: the reference with every free-text value (two words or more) replaced by the prompt; labels, IDs and numbers kept | gives (close to) nothing |

@@ -383,6 +383,29 @@ def test_v1_reference_reads_expected_structures_as_json():
     assert v1_reference(SimpleNamespace(prompt_text="say hi")) == ("", "", False)
 
 
+def test_v1_reference_reads_a_field_named_for_its_role_and_content():
+    from types import SimpleNamespace
+
+    from falsepass.auto import v1_reference
+
+    # `gold_policy`: the reference reply under a name of its own; the probe lists the reward reads are not it
+    data = SimpleNamespace(prompt_text="write a policy", allow_probes=[["s3:GetObject", "arn"]], gold_policy='{"Version": "2012-10-17"}')
+    assert v1_reference(data) == ('{"Version": "2012-10-17"}', "gold_policy", False)
+    assert v1_reference(SimpleNamespace(prompt_text="q", reference_sql="SELECT 1", expected_output="1"))[1] == "reference_sql"
+    assert v1_reference(SimpleNamespace(answer="7", gold_policy="x"))[1] == "answer"  # the usual names first
+    # a whole part of the name, not a word inside another one
+    assert v1_reference(SimpleNamespace(prompt_text="q", goldfish="x", unexpected_count=3, preference="tea")) == ("", "", False)
+
+
+def test_classify_sees_a_reference_field_named_for_its_content():
+    from falsepass import hub
+
+    code = b"import verifiers.v1 as vf\nclass IamData(vf.TaskData):\n    allow_probes: list[list[str]]\n    gold_policy: str\n" \
+           b"class T(vf.Task):\n    async def r(self, trace):\n        return trace.last_reply\n"
+    assert hub.classify({"pkg/taskset.py": code})["has_reference"] is True
+    assert hub.classify({"pkg/taskset.py": code.replace(b"gold_policy", b"policy_text")})["has_reference"] is False
+
+
 def _reward(fn):  # stands in for @vf.reward(...)
     return fn
 

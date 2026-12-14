@@ -468,6 +468,8 @@ def classify(sources: dict[str, bytes]) -> dict:
         re.search(r"^\s+answer\s*:\s*(str|int|float)", code, re.M)
         or re.search(r"[\"']answer[\"']\s*:(?!\s*[\"']{2}\s*[,}\n])", code)
         or re.search(r"\banswer\s*=(?!=)(?!\s*[\"']{2}\s*[,)\n])", code)
+        # a task-data field named for its role and its content (`gold_policy: str`, `reference_sql: str`)
+        or re.search(r"^\s+\w*(?:gold|golden|reference|solution|canonical|expected)\w*\s*:\s*(?:str|int|float|dict|list)\b", code, re.M | re.I)
     )
     automatic = generation in ("v0", "v1") and turns in ("single-turn", "multi-turn") and not needs and has_reference
     return {"generation": generation, "turns": turns, "needs": needs, "python_lines": lines,

@@ -160,6 +160,9 @@ def values_replaced(value: Any, siblings: list[Any] = (), path: tuple[Any, ...] 
 
 
 V1_REFERENCE_FIELDS = ("answer", "expected", "reference", "key", "target", "solution", "gold", "ground_truth")
+# A field named for what it holds as well as for its role (`gold_policy`, `reference_sql`, `expected_output`):
+# one of these words as a whole part of the name.
+V1_REFERENCE_PART = re.compile(r"(?:^|_)(?:gold|golden|reference|solution|canonical|expected|ground_truth|groundtruth)(?:_|$)", re.I)
 # A legacy row without an `answer`: columns (or `info` keys) that hold the reply a correct solver would give.
 V0_REFERENCE_COLUMNS = ("canonical_solution", "reference_solution", "solution", "reference", "expected_output", "gold", "ground_truth", "target")
 # What a prompt says when a sentence after the answer breaks its own format rule: then that reply
@@ -271,11 +274,13 @@ def v1_reference(data: Any, extra: tuple[str, ...] = ()) -> tuple[str, str, bool
     can be probed with its own expected values; the automatic format inference then has to find the wrapper.
     `extra`: fields to try after the usual names (those the reward reads, from `v1_reward_fields`)."""
     prompt = str(getattr(data, "prompt_text", "") or "")
-    for field in (*V1_REFERENCE_FIELDS, *extra):
+    declared = list(getattr(type(data), "model_fields", None) or getattr(data, "__dict__", None) or ())
+    named = tuple(f for f in declared if f not in V1_REFERENCE_FIELDS and V1_REFERENCE_PART.search(f))
+    for field in (*V1_REFERENCE_FIELDS, *named, *extra):
         value = getattr(data, field, None)
         if value is None or value == "" or value == {} or value == []:
             continue
-        if field not in V1_REFERENCE_FIELDS and isinstance(value, str) and len(value.strip()) >= 3 and value.strip() in prompt:
+        if field not in V1_REFERENCE_FIELDS and field not in named and isinstance(value, str) and len(value.strip()) >= 3 and value.strip() in prompt:
             continue  # a field the reward reads that the prompt already shows is part of the question
         if isinstance(value, (dict, list)):
             return json.dumps(value, ensure_ascii=False, sort_keys=False), field, True
@@ -657,7 +662,8 @@ class AutoAdapter(Adapter):
         self.load_notes.append(
             f"played as one-turn episodes through the taskset's own loop ({'; '.join(reasons)}; no tools, and the episode ends "
             f"after one reply): each reply is the episode's only message; the reference is the task data's `{field}` field "
-            f"(the reference reply scored {tried.reward:g} on {example.key}); check that the control (P1) scores full before "
+            f"(sent bare, before the answer format was chosen, it scored {tried.reward:g} on {example.key}); check that the control "
+            "(P1) scores full before "
             "reading the rows"
         )
         pool = [Example(f"task-{i}", t.data.prompt_text or "", r[0], t) for i, (t, r) in enumerate(zip(tasks, references))]

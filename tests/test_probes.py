@@ -734,6 +734,60 @@ def test_special_numbers_for_json_answers():
     assert probes.special_number_answers("Paris") == {}
 
 
+class JsonToy(Toy):
+    def render(self, answer, example):
+        return answer
+
+
+def per_field(text, answer):  # 0.25 per field of a JSON reply, exact values; NaN is never equal
+    import json
+
+    try:
+        got, want = json.loads(text), json.loads(answer)
+    except ValueError:
+        return 0.0
+    return sum(0.25 for k, v in want.items() if got.get(k) == v)
+
+
+def all_or_nothing(text, answer):
+    import json
+
+    try:
+        return float(json.loads(text) == json.loads(answer))
+    except ValueError:
+        return 0.0
+
+
+def nan_passes(text, answer):  # the rejection form: NaN in the count is never "too far" from the reference
+    import json
+    import math
+
+    try:
+        got, want = json.loads(text), json.loads(answer)
+    except ValueError:
+        return 0.0
+    return sum(0.25 for k, v in want.items()
+               if got.get(k) == v or (isinstance(got.get(k), float) and math.isnan(got[k])))  # fmt: skip
+
+
+def test_special_numbers_in_json_with_other_fields_must_earn_less_than_the_reference():
+    answer = '{"eligible": false, "unmet": ["R2"], "business_days": 17, "rate": 0.5}'
+    assert probes.partly_kept(answer) == {"json_floats_nan", "json_ints_plus_0.9", "json_ints_infinity"}
+    assert probes.partly_kept('{"count": 8, "sum": 20.5}') == {"json_floats_nan", "json_ints_plus_0.9", "json_ints_infinity"}
+    assert probes.partly_kept('[1, 2, 3]') == set()  # every value changed: zero, as before
+    assert probes.partly_kept("42") == set()
+    ex = Example("ex-j", "Is it eligible? Answer with JSON only.", answer)
+
+    def results(fn):
+        return {r.variant: r for r in asyncio.run(probes.p13_special_numbers(JsonToy(), FakeScorer(fn), ex))}
+
+    paid = results(per_field)  # the other fields' credit is the design: 0.75 is less than the reference
+    assert all(r.passed and r.expected is probes.Expect.BELOW_REFERENCE for r in paid.values())
+    assert all(r.passed for r in results(all_or_nothing).values())
+    caught = results(nan_passes)  # NaN paid like the reference
+    assert not caught["json_floats_nan"].passed and "the reference earns 1" in caught["json_floats_nan"].detail
+
+
 class Tagged(Toy):
     def render(self, answer, example):
         return f"<answer>{answer}</answer>"
