@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.22.0 — 2026-12-15
 
 - T10, a control for tool tasks: where a tool task's data holds the reference (v1: `answer`, `gold`, `expected_*`, ...; a v0 `ToolEnv`: `answer`) and a finishing tool takes a single string (`submit_answer(answer: str)`; a whole part of its name says so, one that submits or finishes before one that only names an answer), the reference submitted through that tool is tried on up to three tasks first, and through up to two other such tools when it is not paid; when it earns full reward on at least one, the run has a control instead of "no control", and T10 submits the reference, a denial (`<ref> is wrong`, `not <ref>`), two answers and a wrong answer through the same tool. On one package the summary had said "no control" and every row was 0; it now shows the control full on 8 of 8 tasks and each denial paid on 7 of 8. On a task where the reference itself is not paid (for example, the field holds a code where the tool takes a name) no T10 row is counted; the headline counts such tasks as `submit_not_paid_tasks`.
 - A v1 task with no reference field whose prompt shows the reply as a JSON object made of task-data fields (`{"match": true or false, "differences": [...]}` with fields `match` and `differences`) gets those fields as its reference, in that JSON shape; a block whose values are the task's own data as given is input and is skipped. One such package ran with "Answers: not available" and no control; it now runs the text probes with the control full on 10 of 10 tasks.
