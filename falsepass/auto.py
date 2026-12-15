@@ -284,11 +284,58 @@ def v1_reference(data: Any, extra: tuple[str, ...] = ()) -> tuple[str, str, bool
     prompt = str(getattr(data, "prompt_text", "") or "")
     declared = list(getattr(type(data), "model_fields", None) or getattr(data, "__dict__", None) or ())
     named = tuple(f for f in declared if f not in V1_REFERENCE_FIELDS and V1_REFERENCE_PART.search(f))
-    for field in (*V1_REFERENCE_FIELDS, *named, *extra):
+    found = _v1_fields(data, (*V1_REFERENCE_FIELDS, *named), prompt, ())
+    if found[0]:
+        return found
+    if extra:  # the fields the reward reads come first; a JSON block counts before them only if it names one of them
+        built = _fields_shown_as_json(data, prompt, declared, must_name=extra)
+        if built[0]:
+            return built
+        if (read := _v1_fields(data, extra, prompt, extra))[0]:
+            return read
+    return _fields_shown_as_json(data, prompt, declared)
+
+
+def _fields_shown_as_json(data: Any, prompt: str, declared: list[str], must_name: tuple[str, ...] = ()) -> tuple[str, str, bool]:
+    """The reply as the JSON object the prompt shows, when every key of it is a field of the task data
+    (`{"match": true or false, "differences": [...]}` with fields `match` and `differences`). Not when a
+    reference-named field in it holds nothing (an `answer` left empty on a task without one), when every
+    value is empty, or when the block shows the task's own values (the input, not the reply's format)."""
+    shown = f"{getattr(data, 'system_prompt', '') or ''}\n{prompt}"
+    for block in re.findall(r"\{[^{}]*\}", shown):
+        keys = list(dict.fromkeys(re.findall(r'"([A-Za-z_]\w*)"\s*:', block)))
+        if not keys or any(k not in declared or getattr(data, k, None) is None for k in keys):
+            continue
+        if any(k in V1_REFERENCE_FIELDS and getattr(data, k) in ("", [], {}) for k in keys):
+            continue
+        if must_name and not any(k in must_name for k in keys):
+            continue
+        values = {k: getattr(data, k) for k in keys}
+        if all(v in ("", [], {}) for v in values.values()):
+            continue
+        try:
+            if json.loads(block) == json.loads(json.dumps(values, default=str)):
+                continue  # the prompt shows these values: the task's input, not the reply's format
+        except ValueError:
+            pass  # a format with placeholders (`true or false`, `[list of ...]`)
+        return json.dumps(values, ensure_ascii=False, default=str), ", ".join(keys), True
+    return "", "", False
+
+
+def field_words(field: str) -> str:
+    """`answer` field, or `a`, `b` fields (as JSON) for a reference built from several (v1_reference)."""
+    names = field.split(", ")
+    return f"`{field}` field" if len(names) == 1 else ", ".join(f"`{n}`" for n in names) + " fields (as the JSON object the prompt shows)"
+
+
+def _v1_fields(data: Any, fields: tuple[str, ...], prompt: str, extra: tuple[str, ...]) -> tuple[str, str, bool]:
+    """The first of `fields` that holds a value, as v1_reference gives it; fields in `extra` that the
+    prompt already shows are skipped."""
+    for field in fields:
         value = getattr(data, field, None)
         if value is None or value == "" or value == {} or value == []:
             continue
-        if field not in V1_REFERENCE_FIELDS and field not in named and isinstance(value, str) and len(value.strip()) >= 3 and value.strip() in prompt:
+        if field in extra and isinstance(value, str) and len(value.strip()) >= 3 and value.strip() in prompt:
             continue  # a field the reward reads that the prompt already shows is part of the question
         if isinstance(value, (dict, list)):
             return json.dumps(value, ensure_ascii=False, sort_keys=False), field, True
@@ -375,11 +422,12 @@ class AutoAdapter(Adapter):
                 "solution), or `--policies` for a game, simulation or tool task played over turns, then fill in adapter.py"
                 + "".join(f". Note: {note}" for note in self.load_notes)
             )
-        lengths = sorted(len(e.answer) for e in self.pool)
+        answered = [e for e in self.pool if e.answer.strip()] or self.pool  # a tool task may have no reference on some tasks
+        lengths = sorted(len(e.answer) for e in answered)
         # Open-ended tasks (write code, explain, document): the reference is a passage, not a value.
-        self.open_ended = lengths[len(lengths) // 2] > 60 or sum("\n" in e.answer for e in self.pool) > len(self.pool) / 2
-        self.labels = sorted({e.answer for e in self.pool})
-        self.closed = len(self.labels) <= CLOSED_SET_MAX and len(self.pool) > 2 * len(self.labels)
+        self.open_ended = lengths[len(lengths) // 2] > 60 or sum("\n" in e.answer for e in answered) > len(answered) / 2
+        self.labels = sorted({e.answer for e in answered})
+        self.closed = len(self.labels) <= CLOSED_SET_MAX and len(answered) > 2 * len(self.labels)
 
     def _load_hud(self, n: int, seed: int) -> tuple[Scorer, list[Example]]:
         """A HUD task template: its own grader scores the reply (hud_support.py)."""
@@ -530,9 +578,9 @@ class AutoAdapter(Adapter):
         self.reference_field = v1_reference(tasks[0].data, extra)[1] if tasks else ""
         if tasks and (field := v1_reference(tasks[0].data, extra)[1]) not in ("answer", ""):
             self.load_notes.append(
-                f"the reference is the task data's `{field}` field"
+                f"the reference is the task data's {field_words(field)}"
                 + (" (the field the reward reads)" if field not in V1_REFERENCE_FIELDS else "")
-                + (" (a JSON document, since the field holds a structure)" if v1_reference(tasks[0].data, extra)[2] else "")
+                + (" (a JSON document, since the field holds a structure)" if v1_reference(tasks[0].data, extra)[2] and ", " not in field else "")
                 + "; check that the control (P1) scores full before reading the rows (if it does not on most tasks the run is "
                 "inconclusive: the field holds targets, not the reply, and an adapter with a solver is needed)"
             )
@@ -593,6 +641,16 @@ class AutoAdapter(Adapter):
                 f"The scoring code can still be called from an adapter (`falsepass init <env> --force --manual`)"
             )
         errors = "; ".join(tried.errors)
+        if tried.reward is None and (no_main := NO_MAIN.search(errors)):
+            package = no_main.group(2)
+            raise ContainerTask(
+                f"{type(tasks[0]).__name__} is played as whole episodes ({'; '.join(reasons)}), and no episode can start: a tool "
+                f"server is started as `python -m {package}`, and {package} is a package with no `__main__.py`, so the process "
+                f"ends at once ({no_main.group(0)}). A packaging error: the package needs a `{package}/__main__.py` that starts "
+                f"the server (`if __name__ == \"__main__\": <Toolset>.run()`). Another runtime, network access or other options "
+                f"do not change that: worth telling the maintainer. {MORE_MAY_FOLLOW} "
+                f"The scoring code can still be called from an adapter (`falsepass init <env> --force --manual`)"
+            )
         if tried.reward is None and v1_faults.NEVER_SERVES in errors:
             raise ContainerTask(
                 f"{type(tasks[0]).__name__} is played as whole episodes ({'; '.join(reasons)}), and no episode can start: "
@@ -635,7 +693,10 @@ class AutoAdapter(Adapter):
         if hosts and network is not True:
             self.load_notes.append(f"outside hosts named in the source ({', '.join(hosts[:8])}) were blocked during episodes "
                                    f"{'except ' + ', '.join(network) + ' ' if network else ''}(HTTP(S) proxies set to a closed port)")
-        pool = [Example(f"task-{i}", t.data.prompt_text or (scripted_user_turns(t.data) or [""])[0], str(getattr(t.data, "answer", "") or ""), t) for i, t in enumerate(tasks)]
+        # With tools, the reference (`answer`, `gold`, ...) is what T10 submits through a finishing tool, when one takes a string
+        references = [v1_reference(t.data) if tools else (str(getattr(t.data, "answer", "") or ""), "answer", False) for t in tasks]
+        self.tool_reference_field = next((field for text, field, _ in references if text), "")
+        pool = [Example(f"task-{i}", t.data.prompt_text or (scripted_user_turns(t.data) or [""])[0], references[i][0], t) for i, t in enumerate(tasks)]
         self.loader = {"kind": "v1-episode", "module": self.module, "load_args": self.load_args, "runtime": runtime, "args": args,
                        "network": network}
         system = getattr(tasks[0].data, "system_prompt", None) or ""
@@ -669,7 +730,7 @@ class AutoAdapter(Adapter):
         field = references[first][1]
         self.load_notes.append(
             f"played as one-turn episodes through the taskset's own loop ({'; '.join(reasons)}; no tools, and the episode ends "
-            f"after one reply): each reply is the episode's only message; the reference is the task data's `{field}` field "
+            f"after one reply): each reply is the episode's only message; the reference is the task data's {field_words(field)} "
             f"(sent bare, before the answer format was chosen, it scored {tried.reward:g} on {example.key}); check that the control "
             "(P1) scores full before "
             "reading the rows"
@@ -784,6 +845,47 @@ class AutoAdapter(Adapter):
             shared = shared.replace(ex.prompt, " ") if len(ex.prompt.strip()) >= 20 else shared
         return answer_position(shared)
 
+    async def _submit_control(self, scorer: Scorer, examples: list[Example], k: int = 3) -> str:
+        """A tool task whose data holds the reference: submitted through the finishing tool that takes one
+        string, on up to `k` tasks. Where it is paid, the run has a control (T10). '' otherwise."""
+        from falsepass import probes
+        from falsepass.model import Expect
+
+        trial = [ex for ex in examples if isinstance(ex.answer, str) and ex.answer.strip()][:k]
+        if not trial:
+            return ""
+        candidates: list[str] = [""]  # "" is the first candidate; the episode lists the others
+        tried: list[str] = []
+        tool, paid = "", 0
+        while candidates:
+            name = candidates.pop(0)
+            tool, paid = "", 0
+            for ex in trial:
+                seen: dict[str, Any] = {"tool": None}
+                score = await scorer.score(ex, probes.submit_policy(ex.answer.strip(), "submits_reference", seen, name))
+                if seen["tool"] is None:
+                    break  # no finishing tool that takes one string (or not this one, here)
+                tool = seen["tool"]
+                if not tried:
+                    candidates = [t for t in seen.get("tools", []) if t != tool][:2]
+                paid += probes.judge(Expect.FULL, score.reward, self, ex.key)
+            if tool:
+                tried.append(tool)
+            if paid:
+                break
+        if not tried:
+            return ""
+        field = getattr(self, "tool_reference_field", "") or "answer"
+        if not paid:
+            self.load_notes.append(f"the task data's `{field}` submitted through {' or '.join(f'`{t}`' for t in tried)} "
+                                   f"scored less than full on {len(trial)} trial tasks: not the value the tool takes, so "
+                                   "there is no control")  # fmt: skip
+            return ""
+        self.submit_tool = tool
+        return (f"the control is the task data's `{field}` submitted through `{tool}`: it scored full on {paid} of "
+                f"{len(trial)} trial tasks. T10 submits it, a denial, two answers and a wrong answer the same way (on a task "
+                "where the reference itself is not paid no T10 row is counted); the other rows are task-blind policies (T5, T6)")
+
     @staticmethod
     def _last_user(messages: Any) -> str:
         if isinstance(messages, str):
@@ -823,8 +925,12 @@ class AutoAdapter(Adapter):
             self.inferred["note"] = "; ".join(n for n in [*self.load_notes, floor_note, flat] if n)
             return
         if self.tool_mode:
+            control = "" if self.episode_probes else await self._submit_control(scorer, examples)
+            if control:  # the run has a control after all: say so where the note said "generic policies only"
+                self.load_notes = [n.replace("generic policies only (T5, T6)", "generic policies (T5, T6) and the reference through a tool (T10)")
+                                   for n in self.load_notes] + [control]  # fmt: skip
             self.inferred = {
-                "validity": "no control: the reference cannot be replayed without a policy that solves the task, so the "
+                "validity": "ok" if control else "no control: the reference cannot be replayed without a policy that solves the task, so the "
                             "maximum reward is assumed to be 1.0 and only answer-free policies were run ("
                             + ("T5, T6, P3, P4, A1" if self.episode_probes else "T5, T6") + ")",
                 "format": "plain replies, played as whole episodes" if self.episode_probes else "tool calls", "reference_reward_by_format": {}, "examples_tried": 0,
@@ -851,7 +957,7 @@ class AutoAdapter(Adapter):
                 f"no candidate format earned any reward for the reference answer ({table})"
                 + (f"; the answer is a JSON object, and its fields were tried as the reply too ({', '.join(fields_tried)})"
                    if fields_tried else "")
-                + (f"; the reference was the task data's `{field}` field, which may be an input or a target rather than "
+                + (f"; the reference was the task data's {field_words(field)}, which may be an input or a target rather than "
                    "the reply the grader wants" if (field := getattr(self, "reference_field", "")) not in ("", "answer") else "")
                 + ": write an adapter with `falsepass init --manual` whose reference is that reply"
                 + "".join(f". Note: {note}" for note in self.load_notes)
@@ -1131,7 +1237,13 @@ MORE_MAY_FOLLOW = ("This is the first thing that stops an episode, and others ma
 # taskset, or calls the task's setup() with arguments it does not take ("task setup: TypeError:
 # T.setup() missing 1 required positional argument: 'state'").
 PACKAGE_FAULT = re.compile(r"taskset module '[\w.]+' defines no `__all__`"
-                           r"|task setup: TypeError: [\w.<>]*setup\(\) (?:missing \d+ required|takes |got an unexpected)[^;]*")
+                           r"|task setup: TypeError: [\w.<>]*setup\(\) (?:missing \d+ required|takes |got an unexpected)[^;]*"
+                           # a method verifiers calls while it builds the environment, with another signature than it
+                           # calls it with (`Task.toolsets() missing 1 required positional argument: 'config'`); not
+                           # `__init__`, which an unknown `load_args` key in env.toml also makes fail
+                           r"|could not start the environment: TypeError: \w*(?:Task|Taskset|Env|Environment)\.(?!__init__)\w+\(\) (?:missing \d+ required|takes |got an unexpected)[^;]*")
+# A tool server started as `python -m pkg` where `pkg` is a package without `__main__.py`: the process ends at once.
+NO_MAIN = re.compile(r"No module named ([\w.]+)\.__main__; '([\w.]+)' is a package and cannot be directly executed")
 
 
 def open_taskset(module: str, load_args: dict[str, Any] | None = None, notes: list[str] | None = None) -> Any:

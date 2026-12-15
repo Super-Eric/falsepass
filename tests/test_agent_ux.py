@@ -329,6 +329,8 @@ def test_init_var_is_written_as_a_toml_table_and_set_on_every_run(tmp_path, monk
     assert env["vars"] == {"DATA_PATH": str((tmp_path / "data").resolve()), "MODE": "eval"}
     command = cli.uv_command(audit, [])
     assert command[:3] == ["env", f"DATA_PATH={(tmp_path / 'data').resolve()}", "MODE=eval"]
+    # a `falsepass/` folder in the current directory (a clone) must not stand in for the installed copy
+    assert command[command.index("python"):][:3] == ["python", "-P", "-m"]
     assert cli.main(["init", str(cli.demo_source()), "--force", "--var", "oops"]) == 2
 
 

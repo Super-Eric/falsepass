@@ -447,6 +447,43 @@ def task_data_fields(sources: dict[str, bytes]) -> dict[str, list[str]]:
     return found
 
 
+def code_without_docstrings(sources: dict[str, bytes]) -> str:
+    """The package's Python code with docstrings and comments blanked out, the lines kept where they
+    are (a multi-line signature stays multi-line), so text that only describes a reply is not read as
+    code. A file that does not parse is kept as it is."""
+    import ast
+    import io
+    import tokenize
+
+    parts = []
+    for name, content in sources.items():
+        if not name.endswith(".py"):
+            continue
+        text = content.decode(errors="replace")
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):  # deep or long generated code: read as text
+            parts.append(text)
+            continue
+        lines = text.splitlines()
+        for node in ast.walk(tree):
+            body = getattr(node, "body", None)
+            if (isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and body
+                    and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):  # fmt: skip
+                for i in range(body[0].lineno - 1, (body[0].end_lineno or body[0].lineno)):
+                    lines[i] = ""
+        try:
+            for token in tokenize.generate_tokens(io.StringIO(text).readline):
+                if token.type == tokenize.COMMENT:
+                    row, col = token.start
+                    lines[row - 1] = lines[row - 1][:col]
+        except (tokenize.TokenError, IndentationError, SyntaxError):
+            pass
+        parts.append("\n".join(lines))
+    return "\n".join(parts)
+
+
 def classify(sources: dict[str, bytes]) -> dict:
     """What kind of environment a wheel contains, read from its source text only."""
     code = "\n".join(content.decode(errors="replace") for name, content in sources.items() if name.endswith(".py"))
@@ -464,12 +501,15 @@ def classify(sources: dict[str, bytes]) -> dict:
         needs.append("outside service")
     lines = sum(content.count(b"\n") for name, content in sources.items() if name.endswith(".py"))
     # A usable reference: an `answer` field on the task data, or rows built with a non-empty answer.
+    # Read from the code alone: a docstring that shows `{"answer": ...}` or a local `answer = parse(reply)`
+    # is not a reference (2026-12-14: `init` promised an automatic run on such a package that then stopped).
+    bare = code_without_docstrings(sources)
     has_reference = bool(
-        re.search(r"^\s+answer\s*:\s*(str|int|float)", code, re.M)
-        or re.search(r"[\"']answer[\"']\s*:(?!\s*[\"']{2}\s*[,}\n])", code)
-        or re.search(r"\banswer\s*=(?!=)(?!\s*[\"']{2}\s*[,)\n])", code)
+        re.search(r"^\s+answer\s*:\s*(str|int|float)", bare, re.M)
+        or re.search(r"[\"']answer[\"']\s*:(?!\s*[\"']{2}\s*[,}\n])", bare)
+        or re.search(r"\banswer=(?!=)(?!\s*[\"']{2}\s*[,)\n])", bare)  # a keyword argument, not a local variable
         # a task-data field named for its role and its content (`gold_policy: str`, `reference_sql: str`)
-        or re.search(r"^\s+\w*(?:gold|golden|reference|solution|canonical|expected)\w*\s*:\s*(?:str|int|float|dict|list)\b", code, re.M | re.I)
+        or re.search(r"^\s+\w*(?:gold|golden|reference|solution|canonical|expected)\w*\s*:\s*(?:str|int|float|dict|list)\b", bare, re.M | re.I)
     )
     automatic = generation in ("v0", "v1") and turns in ("single-turn", "multi-turn") and not needs and has_reference
     return {"generation": generation, "turns": turns, "needs": needs, "python_lines": lines,

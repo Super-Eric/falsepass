@@ -66,7 +66,7 @@ causes it and a suggested fix. Never describe an environment as broken."""
 
 def _run(args: list[str], workdir: str, timeout: int = 3600) -> dict[str, Any]:
     done = subprocess.run(
-        [sys.executable, "-m", "falsepass.cli", *args], cwd=Path(workdir).expanduser(),
+        [sys.executable, "-P", "-m", "falsepass.cli", *args], cwd=Path(workdir).expanduser(),
         capture_output=True, text=True, timeout=timeout, check=False,
     )  # fmt: skip
     # stdout is kept whole: it is often JSON, and a cut-off document cannot be parsed
@@ -178,7 +178,7 @@ def _start_audit(env: str, args: list[str], workdir: str, command: str = "audit"
         if job and job["state"] == "running":
             return job
         log = open(folder / "job.log", "w")  # the child process inherits it
-        proc = subprocess.Popen([sys.executable, "-m", "falsepass.cli", command, env, *args], cwd=Path(workdir).expanduser(),
+        proc = subprocess.Popen([sys.executable, "-P", "-m", "falsepass.cli", command, env, *args], cwd=Path(workdir).expanduser(),
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)  # fmt: skip
         log.close()
         job = {"env": env, "command": command, "args": args, "pid": proc.pid, "started": time.time(), "state": "running"}

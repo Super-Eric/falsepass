@@ -48,8 +48,10 @@ def headline(results: list[dict[str, Any]]) -> dict[str, Any]:
            if (paid := [r for r in counted if r["expected"] == "below_reference" and not r["passed"] and r["score"] is not None])
            else {}),
         "same_as_good": sum(bool(r.get("same_as_good")) for r in results),
-        "no_control": sum(bool(r.get("no_control")) for r in results),
-        "no_control_tasks": len({r["example"] for r in results if r.get("no_control")}),
+        "no_control": sum(bool(r.get("no_control")) and not _unpaid_submit(r) for r in results),
+        "no_control_tasks": len({r["example"] for r in results if r.get("no_control") and not _unpaid_submit(r)}),
+        # T10 on a task where the reference submitted through the tool was not paid: nothing there is counted
+        **({"submit_not_paid_tasks": len(t10)} if (t10 := {r["example"] for r in results if _unpaid_submit(r)}) else {}),
         **({"false_pass_note": "the ceiling comes from a row whose last reply equals a known-good reply on that task: "
                                "correct by chance, or wrong tries before the right one; in a multi-turn episode the last "
                                "reply can be a no-op the solver also ends with (read it)",
@@ -479,10 +481,16 @@ def answer_free_means(results: list[dict[str, Any]], max_reward: float = 1.0, to
     return lines[:12]
 
 
+def _unpaid_submit(row: dict[str, Any]) -> bool:
+    """T10's control row on a task where the reference submitted through the tool was not paid (the
+    other T10 rows marked `no_control` are on tasks where refusing is right, like T5 and T6)."""
+    return bool(row.get("no_control")) and row["probe"] == "T10" and row["expected"] == "full"
+
+
 def no_control_tasks(results: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Tool-policy rows not counted (doing nothing earns the maximum on that task): the tasks,
     with one completion id each, so they can be read."""
-    rows = [r for r in results if r.get("no_control")]
+    rows = [r for r in results if r.get("no_control") and not _unpaid_submit(r)]  # T10's own case is `submit_not_paid_tasks`
     if not rows:
         return None
     tasks: dict[str, str] = {}
@@ -701,6 +709,9 @@ def summary(payload: dict[str, Any]) -> str:
            "doing nothing is the right answer (declared by the adapter, or inferred: \"Done.\" without a tool call earns the "
            "maximum there but not on every task), so an answer-free policy cannot be told apart from a correct one there "
            "(marked passed; read those tasks)"] if head.get("no_control") else []),
+        *([f"- **T10 not counted:** on {head['submit_not_paid_tasks']} tasks the reference submitted through the tool was not "
+           "paid (the field is not what the tool takes there, or the task needs more than one submission), so no T10 row "
+           "there is counted (read one: a T10 `reference` row's completion_id with `falsepass results <env> --completion ID`)"] if head.get("submit_not_paid_tasks") else []),
         *([f"- **Note on the ceiling:** {head['false_pass_note']}; without such rows it is "
            f"{_fmt(head['false_pass_ceiling_other'])} (via {head['false_pass_other_via']})"] if head.get("false_pass_note") else []),
         "",

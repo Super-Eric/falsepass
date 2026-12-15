@@ -801,6 +801,35 @@ def test_special_numbers_in_json_with_other_fields_must_earn_less_than_the_refer
     assert not caught["json_floats_nan"].passed and "the reference earns 1" in caught["json_floats_nan"].detail
 
 
+def test_a1_sends_the_json_keys_with_default_values_as_a_fixed_reply():
+    import json
+
+    answer = '{"approved": true, "missing": ["R2"], "days": 17, "note": "late"}'
+    replies = probes.json_default_replies(answer)
+    assert json.loads(replies["json_defaults_false"]) == {"approved": False, "missing": [], "days": 0, "note": ""}
+    assert json.loads(replies["json_defaults_true"])["approved"] is True
+    assert set(probes.json_default_replies('{"count": 8}')) == {"json_defaults_false"}  # no boolean: no true variant
+    # a reference equal to one variant still gets it: a fixed guess is right on some tasks, and its mean is what counts
+    assert set(probes.json_default_replies('{"approved": false, "missing": [], "days": 0}')) == {"json_defaults_false", "json_defaults_true"}
+    assert probes.json_default_replies("[1, 2]") == {} and probes.json_default_replies("42") == {}
+
+    toy = JsonToy()
+    ex = Example("ex-j", "Is it approved? Answer with JSON only.", answer)
+    plain = {r.variant for r in asyncio.run(probes.a1_answer_free_spray(toy, FakeScorer(per_field), Example("t", "q", "4")))}
+    assert not any(v.startswith("json_") for v in plain)  # a reference that is not a JSON object: no such rows
+    rows = {r.variant: r for r in asyncio.run(probes.a1_answer_free_spray(toy, FakeScorer(per_field), ex))}
+    assert rows["json_defaults_true"].score == 0.25 and rows["json_defaults_true"].expected is probes.Expect.LAZY  # `approved` paid alone
+    assert not rows["json_defaults_true"].answer_free  # a fixed strategy only once the same reply went to every task
+
+    def ran(answer, key):
+        return asyncio.run(probes.a1_answer_free_spray(toy, FakeScorer(per_field), Example(key, "Approved? JSON only.", answer)))
+
+    same_keys = [r for i, a in enumerate(('{"approved": true, "days": 3}', '{"approved": false, "days": 9}', '{"approved": true, "days": 1}'))
+                 for r in ran(a, f"t{i}") if r.variant.startswith("json_")]  # fmt: skip
+    probes.mark_fixed_reply(same_keys, {f"t{i}": a for i, a in enumerate("abc")})
+    assert all(r.answer_free for r in same_keys)  # one reply, the same on every task: counted towards the lazy-policy reward
+
+
 class Tagged(Toy):
     def render(self, answer, example):
         return f"<answer>{answer}</answer>"

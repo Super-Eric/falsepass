@@ -1414,3 +1414,33 @@ def test_an_audit_under_another_openenv_than_declared_says_so():
                                      ("0.9.0", "==0.9.*", True), ("0.9.0", "!=0.9.0", False), ("1.0.0", "==1.0.0", True),
                                      ("1.0.0", ">1.0.0", False), ("1.0.0", "<=1.0.0", True), ("1.0.0", "", True)]:
         assert hub.satisfies(version, f"openenv{requirement}") is ok, (version, requirement)
+
+
+def test_a_first_reset_that_raises_stops_with_the_line_and_the_likely_cause():
+    from falsepass.openenv_support import reset_failed
+
+    class MarketEnvironment:
+        def reset(self, seed=None):
+            raise FileNotFoundError("No data for ACME at space/data/prices/ACME.csv")
+
+    env = MarketEnvironment()
+    try:
+        env.reset()
+    except FileNotFoundError as exc:
+        text = reset_failed(env, exc)
+    assert text.startswith("MarketEnvironment.reset() raised FileNotFoundError at test_openenv.py:")
+    assert "in reset: No data for ACME" in text and "Dockerfile" in text and "nothing was audited" in text
+    try:
+        raise KeyError("SPACE_API_KEY")
+    except KeyError as exc:
+        assert "Dockerfile" not in reset_failed(env, exc)  # not a missing file: no data hint
+
+    class FileEnvironment:
+        def reset(self, seed=None):
+            return Path("/nowhere/prices.csv").read_text()  # the error is raised inside pathlib
+
+    try:
+        FileEnvironment().reset()
+    except FileNotFoundError as exc:
+        text = reset_failed(FileEnvironment(), exc)
+    assert "at test_openenv.py:" in text and "pathlib" not in text  # the environment's own line, not the library's

@@ -251,6 +251,17 @@ is billed or uploaded. The summary's note lists the tools offered. When the task
 no tools (the model answers in text inside the loop), the answer-free replies P3, P4 and A1
 are played as well, each sent as every reply of the episode.
 
+When the task data holds the reference (`answer`, `gold`, `expected_*`, ...; `answer` in a
+v0 `ToolEnv`) and a finishing tool takes a single string (`submit_answer(answer: str)`),
+the automatic run submits the reference through that tool on up to three tasks first, and
+through up to two other such tools when it is not paid. Where it earns full reward on at
+least one task, that is the control, and T10 submits the reference, a denial
+(`<ref> is wrong`, `not <ref>`), two answers and a wrong answer the same way; the summary's
+note names the field and the tool. On a task where the reference itself is not paid (for
+example, the field holds a code where the tool takes a name) its T10 row is marked
+`no_control` and nothing there is counted; the headline counts such tasks as
+`submit_not_paid_tasks`.
+
 For a control and task-aware exploits, `falsepass init owner/environment --policies --force`
 writes a v1 skeleton. Policies there are `act(messages, tools)`: messages carry
 `tool_calls` and role `tool` results; return a string to end the turn or

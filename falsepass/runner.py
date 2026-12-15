@@ -296,7 +296,7 @@ def hash_seed_rows(audit_dir: Path, n: int, seed: int, adapter: Adapter, example
     keys = sorted({key for key, _ in first})
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "scores.json"
-        command = [sys.executable, "-m", "falsepass.runner", str(audit_dir), "-n", str(n), "--seed", str(seed),
+        command = [sys.executable, "-P", "-m", "falsepass.runner", str(audit_dir), "-n", str(n), "--seed", str(seed),
                    "--rescore", ",".join(keys), "--rescore-out", str(out)]  # fmt: skip
         try:
             done = subprocess.run(command, env={**os.environ, "PYTHONHASHSEED": other}, capture_output=True, text=True,

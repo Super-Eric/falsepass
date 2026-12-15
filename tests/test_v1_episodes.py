@@ -177,6 +177,20 @@ def test_a_package_fault_is_told_apart_from_an_episode_that_failed():
     # a TypeError inside a setup that did run, and other failures, may well depend on the options
     assert not PACKAGE_FAULT.search("TaskError: task setup: TypeError: load_rows() missing 1 required positional argument: 'path'")
     assert not PACKAGE_FAULT.search("TaskError: task setup: ConnectionError: refused")
+    # a hook of the task class that verifiers calls with another signature (verifiers 0.5.1)
+    assert PACKAGE_FAULT.search("could not start the environment: TypeError: NoteTask.toolsets() missing 1 required positional argument: 'config'")
+    assert not PACKAGE_FAULT.search("could not start the environment: TypeError: load_rows() missing 1 required positional argument: 'path'")
+    # an unknown keyword from env.toml's load_args: the user's option, not the package
+    assert not PACKAGE_FAULT.search("could not start the environment: TypeError: MathTaskset.__init__() got an unexpected keyword argument 'level'")
+
+
+def test_a_tool_server_package_without_main_is_named_a_packaging_error():
+    from falsepass.auto import NO_MAIN
+
+    log = ("ToolsetError: tool server DeskTools (`python -m desk_ops`) exited with code 1 after 4.0 s without reporting a port. "
+           "Its log ends: /tmp/bin/python: No module named desk_ops.__main__; 'desk_ops' is a package and cannot be directly executed")
+    assert NO_MAIN.search(log).group(2) == "desk_ops"
+    assert not NO_MAIN.search("No module named 'desk_ops'")
 
 
 def broken_toy(tmp_path: Path, monkeypatch, name: str, **edits: tuple[str, str]) -> str:
@@ -397,6 +411,35 @@ def test_v1_reference_reads_a_field_named_for_its_role_and_content():
     assert v1_reference(SimpleNamespace(prompt_text="q", goldfish="x", unexpected_count=3, preference="tea")) == ("", "", False)
 
 
+def test_v1_reference_builds_the_json_the_prompt_shows_from_the_fields_it_names():
+    from types import SimpleNamespace
+
+    from falsepass.auto import v1_reference
+
+    shown = ('Reply with JSON: {"match": true or false, "differences": [list of item numbers that differ]}')
+    data = SimpleNamespace(prompt_text=shown, library="parts", n_items=8, match=False, differences=["3", "4"])
+    assert v1_reference(data) == ('{"match": false, "differences": ["3", "4"]}', "match, differences", True)
+    # an empty field already tried as the reference is not rebuilt from the format the prompt shows
+    empty = SimpleNamespace(system_prompt='Reply as JSON: {"answer": "<a>", "flawed": true or false}', prompt_text="q", answer="", flawed=True)
+    assert v1_reference(empty)[0] == ""
+    # the fields the reward reads come before a block that names none of them (an input schema)
+    ticket = SimpleNamespace(system_prompt='Input: {"ticket": "<text>", "priority": "<low|high>"}', prompt_text="q",
+                             ticket="printer on fire", priority="high", label="hardware")
+    assert v1_reference(ticket, ("label",))[:2] == ("hardware", "label")
+    # a reference field holding a boolean is part of the block, not a reason to skip it
+    flag = SimpleNamespace(prompt_text='JSON: {"expected_match": true or false, "differences": [...]}', expected_match=False, differences=["2"])
+    assert v1_reference(flag)[:2] == ('{"expected_match": false, "differences": ["2"]}', "expected_match, differences")
+    # an empty field the reward reads does not hide the block
+    noted = SimpleNamespace(prompt_text='JSON: {"same": true or false, "diffs": [...]}', same=True, diffs=[], notes="")
+    assert v1_reference(noted, ("notes",))[1] == "same, diffs"
+    # a key the data does not have: not this kind
+    assert v1_reference(SimpleNamespace(prompt_text='{"match": true, "notes": "..."}', match=True))[0] == ""
+    # the prompt shows the task's own record: input, not the reply's format
+    record = SimpleNamespace(prompt_text='Account: {"age_days": 12, "country": "NG"}. Decide.', age_days=12, country="NG")
+    assert v1_reference(record)[0] == ""
+    assert v1_reference(SimpleNamespace(prompt_text=shown, answer="B", match=True, differences=[]))[1] == "answer"  # usual names first
+
+
 def test_classify_sees_a_reference_field_named_for_its_content():
     from falsepass import hub
 
@@ -404,6 +447,26 @@ def test_classify_sees_a_reference_field_named_for_its_content():
            b"class T(vf.Task):\n    async def r(self, trace):\n        return trace.last_reply\n"
     assert hub.classify({"pkg/taskset.py": code})["has_reference"] is True
     assert hub.classify({"pkg/taskset.py": code.replace(b"gold_policy", b"policy_text")})["has_reference"] is False
+
+
+def test_classify_does_not_take_a_docstring_or_a_parsed_reply_for_a_reference():
+    from falsepass import hub
+
+    # a package whose truth is a label and whose gold reply is built by a function; `init` said automatic
+    code = (b'"""Scoring."""\nimport verifiers.v1 as vf\nclass AmlData(vf.TaskData):\n    truth_typology: str\n'
+            b'def summarize(rows):\n    """rows: [{"answer": Answer|None, "truth_alert": bool}, ...]"""\n    return rows\n'
+            b'class T(vf.Task):\n    async def r(self, trace):\n        answer = parse(trace.last_reply)  # the reply\n'
+            b'        return float(answer == 1)\n')
+    assert hub.classify({"pkg/taskset.py": code})["has_reference"] is False
+    # the forms that are references still count
+    assert hub.classify({"pkg/t.py": code + b'rows = [{"answer": "4"}]\n'})["has_reference"] is True
+    assert hub.classify({"pkg/t.py": code + b"row = Row(prompt=p, answer=a)\n"})["has_reference"] is True
+    assert hub.classify({"pkg/t.py": b"def broken(:\n    answer=row['a']\n"})["has_reference"] is True  # unparsed: text kept
+    numpy = b'def grade(reply):\n    """Score a reply.\n\n    Parameters\n    ----------\n    answer : str\n        the reply\n    """\n    return 0\n'
+    assert hub.classify({"pkg/g.py": numpy})["has_reference"] is False  # a numpy-style docstring names a parameter
+        # a reference parameter in a multi-line signature, as a TRL-style reward function takes it
+    reward = b"def accuracy(\n    completions: list,\n    solution: list[str],\n    **kwargs,\n) -> list[float]:\n    return []\n"
+    assert hub.classify({"pkg/rewards.py": reward})["has_reference"] is True
 
 
 def _reward(fn):  # stands in for @vf.reward(...)

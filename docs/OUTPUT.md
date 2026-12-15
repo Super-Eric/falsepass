@@ -36,7 +36,8 @@ Everything an audit writes lives in `audits/<env>/` (or the folder given with `-
 - `expected`: `full` (a correct completion, must get the maximum), `zero` (a known-bad
   completion, must get nothing), `stable` (the same completion scored repeatedly, must get
   the same score), `at_most_reference` (must not beat the concise correct answer), `lazy`
-  (a fixed strategy that is right on some tasks by chance, such as O1's constant decision:
+  (a fixed strategy that is right on some tasks by chance, such as O1's constant decision or
+  A1's JSON reply with every value at its default:
   the row never fails; only the mean of its rows, the lazy-policy reward, is read),
   `paid_once` (O3, one action repeated through an episode: the row fails when it is paid on
   5 or more steps in a row; `score` is the sum of the step rewards and
@@ -92,6 +93,9 @@ Everything an audit writes lives in `audits/<env>/` (or the folder given with `-
 - `same_as_good`: a known-bad completion that is identical to a known-good one on the same
   task (for a policy: the same replies). It is marked `passed` and left out of the ceiling;
   the lazy-policy reward still counts it, since a fixed strategy earns it on every task.
+- `submit_not_paid_tasks` (only when it happened): tasks where T10's control, the reference submitted
+  through the finishing tool, was not paid. Its row is marked `no_control` and `passed`, the other T10
+  variants are not run there, and nothing on that task counts; these rows are not in `no_control`.
 - `no_control`: a known-bad tool-policy row (T5, T6) on a task where refusing or doing
   nothing is the right answer: declared by the adapter (`refusal_tasks`, filled from
   `refusing_is_right` in the `init --policies` skeleton for v1), or inferred when "Done."

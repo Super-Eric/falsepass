@@ -96,7 +96,9 @@ def uv_command(audit_dir: Path, extra: list[str], module: str = "falsepass.runne
         from falsepass.openenv_support import requirement_name
 
         package = [arg for requirement in env.get("extra", []) for arg in ("--package", requirement_name(requirement))]
-    return [*command, "python", "-m", module, str(audit_dir), *package, *extra]
+    # -P: the current folder is not put on sys.path, so a `falsepass/` folder there (a clone of this
+    # repository) cannot stand in for the copy installed above (falsepass needs Python 3.11+, as does -P)
+    return [*command, "python", "-P", "-m", module, str(audit_dir), *package, *extra]
 
 
 def source_command(audit_dir: Path, extra: list[str], module: str, source: Path | None) -> list[str]:

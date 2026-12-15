@@ -1759,6 +1759,32 @@ def manifest_tasks_plain(text: str) -> list[Any]:
     return list(dict.fromkeys(i for i in found if isinstance(i, (str, int)) and str(i).strip()))
 
 
+def reset_failed(env: Any, exc: BaseException) -> str:
+    """The stop message for a first reset() that raised: the error, the line of the environment's own
+    code it came from (not Python's library, installed packages or falsepass), and, for a missing file,
+    that a Space often reads files its Docker image fetches or builds."""
+    import sysconfig
+    import traceback
+
+    library = [str(Path(p).resolve()) for p in {sysconfig.get_paths()["stdlib"], sysconfig.get_paths()["platstdlib"]}]
+    here = str(Path(__file__).resolve().parent)
+
+    def own(filename: str) -> bool:
+        if filename.startswith("<") or "site-packages" in filename:
+            return False
+        path = str(Path(filename).resolve())
+        return not path.startswith(here) and not any(path.startswith(lib) for lib in library)
+
+    frames = [f for f in traceback.extract_tb(exc.__traceback__) if own(f.filename)]
+    where = f" at {Path(frames[-1].filename).name}:{frames[-1].lineno} in {frames[-1].name}" if frames else ""
+    missing = isinstance(exc, FileNotFoundError) or "No such file" in str(exc)
+    return (f"{type(env).__name__}.reset() raised {type(exc).__name__}{where}: {str(exc)[:300]}. No task could be started, "
+            "so nothing was audited. "
+            + ("A Space often reads files its Docker image fetches or builds (a `RUN` line in its Dockerfile: a dataset "
+               "download, a generated file): do that step in the folder, then audit again. " if missing else "")
+            + "If reset() needs keywords to pick a task, list them in tasks.json next to env.toml.")
+
+
 def reset_hints(env: Any) -> list[str]:
     """reset() parameters beyond the standard ones: how this environment picks a task."""
     try:
@@ -1862,7 +1888,12 @@ async def _examples(scorer: OpenEnvScorer, max_rows: int, references: Any, tasks
     max_rows = min(max_rows, MAX_RESET_WALK)
     for position in range(max_rows * 4):
         kwargs = _accepted(env.reset, {"seed": position})
-        observation = await _call(env, "reset", **kwargs)
+        try:
+            observation = await _call(env, "reset", **kwargs)
+        except Exception as exc:
+            if position:
+                raise
+            raise RuntimeError(reset_failed(env, exc)) from exc
         prompt = observation_text(observation)
         if _normal(prompt) in seen:
             repeats += 1

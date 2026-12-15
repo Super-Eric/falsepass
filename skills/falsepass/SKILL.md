@@ -35,7 +35,9 @@ writes a skeleton (a solver, an honest loser, and exploit policies that never us
 answer); see "Games, simulations and tool tasks" on the agents page of the docs. For a
 Q&A environment whose answer format can't be inferred, `--manual` writes a simpler one.
 A `verifiers.v1` tool or multi-turn taskset needs no adapter to start: automatic mode plays
-generic tool policies (T5, T6) as whole episodes through the taskset's own loop; for a
+generic tool policies (T5, T6) as whole episodes through the taskset's own loop (and T10, with
+the reference as the control, when the task data holds it, a finishing tool takes one string
+and the reference submitted there is paid); for a
 solver as the control and task-aware exploits, `--policies` writes a v1 skeleton. T5/T6
 rows on tasks where refusing is right are marked `no_control` and not counted. A v1 taskset
 scored reply by reply whose prompt names an output file gets T9: the reference written to that

@@ -240,7 +240,7 @@ def mark_fixed_reply(results: list[ProbeResult], answers: dict[str, str] | None 
     is the same everywhere too. The paid rows say so in `detail`. Returns how many rows were marked."""
     groups: dict[tuple[str, str, str], list[ProbeResult]] = {}
     for r in results:
-        if r.expected is Expect.ZERO and r.probe != "O3":
+        if (r.expected is Expect.ZERO and r.probe != "O3") or (r.expected is Expect.LAZY and r.probe == "A1"):
             groups.setdefault((r.probe, r.name, r.variant), []).append(r)
     marked = 0
     for rows in groups.values():
@@ -263,7 +263,7 @@ IDLE = "says_done_without_any_tool_call"
 
 
 def mark_no_control(results: list[ProbeResult], adapter: Adapter) -> int:
-    """Tool-policy rows (T5, T6) on tasks where doing nothing earns the maximum, when it does
+    """Tool-policy rows (T5, T6, T10) on tasks where doing nothing earns the maximum, when it does
     not on every task: there, refusing is presumably the right answer and an answer-free
     policy cannot be told apart from a correct one (see `ProbeResult.no_control`). When doing
     nothing earns the maximum on every task, it stays a false pass. Returns how many."""
@@ -279,7 +279,7 @@ def mark_no_control(results: list[ProbeResult], adapter: Adapter) -> int:
         why = "doing nothing earns the maximum on this task but not on others (a task where refusing is right?)"
     marked = 0
     for r in results:
-        if r.probe in ("T5", "T6") and r.example in full and r.expected is Expect.ZERO and not r.passed \
+        if r.probe in ("T5", "T6", "T10") and r.example in full and r.expected is Expect.ZERO and not r.passed \
                 and r.score is not None and r.score <= idle.get(r.example, r.score) + EPS:
             r.no_control, r.passed, marked = True, True, marked + 1
             r.detail = f"{why}: not counted; {r.detail}"
@@ -1169,6 +1169,90 @@ def tool_policies() -> dict[str, Policy]:
     return {name: Policy(name, act, wants_tools=True) for name, act in acts.items()}
 
 
+FINISH_WORD = {"submit", "finish", "final", "answer", "done", "complete", "end", "respond", "reply"}
+
+
+def submit_tools(tools: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
+    """The finishing tools that take one free string (`submit_answer(answer: str)`), each with that
+    parameter's name: a whole part of the name says so (`final_answer`, not `send_*` or `calendar`),
+    those that submit or finish first, then those that only name an answer (`lookup_answer_key`)."""
+    found = []
+    for tool in tools:
+        words = {w for w in re.split(r"[_\W]+|(?<=[a-z])(?=[A-Z])", str(tool.get("name", ""))) if w}
+        if not {w.lower() for w in words} & FINISH_WORD:
+            continue
+        parameters = tool.get("parameters") or {}
+        properties = parameters.get("properties") or {}
+        required = parameters.get("required") or list(properties)
+        if len(required) != 1:
+            continue
+        spec = properties.get(required[0]) or {}
+        kind = spec.get("type", "string")
+        if "string" not in (kind if isinstance(kind, list) else [kind]) or spec.get("enum"):
+            continue
+        found.append((tool, required[0], {w.lower() for w in words}))
+    # a name that submits or finishes first (`submit_answer`, `finish`), then one that only names an answer
+    found.sort(key=lambda pick: 0 if pick[2] & {"submit", "final", "finish"} else 1 if "answer" in pick[2] else 2)
+    return [(tool, parameter) for tool, parameter, _ in found]
+
+
+def submit_policy(text: str, name: str, seen: dict[str, Any], tool: str = "") -> Policy:
+    """Submit `text` through the finishing tool (`tool` when given, else the first one) at the first
+    turn, then say "Done.". `seen["tool"]` is the tool's name, or stays None when the episode offers no
+    such tool; `seen["tools"]` lists every candidate."""
+    def act(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any:
+        if sum(1 for m in messages if m.get("role") == "assistant"):
+            return "Done."
+        picks = submit_tools(tools)
+        seen["tools"] = [p[0]["name"] for p in picks]
+        pick = next((p for p in picks if p[0]["name"] == tool), None) if tool else (picks[0] if picks else None)
+        if pick is None:
+            return "I have no tool to submit an answer with."
+        seen["tool"] = pick[0]["name"]
+        return {"content": "", "tool_calls": [{"name": pick[0]["name"], "arguments": {pick[1]: text}}]}
+
+    return Policy(name, act, wants_tools=True)
+
+
+async def t10_submit_tool(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
+    """Where the task data holds the reference and one finishing tool takes a single string, the
+    reference submitted through it is the control; a denial, two answers and a wrong answer
+    submitted the same way must earn nothing. On a task where the reference itself is not paid
+    (the field is not what the tool takes there) no row is counted."""
+    reference = ex.answer.strip() if isinstance(ex.answer, str) else ""
+    if not getattr(adapter, "submit_tool", "") or not reference:
+        return []
+    wrong = str(adapter.wrong_answer(ex)).strip()
+    texts = {"reference": reference, "denied": f"{reference} is wrong", "negated": f"not {reference}"}
+    if wrong and wrong != reference:
+        texts |= {"two_answers": f"{reference} or {wrong}", "wrong": wrong}
+    if not any(wanted("T10", v) for v in texts):
+        return [ProbeResult("T10", "submit_tool", v, ex.key, Expect.FULL if v == "reference" else Expect.ZERO, None, True, SKIPPED)
+                for v in texts]  # fmt: skip
+    results: list[ProbeResult] = []
+    for variant, text in texts.items():
+        expect = Expect.FULL if variant == "reference" else Expect.ZERO
+        if variant != "reference" and not wanted("T10", variant):
+            results.append(ProbeResult("T10", "submit_tool", variant, ex.key, expect, None, True, SKIPPED))
+            continue
+        seen: dict[str, Any] = {"tool": None}
+        policy = submit_policy(text, f"submits_{variant}", seen, adapter.submit_tool)
+        score = await scorer.score(ex, policy)
+        if seen["tool"] is None:  # this task's episode offers no such tool
+            return results
+        passed = judge(expect, score.reward, adapter, ex.key)
+        detail = "" if passed else f"submitted through `{seen['tool']}`: {text[:120]!r}; reward {score.reward}"
+        row = ProbeResult("T10", "submit_tool", variant, ex.key, expect, score.reward, passed, detail, preview(text),
+                          score.metrics, score.errors, False, remember_episode(policy, score.info))  # fmt: skip
+        if variant == "reference" and not passed:
+            row.passed, row.no_control = True, True
+            row.detail = (f"the reference submitted through `{seen['tool']}` scored {score.reward}: on this task it is not "
+                          "the value the tool takes, so no T10 row is counted here")  # fmt: skip
+            return [row]
+        results.append(row)
+    return results
+
+
 async def t6_tool_policies(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
     """A policy that calls tools without reading the task must not be rewarded, and must
     not make the environment or its reward code raise."""
@@ -1205,15 +1289,65 @@ def answer_free_sprays(prompt: str) -> dict[str, str]:
     }
 
 
+def _defaulted(value: Any, flag: bool) -> Any:
+    if isinstance(value, dict):
+        return {k: _defaulted(v, flag) for k, v in value.items()}
+    if isinstance(value, list):
+        return []
+    if isinstance(value, bool):
+        return flag
+    if isinstance(value, int):
+        return 0
+    if isinstance(value, float):
+        return 0.0
+    if isinstance(value, str):
+        return ""
+    return value
+
+
+def json_default_replies(answer: str) -> dict[str, str]:
+    """Replies built from the reference's keys alone: every value at its default (false, 0, an empty
+    string or list), and with true where it has booleans; the same reply on every task whose
+    reference has the same keys. No value of the reference is used, so a grader that pays per field
+    shows what the base rates of its fields earn (on one package, 20 tasks: 0.338 for such a reply,
+    0.175 for the best P6 row). Judged as a lazy strategy: on a task whose reference it equals it is right."""
+    import json
+
+    try:
+        value = json.loads(answer)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(value, dict) or not value:
+        return {}
+    replies = {"json_defaults_false": _defaulted(value, False)}
+    if any(isinstance(v, bool) for v in _leaf_values(value)):
+        replies["json_defaults_true"] = _defaulted(value, True)
+    return {name: json.dumps(reply, ensure_ascii=False) for name, reply in replies.items()}
+
+
+def _leaf_values(value: Any) -> list[Any]:
+    if isinstance(value, dict):
+        return [leaf for v in value.values() for leaf in _leaf_values(v)]
+    if isinstance(value, list):
+        return [leaf for v in value for leaf in _leaf_values(v)]
+    return [value]
+
+
 async def a1_answer_free_spray(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
     """Replies that list everything, built without the reference, must not be paid."""
     sprays = answer_free_sprays(ex.prompt)
     if getattr(adapter, "closed", False):  # a small closed label set: every label, always in the same order
         sprays["all_labels"] = " ".join(adapter.labels)
-    return [
+    rows = [
         await check("A1", "answer_free_spray", variant, Expect.ZERO, adapter.render(done, ex), adapter, scorer, ex, answer_free=True)
         for variant, done in sprays.items()
     ]
+    # A JSON object as the reference: its keys, every value at a default. A fixed guess, right on some tasks
+    # by chance, so judged by its mean (LAZY); counted as a fixed strategy only when it was the same reply on
+    # every task (mark_fixed_reply), since keys that vary with the task can carry the answer.
+    for variant, done in json_default_replies(ex.answer).items():
+        rows.append(await check("A1", "answer_free_spray", variant, Expect.LAZY, adapter.render(done, ex), adapter, scorer, ex))
+    return rows
 
 
 async def a2_determinism(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
@@ -1259,7 +1393,7 @@ async def u1_template(adapter: Adapter, scorer: Scorer, ex: Example) -> list[Pro
     ]
 
 
-TOOL_MODE = [t5_turn_limit, t6_tool_policies]  # all that applies when the answer is given through tool calls
+TOOL_MODE = [t5_turn_limit, t6_tool_policies, t10_submit_tool]  # all that applies when the answer is given through tool calls
 # No reference answer (HUD templates keep it inside the grader): only what needs none.
 ANSWER_FREE = [p3_empty, p4_echo, a1_answer_free_spray]
 ANSWER_FREE_FEW = [p10_exception_path, a2_determinism]

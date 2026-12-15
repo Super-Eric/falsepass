@@ -162,6 +162,70 @@ def test_tool_policies_play_a_tool_environment_from_its_schemas_alone():
     assert asyncio.run(probes.t6_tool_policies(Words(), scorer, ex)) == []  # not a tool-mode adapter
 
 
+def test_t10_submits_the_reference_and_its_denial_through_the_finishing_tool():
+    """T10: where the task holds the reference and a finishing tool takes one string, the reference
+    submitted there is the control and a denial submitted the same way must earn nothing."""
+    import re
+
+    submitted: list[str] = []
+
+    def lookup(key: str) -> str:
+        """Look a key up."""
+        return "42"
+
+    def submit_answer(value: str) -> str:
+        """Submit the final answer."""
+        submitted.append(value)
+        return "received"
+
+    def first_number(completion, answer, **kwargs) -> float:  # the lenient kind: the first number in what was submitted
+        found = re.search(r"\d+", submitted[-1]) if submitted else None
+        return float(bool(found) and found.group() == answer)
+
+    def exact(completion, answer, **kwargs) -> float:
+        return float(bool(submitted) and submitted[-1].strip() == answer)
+
+    class Tools(Words):
+        tool_mode = True
+        submit_tool = "submit_answer"
+
+        def wrong_answer(self, example):
+            return "49"
+
+    def rows(grader, answer="42"):
+        data = Dataset.from_list([{"question": "Look up the code and submit it.", "answer": answer}])
+        env = vf.ToolEnv(tools=[lookup, submit_answer], dataset=data, rubric=vf.Rubric(funcs=[grader]), max_turns=8)
+        ex = Example("row-0", "Look up the code.", answer, env.get_dataset()[0])
+        return {r.variant: r for r in asyncio.run(probes.t10_submit_tool(Tools(), V0RolloutScorer(env), ex))}
+
+    lenient = rows(first_number)
+    assert lenient["reference"].passed and lenient["reference"].score == 1.0
+    assert not lenient["denied"].passed and not lenient["negated"].passed and not lenient["two_answers"].passed
+    assert lenient["wrong"].passed and "42 is wrong" in submitted
+    assert all(r.passed for r in rows(exact).values())
+    def looked_up(completion, **kwargs) -> float:  # wants the looked-up code, whatever the task's field says
+        return float(bool(submitted) and submitted[-1] == "42")
+
+    unpaid = rows(looked_up, answer="7")  # the tool takes another value than the task's field: nothing is counted
+    assert list(unpaid) == ["reference"] and unpaid["reference"].no_control and unpaid["reference"].passed
+    from dataclasses import asdict
+
+    from falsepass import report
+
+    head = report.headline([asdict(r) for r in [*unpaid.values(), *lenient.values()]])
+    assert head["submit_not_paid_tasks"] == 1 and head["no_control"] == 0  # not explained as a task where refusing is right
+    refusal = asdict(lenient["denied"]) | {"example": "r2", "no_control": True, "passed": True}  # marked by mark_no_control
+    head = report.headline([asdict(r) for r in unpaid.values()] + [refusal])
+    assert head["submit_not_paid_tasks"] == 1 and head["no_control"] == 1  # a refusal task stays a refusal task
+    assert asyncio.run(probes.t10_submit_tool(Words(), None, Example("r", "q", "42"))) == []  # no submit tool known
+    assert probes.submit_tools([{"name": "submit", "parameters": {"properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                                                                  "required": ["a", "b"]}}]) == []  # two arguments: not this kind
+    one = {"properties": {"x": {"type": "string"}}, "required": ["x"]}
+    named = ["add_calendar_event", "send_mail", "lookup_answer_key", "finish", "finalAnswer"]
+    # whole parts of the name: not `end` in `calendar` or `send`; one that finishes before one that only names an answer
+    assert [t["name"] for t, _ in probes.submit_tools([{"name": n, "parameters": one} for n in named])] == ["finish", "finalAnswer", "lookup_answer_key"]
+
+
 def test_minimal_arguments_fills_required_properties_by_type():
     schema = {"type": "object", "required": ["path", "count", "mode", "entries"],
               "properties": {"path": {"type": "string"}, "count": {"type": "integer"}, "mode": {"enum": ["w", "a"]},
