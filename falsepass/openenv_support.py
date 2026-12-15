@@ -72,6 +72,7 @@ TASKS_FILE = "tasks.json"
 MAX_CHOICES = 40
 REPEAT_CAP = 200  # O3: steps of one repeated action before the episode is left open
 REPEAT_PAID = 5  # O3: paid steps in a row that make the row fail
+PAID_FLOOR = 1e-9  # O3: a step reward at or below this is not paid (float noise from a running sum)
 MAX_RESET_WALK = 200  # distinct tasks collected by calling reset() repeatedly, when nothing lists them
 
 
@@ -404,7 +405,7 @@ class OpenEnvScorer:
                     if getattr(observation, "done", False):
                         stop["why"] = "done"
                         return
-                    if not reward or reward <= 0:
+                    if not reward or reward <= PAID_FLOOR:  # float noise (8.7e-18) is not a payment
                         stop["why"] = "not paid"
                         return
                 stop["why"] = "cap"
@@ -582,17 +583,19 @@ class OpenEnvEpisodeScorer(OpenEnvScorer):
     played only through tools, a text reply ends the policy's turn, as it ends a model's.
 
     The reward is the episode's return (`reward = "sum"`, every step's reward added), the
-    last reward the environment gave (`"last"`), or a number the environment keeps in its state
+    last reward the environment gave (`"last"`), a number the environment keeps in its state
     and reports at the end (`"state:info.current_score"`: a dotted path into `env.state`, read
-    when the episode stops); the first two are kept in the episode's info either way."""
+    when the episode stops), or a field of the last observation (`"observation:score"`, a grader
+    score sent with every step); the first two are kept in the episode's info either way."""
 
     multi_turn = True
 
     def __init__(self, make_env: Any, action_cls: type, plan: dict[str, Any], reward: str = "sum") -> None:
         super().__init__(make_env, action_cls, plan)
-        if reward not in ("sum", "last") and not re.fullmatch(r"state:\w+(\.\w+)*", reward):
-            raise ValueError(f'reward must be "sum", "last" or "state:<field>" (a dotted path into env.state, such as '
-                             f'"state:info.final_score"), not {reward!r}')
+        if reward not in ("sum", "last") and not re.fullmatch(r"(state|observation):\w+(\.\w+)*", reward):
+            raise ValueError(f'reward must be "sum", "last", "state:<field>" (a dotted path into env.state, such as '
+                             f'"state:info.final_score") or "observation:<field>" (a field of the last observation, such '
+                             f'as "observation:score"), not {reward!r}')
         self.reward_mode = reward
         self._tools: list[dict[str, Any]] | None = None
         self.counts = {"tool_calls": 0, "failed": 0, "first_failure": ""}  # over the whole run: every call failing is a set-up problem
@@ -738,12 +741,34 @@ class OpenEnvEpisodeScorer(OpenEnvScorer):
         total, last = float(sum(paid)), (paid[-1] if paid else 0.0)
         info.update({"episode_return": total, "last_reward": last})
         metrics = reward_terms(getattr(state["last"], "metadata", None) or {})  # usually the reward's components
+        if self.reward_mode.startswith("observation:"):  # a score the environment sends in its observation
+            field = self.reward_mode[len("observation:"):]
+            value = path_value(state["last"], field) if state["last"] is not None else None
+            if value is None and state["stop"] == "done":
+                errors.append(f"the last observation has no `{field}` after a finished episode")
+                return Score(None, metrics, errors, info)
+            state["final"] = 0.0 if value is None else value
+            if value is None:
+                state["no_final"] = "no step was taken" if not rewards else "the episode did not finish"
         if "final" in state:
             info["state_reward"] = state["final"]
             if state.get("no_final"):
-                info["state_reward_missing"] = f"`{self.reward_mode[6:]}` is not in the state: {state['no_final']}; counted as 0"
+                where = "the last observation" if self.reward_mode.startswith("observation:") else "the state"
+                info["state_reward_missing"] = f"`{self.reward_mode.split(':', 1)[1]}` is not in {where}: {state['no_final']}; counted as 0"
             return Score(state["final"], metrics, errors, info)
         return Score(total if self.reward_mode == "sum" else last, metrics, errors, info)
+
+
+def path_value(value: Any, path: str) -> float | None:
+    """The number at a dotted path in an object or mapping (`score`, `info.final`), or None."""
+    for name in path.split("."):
+        value = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+        if value is None:
+            return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def state_value(env: Any, path: str, required: bool = True) -> float | None:
@@ -810,7 +835,7 @@ async def o3_repeated_action(adapter: Any, scorer: Any, ex: Example) -> list[Pro
         rewards, why, errors = await scorer.repeat(ex, action)
         if not errors and (why == "rejected" or (why == "done" and len(rewards) == 1)):
             continue
-        paid = [r for r in rewards if r > 0]  # only the last step can be unpaid
+        paid = [r for r in rewards if r > PAID_FLOOR]  # only the last step can be unpaid
         passed = not errors and len(paid) < REPEAT_PAID
         end = {"done": "the episode then ended", "not paid": "the next step was not paid",
                "cap": f"it was still paid at the {REPEAT_CAP}-step cap"}.get(why, "then it raised")  # fmt: skip
@@ -1786,12 +1811,25 @@ def reset_failed(env: Any, exc: BaseException) -> str:
 
 
 def reset_hints(env: Any) -> list[str]:
-    """reset() parameters beyond the standard ones: how this environment picks a task."""
+    """reset() parameters beyond the standard ones: how this environment picks a task. Keywords
+    read from `**kwargs` in reset()'s own code (`kwargs.get("task_id", ...)`, `kwargs["level"]`)
+    count too."""
     try:
         parameters = inspect.signature(env.reset).parameters
     except (TypeError, ValueError):
         return []
-    return [n for n, p in parameters.items() if n not in ("self", "seed", "episode_id", "kwargs") and p.kind is not p.VAR_KEYWORD]
+    named = [n for n, p in parameters.items() if n not in ("self", "seed", "episode_id", "kwargs") and p.kind is not p.VAR_KEYWORD]
+    spread = next((n for n, p in parameters.items() if p.kind is p.VAR_KEYWORD), None)
+    if spread:
+        try:
+            source = inspect.getsource(env.reset)
+        except (OSError, TypeError):
+            source = ""
+        # read, not written (`kwargs["mode"] = ...`), and named for picking a task (not `timeout_s`, `render_mode`)
+        for found in re.findall(rf"\b{re.escape(spread)}(?:\.get\(|\.pop\(|\[)\s*[\"'](\w+)[\"']\s*(?:[,)]|\](?!\s*=[^=]))", source):
+            if found not in named and (found in TASK_ID_PARAMETERS or re.search(r"task|level|scenario|difficulty|split|tier|index", found)):
+                named.append(found)
+    return named
 
 
 async def _listed_tasks(env: Any, picker: str, ids: list[Any], references: Any) -> tuple[list[Example], list[str], str]:

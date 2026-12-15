@@ -634,6 +634,15 @@ async def score(key, completion):
                     return 0.0
                 raise RuntimeError(f"the environment's state has no `{REWARD[6:]}` after a finished episode (nothing at `{name}`)")
         return float(value)
+    if REWARD.startswith("observation:"):  # a score the environment sends in its last observation
+        value = observation if rewards else None
+        for name in REWARD[12:].split("."):
+            value = None if value is None else value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+        if value is None:
+            if rewards and getattr(observation, "done", False):
+                raise RuntimeError(f"the last observation has no `{REWARD[12:]}` after a finished episode")
+            return 0.0
+        return float(value)
     paid = [r for r in rewards if r is not None]
     return float(sum(paid)) if REWARD == "sum" else (paid[-1] if paid else 0.0)
 '''

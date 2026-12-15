@@ -331,9 +331,9 @@ one is known. The solver may also read the live environment (`ENV()`, e.g.
 `ENV().state`); no other policy may.
 
 The reward is the episode's return (every step's reward added); set REWARD = "last" when
-the trainer reads only the final step's, or REWARD = "state:info.final_score" (a dotted path
+the trainer reads only the final step's, REWARD = "state:info.final_score" (a dotted path
 into ENV().state) when the environment reports the episode's score in its state and not as a
-step reward. The generic tool policies (T5, T6) run as well.
+step reward, or REWARD = "observation:score" for a score field of the last observation. The generic tool policies (T5, T6) run as well.
 Each episode is kept: `falsepass results <env> --completion <id>` shows it and `falsepass
 repro <env>` replays it.
 Run: falsepass audit <env>
@@ -347,7 +347,7 @@ from falsepass.openenv_support import open_episodes
 from falsepass.probes import check
 
 HERE = Path(__file__).resolve().parent
-REWARD = "sum"  # or "last", or "state:<field>" (a dotted path into the environment's state)
+REWARD = "sum"  # or "last", "state:<field>" (a dotted path into the environment's state), "observation:<field>"
 SCORER = None
 
 

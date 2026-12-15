@@ -41,6 +41,8 @@ class Stopwatch:
     @contextlib.contextmanager
     def phase(self, name: str):
         started = time.perf_counter()
+        if name in ("load", "prepare"):  # progress for job.log: these can take minutes (trial episodes, an install)
+            print(f"falsepass: {name}: started", file=sys.stderr, flush=True)
         try:
             yield
         finally:
@@ -364,6 +366,7 @@ def run(
             if hasattr(adapter, "prepare"):
                 loop.run_until_complete(adapter.prepare(scorer, examples))
             scorer, examples, scaled = scale.apply(adapter, scorer, examples, loop, jobs if parallel else 1)
+        probes.set_references([str(ex.answer or "") for ex in examples])  # A1's majority-guess reply is built from these
         if getattr(adapter, "tool_mode", False):  # episodes run at once where the scorer builds each afresh (v1 episodes)
             run_probes(probes.TOOL_MODE + list(getattr(adapter, "episode_probes", [])), examples, together=True)
         elif getattr(adapter, "answer_free", False):
@@ -400,6 +403,7 @@ def run(
         with watch.phase("rewardlint"):
             lint = None if no_reference else rewardlint_bridge.run(adapter, scorer, examples[0], loop, jobs if parallel else 1)
     finally:
+        probes.set_references([])
         with watch.phase("close"):
             loop.run_until_complete(scorer.close())
         loop.close()

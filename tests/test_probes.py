@@ -830,6 +830,30 @@ def test_a1_sends_the_json_keys_with_default_values_as_a_fixed_reply():
     assert all(r.answer_free for r in same_keys)  # one reply, the same on every task: counted towards the lazy-policy reward
 
 
+def test_a1_sends_the_majority_guess_for_a_json_reference():
+    import json
+
+    refs = ['{"p": 0.9, "kind": "fraud", "action": "escalate"}', '{"p": 0.1, "kind": "NONE", "action": "clear"}',
+            '{"p": 0.2, "kind": "NONE", "action": "clear"}', '{"p": 0.3, "kind": "NONE", "action": "escalate"}']
+    reply = json.loads(probes.json_most_common_reply(refs[0], refs))
+    assert reply == {"p": 0.25, "kind": "NONE", "action": "clear"}  # the median, then the most common values
+    assert probes.json_most_common_reply(refs[0], refs[:2]) == ""  # fewer than three alike: no guess
+    assert probes.json_most_common_reply("42", refs) == ""  # not a JSON object
+    shuffled = ['{"action": "escalate", "kind": "fraud", "p": 0.9}', *refs[1:]]  # one task lists its keys in another order
+    assert probes.json_most_common_reply(shuffled[0], shuffled) == probes.json_most_common_reply(refs[1], shuffled)
+    probes.set_references(refs)
+    try:
+        rows = asyncio.run(probes.a1_answer_free_spray(JsonToy(), FakeScorer(lambda text, answer: 0.5), Example("t", "q", refs[0])))
+        common = next(r for r in rows if r.variant == "json_most_common")
+        assert common.expected is probes.Expect.LAZY and common.score == 0.5
+        probes.ONLY = {"(none)"}  # reach's catalog pass: the variant must be listed to be asked for by name
+        catalog = asyncio.run(probes.a1_answer_free_spray(JsonToy(), FakeScorer(lambda text, answer: 0.5), Example("t", "q", refs[0])))
+        assert "json_most_common" in {r.variant for r in catalog}
+    finally:
+        probes.set_references([])
+        probes.ONLY = set()
+
+
 class Tagged(Toy):
     def render(self, answer, example):
         return f"<answer>{answer}</answer>"

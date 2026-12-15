@@ -71,7 +71,7 @@ running audit is found again by `falsepass_audit_status`.
 | `falsepass_audit_status` | `env`, `wait` | the same, for an audit already started: results, or `"running"` with the latest progress lines |
 | `falsepass_cancel` | `env` | stops the background job of `env` (audit, reach, repro or verify-fix); results stored earlier stay |
 | `falsepass_results` | `env` | the digest of the last finished run; while a job runs on that environment, also its progress under `job` (the progress alone when nothing has finished yet) |
-| `falsepass_completion` | `env`, `completion_id` | the full text of one completion; the digest shows only its start and end |
+| `falsepass_completion` | `env`, `completion_id` | the full text of one completion; the digest shows only its start and end (an episode over 60,000 characters keeps the policy's replies and the first and last 10 messages, each cut to 1,000 characters: `transcript_shortened`; if the replies alone are too long they are cut too: `shortened`) |
 | `falsepass_reach` | `env`, `probe` (e.g. `["P15/denied"]`) and/or `templates` (completions of your own, e.g. `["\\boxed{{answer} \\text{ is wrong}}"]`), `expect` (`zero` or `full`, for templates), `tasks` (0 = every task), `source` (count on a patched local copy), `wait` | per probe row, per template and for the reference (P1) as a control: tasks counted, how many failed, full-reward and error counts, the failing task keys, up to three failing completions, and for a template the text it became on the first task; runs in the background like an audit |
 | `falsepass_repro` | `env`, `probe` (e.g. `["P5"]`); `run` (true: also run it twice), `script` (run an existing script instead), `source` (run against a patched local copy), `wait` | where the stand-alone repro script was written; with `run`, whether the two runs were identical, where the first is stored, and how many cases still fail (in the background like an audit) |
 | `falsepass_verify_fix` | `env`, `source` (a patched package, or a patched copy of the audit's `src/`), `known_good` (-1 off, 0 every task, N a sample), `wait` | `report`: the repro lines the patch changes and, with `known_good`, the tasks whose correct answer it stops paying; in the background like an audit |
@@ -514,7 +514,9 @@ What to check in the results and how to steer the run:
   `REWARD = "state:info.final_score"` (a dotted path into the environment's `state`) reads a
   score the environment reports there at the end and not as a step reward (an episode that
   took no step or did not finish counts as 0 when the number is not there; a finished one
-  without it is an error). T5 and T6 run
+  without it is an error), and `REWARD = "observation:score"` reads a field of the last
+  observation the same way (a grader score sent with every step, where the step reward is
+  P&L or shaping). T5 and T6 run
   as well. `repro` replays each stored episode through `reset()` and `step()` with openenv
   alone, and `verify-fix --source` replays it on a patched copy. Hand-written servers without
   an `Environment` subclass stop with a message: name the class with
@@ -602,8 +604,12 @@ The output is a list of leads. Before an agent reports anything:
 5. Measure how many of the environment's own tasks it affects. The audit samples 25
    tasks by default; `falsepass reach <env> --probe P15/denied` (MCP `falsepass_reach`)
    scores that one row, and the reference as a control, on every task (`--tasks N` for a
-   sample) and writes the counts and failing task keys to `audits/<env>/reach/`. It covers
-   the per-example probes (P1–P9, P13–P19, A1, X1) and T9. A count is for the completion the
+   sample) and writes the counts and failing task keys to `audits/<env>/reach/` (a second
+   run of the same rows replaces the file: copy it first to compare two runs). It covers
+   the per-example probes (P1–P9, P13–P19, A1, X1), T9, the tool-mode rows T5, T6 and T10
+   (whose control is its own `reference` row), and OpenEnv's O1–O3 (A1's `json_most_common` is
+   built from the tasks reach counts, so it can differ from the audit's reply: `first_completion`
+   shows it). A count is for the completion the
    probe wrote, including the wrong value falsepass picked and where it put it (on
    open-ended tasks, the one next to the reference in P5, P15 and S3 is the reference with
    its numbers moved or its names swapped, not the stand-in passage P6 uses): P15 has

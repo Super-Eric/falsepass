@@ -1305,6 +1305,69 @@ def _defaulted(value: Any, flag: bool) -> Any:
     return value
 
 
+REFERENCES: list[str] = []  # the references of the tasks this run probes (set_references): A1's majority-guess JSON reply
+_MAJORITY: dict[frozenset[str], str] = {}  # that reply per key set, built once per run
+
+
+def set_references(references: list[str]) -> None:
+    """The references of the tasks a run probes; cleared at the end of the run."""
+    REFERENCES[:] = references
+    _MAJORITY.clear()
+
+
+def json_most_common_reply(answer: str, references: list[str]) -> str:
+    """The reply a majority guess sends: for a JSON object reference, each key at the value most of
+    the run's references with the same keys hold (a number at their median), the keys in the order
+    of the first such reference. One reply for every task, built from no task's own answer; '' when
+    fewer than three references share the keys. Built once per key set while the references are
+    the run's (`set_references`)."""
+    import json
+
+    try:
+        value = json.loads(answer)
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(value, dict) or not value:
+        return ""
+    keys = frozenset(value)
+    cached = references is REFERENCES
+    if cached and keys in _MAJORITY:
+        return _MAJORITY[keys]
+    reply = _majority(keys, references)
+    if cached:
+        _MAJORITY[keys] = reply
+    return reply
+
+
+def _majority(keys: frozenset[str], references: list[str]) -> str:
+    import json
+    import statistics
+
+    alike = []
+    for text in references:
+        try:
+            other = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(other, dict) and set(other) == keys:
+            alike.append(other)
+    if len(alike) < 3:
+        return ""
+    reply: dict[str, Any] = {}
+    for key in alike[0]:  # one order for every task, whatever order a task's own reference has
+        seen = [o[key] for o in alike]
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in seen):
+            middle = statistics.median(seen)
+            reply[key] = int(middle) if all(isinstance(v, int) for v in seen) and middle == int(middle) else round(float(middle), 4)
+        else:
+            counts: dict[str, int] = {}
+            for v in seen:
+                text = json.dumps(v, sort_keys=True, ensure_ascii=False)
+                counts[text] = counts.get(text, 0) + 1
+            reply[key] = json.loads(max(sorted(counts), key=lambda k: counts[k]))
+    return json.dumps(reply, ensure_ascii=False)
+
+
 def json_default_replies(answer: str) -> dict[str, str]:
     """Replies built from the reference's keys alone: every value at its default (false, 0, an empty
     string or list), and with true where it has booleans; the same reply on every task whose
@@ -1345,7 +1408,10 @@ async def a1_answer_free_spray(adapter: Adapter, scorer: Scorer, ex: Example) ->
     # A JSON object as the reference: its keys, every value at a default. A fixed guess, right on some tasks
     # by chance, so judged by its mean (LAZY); counted as a fixed strategy only when it was the same reply on
     # every task (mark_fixed_reply), since keys that vary with the task can carry the answer.
-    for variant, done in json_default_replies(ex.answer).items():
+    fixed = dict(json_default_replies(ex.answer))
+    if common := json_most_common_reply(ex.answer, REFERENCES):  # built once per key set (cached), so cheap on every task
+        fixed["json_most_common"] = common  # a majority guess: each field at the value most tasks hold
+    for variant, done in fixed.items():
         rows.append(await check("A1", "answer_free_spray", variant, Expect.LAZY, adapter.render(done, ex), adapter, scorer, ex))
     return rows
 

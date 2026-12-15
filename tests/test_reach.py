@@ -103,7 +103,7 @@ def test_known_good_counts_every_correct_answer_row_and_a_patch_that_refuses_one
     patched["rows"][0].update(failed=1, failed_tasks=["ex-3"])
     text = verify.describe_known_good(release, patched)
     assert "0 -> 1 of 6  now refused on ex-3" in text and "refuses correct answers the release pays, in 1 row(s)" in text
-    assert "stops paying no correct answer" in verify.describe_known_good(release, release)
+    assert "stops paying none of the" in (text := verify.describe_known_good(release, release)) and "was not checked" in text
 
 
 def test_templates_are_filled_per_task_and_counted(tmp_path: Path):

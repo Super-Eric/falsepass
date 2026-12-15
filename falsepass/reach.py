@@ -111,6 +111,7 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
             scorer, examples, scaled = scale.apply(adapter, scorer, examples, loop,
                                                    jobs if jobs > 1 and concurrent_ok(adapter, scorer) else 1)
         probe_list = _probe_list(adapter) + ([probes.u1_template] if templates else [])
+        probes.set_references([str(ex.answer or "") for ex in examples])  # after prepare, as the audit: A1's majority guess
         probes.TEMPLATES, probes.TEMPLATE_EXPECT = templates, Expect(expect)
         # What can be asked for: run the probes on one task with nothing scored.
         probes.ONLY = {"(none)"}
@@ -131,6 +132,7 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
             results = score_examples(adapter, scorer, loop, probe_list, examples, jobs if parallel else 1, "reach")
     finally:
         probes.ONLY, probes.TEMPLATES, probes.TEMPLATE_EXPECT = set(), [], Expect.ZERO
+        probes.set_references([])
         with watch.phase("close"):
             loop.run_until_complete(probes.close_output_file_scorer())
             loop.run_until_complete(scorer.close())
@@ -160,7 +162,8 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
             written = {"template": templates[int(variant[1:]) - 1],
                        "first_completion": probes.STORE.get(group[0].completion_id, group[0].completion)}  # fmt: skip
         counted.append({
-            "probe": probe, "name": name, "variant": variant, **written, "control": probe in control and probe not in wanted and f"{probe}/{variant}" not in wanted,
+            "probe": probe, "name": name, "variant": variant, **written, "control": (probe in control and probe not in wanted and f"{probe}/{variant}" not in wanted)
+            or (probe == "T10" and variant == "reference"),  # T10's control is its own reference row
             "expected": group[0].expected.value, "tasks": len(group),
             "not_applicable": len(examples) - len(group),  # tasks where this probe writes no such completion
             "failed": len(failing),  # expected 0: paid more than the tolerance; expected full: paid less

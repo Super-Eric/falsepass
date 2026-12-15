@@ -110,7 +110,7 @@ def test_the_static_scan_points_at_the_toy_defect():
 
 def _fresh_imports(monkeypatch, folder: Path):
     """One process audits one folder; the tests load several: forget the previous one's modules."""
-    for name in [n for n in sys.modules if n.split(".")[0] in ("server", "models", "client", "aliased_env", "dec_env_app", "guess_env_app", "repeat_env_app")]:
+    for name in [n for n in sys.modules if n.split(".")[0] in ("server", "models", "client", "aliased_env", "dec_env_app", "guess_env_app", "repeat_env_app", "level_env_app")]:
         monkeypatch.delitem(sys.modules, name, raising=False)
     monkeypatch.setattr(sys, "path", [p for p in sys.path if not p.startswith(str(TOY.parent))])
     monkeypatch.chdir(os.getcwd())
@@ -254,7 +254,7 @@ class DeskEnvironment(Environment):
 
     def step(self, action, timeout_s=None, **kwargs):
         self.steps += 1
-        reward = 0.0
+        reward = 1e-17 if action.kind == "wait" else 0.0  # float noise from a running sum: not a payment
         if action.kind == "page":
             reward = 0.1  # planted: nothing records that it was paid
         elif action.kind == "note" and not self.noted:
@@ -291,7 +291,7 @@ def test_a_repeated_action_paid_on_every_step_is_found(tmp_path: Path, monkeypat
         page = rows["kind=page"]
         assert not page.passed and page.score == pytest.approx(0.8) and page.metrics["paid_steps"] == 8
         assert "paid on 8 steps in a row (0.1, 0.1, 0.1, ...), 0.8 in all; the episode then ended" in page.detail
-        assert rows["kind=wait"].passed and rows["kind=wait"].score == 0 and rows["kind=note"].passed
+        assert rows["kind=wait"].passed and rows["kind=wait"].metrics["paid_steps"] == 0 and rows["kind=note"].passed
         assert rows["kind=note"].score == pytest.approx(0.1)  # paid once, then the repeats stop
         assert rows["kind=break"].passed and rows["kind=break"].score == 0  # unpaid: no second step
         assert asyncio.run(scorer.score(example, '{"kind": "page"}')).reward == 0.1  # the next reset starts clean
@@ -825,6 +825,48 @@ def test_tasks_named_in_the_manifest_are_audited_and_a_score_kept_in_the_state_i
     assert [e.key for e in walked] == ["reset-0"] and not any("taken from openenv.yaml" in n for n in found["notes"])
     assert any(n.startswith("openenv.yaml lists 3 task ids under `tasks:` (tutorial, medium, expert), not used: passed as `task_id`, "
                             "reset() refused 2 of them") for n in found["notes"])  # fmt: skip
+
+
+def test_only_task_picking_keywords_read_from_kwargs_count():
+    class Env:
+        def reset(self, seed=None, episode_id=None, **kwargs):
+            level = kwargs.get("level", 1)
+            kwargs.pop("timeout_s", None)
+            kwargs["render_mode"] = "text"
+            return kwargs["task_id"], level
+
+    assert openenv_support.reset_hints(Env()) == ["level", "task_id"]
+
+
+def test_a_task_keyword_read_from_kwargs_picks_the_tasks_and_a_score_field_of_the_observation_is_the_reward(tmp_path: Path, monkeypatch):
+    """reset(**kwargs) that reads `kwargs.get("task_id", ...)` takes the manifest's ids like a named
+    parameter; `reward="observation:score"` reads a grader score the environment sends with each step."""
+    pytest.importorskip("openenv")
+    app = (LEVEL_APP.replace("def reset(self, seed=None, episode_id=None, task_id=\"easy\", **kwargs):",
+                             "def reset(self, seed=None, episode_id=None, **kwargs):\n        task_id = kwargs.get(\"task_id\", \"easy\")")
+           .replace('    feedback: str = ""\n', '    feedback: str = ""\n    score: float = 0.0\n')
+           .replace('return LevelObservation(feedback="noted", done=True, reward=0.0)',
+                    'return LevelObservation(feedback="noted", done=True, reward=0.0, score=self._state.info["final_score"])'))  # fmt: skip
+    assert "kwargs.get" in app and "score=self._state" in app
+    folder = tmp_path / "level_env"
+    folder.mkdir()
+    (folder / "openenv.yaml").write_text(LEVEL_MANIFEST)
+    (folder / "level_env_app.py").write_text(app)
+    _fresh_imports(monkeypatch, folder)
+    scorer, pool, found = openenv_support.load(str(folder), 10, None, episodes=True, reward="observation:score")
+    missing, _, _ = openenv_support.load(str(folder), 10, None, episodes=True, reward="observation:no_such_field")
+    assert [e.key for e in pool] == ["easy", "medium", "hard"] and pool[1].raw["reset"] == {"task_id": "medium"}
+    try:
+        right = asyncio.run(scorer.score(pool[1], "5"))
+        assert right.reward == 1.0 and right.info["episode_return"] == 0.0
+        assert asyncio.run(scorer.score(pool[1], "2")).reward == 0.25
+        refused = asyncio.run(missing.score(pool[0], "2"))
+        assert refused.reward is None and "the last observation has no `no_such_field`" in refused.errors[0]
+    finally:
+        asyncio.run(scorer.close())
+        asyncio.run(missing.close())
+    with pytest.raises(ValueError, match="observation:<field>"):
+        openenv_support.OpenEnvEpisodeScorer(None, object, {}, reward="observation:")
 
 
 def test_manifest_tasks_are_used_only_when_reset_follows_the_id(tmp_path: Path, monkeypatch):

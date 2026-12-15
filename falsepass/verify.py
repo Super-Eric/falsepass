@@ -247,9 +247,10 @@ def twice(audit_dir: Path, script: str, source: Path | None = None) -> dict:
                 return value > 1e-9 if expected == "0" else value < top - 1e-9
 
             raised = sum(1 for o, _ in cases if o.startswith("raised"))
-            result.update(cases=len(cases), reproduced=sum(wrong(o, e) for o, e in cases), raised=raised,
-                          cases_note="the script holds the first failing rows of each probe variant, not every task; "
-                                     "`falsepass reach <env> <probe>` counts a form on the whole dataset")
+            result.update(cases=len(cases), reproduced=sum(wrong(o, e) for o, e in cases), raised=raised)
+            if Path(script).name == "repro_auto.py":  # the script `falsepass repro` wrote, not one written by hand
+                result["cases_note"] = ("the script holds the first failing rows of each probe variant, not every task; "
+                                        "`falsepass reach <env> <probe>` counts a form on the whole dataset")
             if raised == len(cases):
                 first_raise = next(line for line in lines if CASE_LINE.match(line) and line.strip().startswith("raised"))
                 result["inconclusive"] = (f"every case raised, so nothing was reproduced (first: {first_raise.strip()[:300]}): "
@@ -272,7 +273,9 @@ def describe_known_good(release: dict, patched: dict) -> str:
         mark = "  now refused on " + ", ".join(lost[:10]) + (f" and {len(lost) - 10} more" if len(lost) > 10 else "") if lost else ""
         mark += f"  (now paid on {len(gained)} it refused before)" if gained else ""
         rows.append(f"  {r['probe']} {r['name']}/{r['variant']}: not paid in full on {old['failed'] if old else '?'} -> {r['failed']} of {r['tasks']}{mark}")
-    rows.append("the patch stops paying no correct answer that the release pays" if not worse
+    forms = ", ".join(f"{r['probe']} {r['variant']}" for r in patched["rows"])
+    rows.append(f"the patch stops paying none of the {len(patched['rows'])} correct form(s) checked ({forms}); a correct "
+                "form not in this list was not checked" if not worse
                 else f"the patch refuses correct answers the release pays, in {worse} row(s): read them before sending it")
     return "\n".join(rows)
 

@@ -83,7 +83,7 @@ def test_audit_runs_in_the_background_and_status_returns_the_results(tmp_path):
     assert " or " in row["first_completion"] and "{" not in row["first_completion"]
     assert empty["is_error"] and "nothing to count" in empty["text"]
     assert checked["status"] == "finished", checked
-    assert "no line changed" in checked["report"] and "stops paying no correct answer" in checked["report"]
+    assert "no line changed" in checked["report"] and "stops paying none of the" in checked["report"]
     assert twice["status"] == "finished" and twice["identical"] is True, twice
     assert twice["cases"] >= 1 and twice["reproduced"] == twice["cases"]
     stored = (tmp_path / "audits" / "falsepass-toy-env" / "repro_auto.output.txt").read_text().splitlines()
