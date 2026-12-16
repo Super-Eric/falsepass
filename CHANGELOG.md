@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A stored repro output (`repro --run`, `verify-fix`) has a third header line saying what ran: the falsepass build, the audited bytes (the wheel's sha256, or the git commit of a Space or source folder, or the patched folder with `--source`) and the versions the repro's own virtualenv resolved for the environment package and its direct requirements (`# falsepass 0.22.0; wheel sha256 d100cd4c...; installed: pkg==0.1.0 verifiers==0.5.1`). The install flags pinned the package but not what came with it. Reading the versions is one more start of the same virtualenv; the body is compared as before. `repro-run.json` and `--json` carry it as `provenance`.
+- `falsepass draft` (MCP `falsepass_draft`) no longer overwrites a `REPORT.draft.md` it did not write: when one is there without its header, the draft goes to `REPORT.draft.generated.md` and the message says the other file was kept.
+
 ## 0.22.0 — 2026-12-15
 
 - T10, a control for tool tasks: where a tool task's data holds the reference (v1: `answer`, `gold`, `expected_*`, ...; a v0 `ToolEnv`: `answer`) and a finishing tool takes a single string (`submit_answer(answer: str)`; a whole part of its name says so, one that submits or finishes before one that only names an answer), the reference submitted through that tool is tried on up to three tasks first, and through up to two other such tools when it is not paid; when it earns full reward on at least one, the run has a control instead of "no control", and T10 submits the reference, a denial (`<ref> is wrong`, `not <ref>`), two answers and a wrong answer through the same tool. On one package the summary had said "no control" and every row was 0; it now shows the control full on 8 of 8 tasks and each denial paid on 7 of 8. On a task where the reference itself is not paid (for example, the field holds a code where the tool takes a name) no T10 row is counted; the headline counts such tasks as `submit_not_paid_tasks`.

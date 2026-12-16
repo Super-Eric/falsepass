@@ -199,6 +199,63 @@ def baseline(audit_dir: Path, script: str) -> tuple[Path, str, int]:
     return output, done.stderr[-2000:], done.returncode
 
 
+# Run in the repro's own virtualenv: the environment package (or every distribution the
+# script's install names) with its resolved version, then those packages' direct requirements.
+_VERSIONS = r"""
+import importlib.metadata as m, re, sys
+names = [n for n in sys.argv[1:] if n]
+seen, out = set(), []
+def add(name):
+    key = re.sub(r"[-_.]+", "-", name).lower()
+    if key in seen:
+        return None
+    seen.add(key)
+    try:
+        dist = m.distribution(name)
+    except m.PackageNotFoundError:
+        return None
+    out.append(f"{dist.metadata['Name']}=={dist.version}")
+    return dist
+for name in names:
+    dist = add(name)
+    for req in (dist.requires or []) if dist else []:
+        if "extra ==" not in req:
+            add(re.match(r"[A-Za-z0-9._-]+", req).group(0))
+print(" ".join(out))
+"""
+
+
+def what_ran(audit_dir: Path, command: list[str], source: Path | None) -> str:
+    """One header line for a stored repro output: the falsepass build, the audited bytes (wheel
+    hash or the folder's git commit) and the versions the repro's virtualenv resolved for the
+    environment and its direct requirements. Install flags pin the environment; this line
+    pins what came with it. '' when nothing could be read; never stops a repro."""
+    from falsepass import build_version
+    from falsepass.runner import source_commit
+
+    env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
+    parts = [f"falsepass {build_version()}"]
+    if source is not None:
+        parts.append(f"environment from {source}" + (f" @ {c}" if (c := source_commit(str(source))) else ""))
+    elif env.get("wheel_sha256"):
+        parts.append(f"wheel sha256 {env['wheel_sha256'][:16]}...")
+    elif folder := env.get("source") or env.get("task"):
+        if commit := source_commit(str(folder)):
+            parts.append(f"source @ {commit}")
+    script = command[-1] if command and command[-1].endswith(".py") else None
+    if script and "python" in command:
+        at = len(command) - 1 - command[::-1].index("python")
+        names = [env.get("package", ""), "verifiers", "openenv-core", "openenv", "trl", "inspect-ai", "hud-python"]
+        try:
+            done = subprocess.run([*command[:at + 1], "-c", _VERSIONS, *names], capture_output=True, text=True,
+                                  timeout=600, check=False)  # fmt: skip
+            if done.returncode == 0 and done.stdout.strip():
+                parts.append("installed: " + done.stdout.strip().splitlines()[-1])
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return "; ".join(parts)
+
+
 def twice(audit_dir: Path, script: str, source: Path | None = None) -> dict:
     """Run the script twice, each time in a fresh `uv run --isolated` virtualenv, compare
     stdout and store the first run under a header that says whether the second was identical
@@ -225,9 +282,13 @@ def twice(audit_dir: Path, script: str, source: Path | None = None) -> dict:
     else:
         same = first.stdout == second.stdout and second.returncode == 0
         digest = hashlib.sha256(first.stdout.encode()).hexdigest()[:12]
+        provenance = what_ran(audit_dir, command, source)
         output.write_text(f"# {shlex.join(command)}\n# run twice on {date.today().isoformat()}, each in a fresh "
                           f"`uv run --isolated` virtualenv (stderr dropped); second run identical: {'yes' if same else 'NO'} "
-                          f"({len(first.stdout.encode())} bytes, sha256 {digest}...)\n" + first.stdout)  # fmt: skip
+                          f"({len(first.stdout.encode())} bytes, sha256 {digest}...)\n"
+                          + (f"# {provenance}\n" if provenance else "") + first.stdout)  # fmt: skip
+        if provenance:
+            result["provenance"] = provenance
         lines = first.stdout.splitlines()
         result.update(identical=same, output=str(output), lines=len(lines),
                       differences=[f"{c.before!r} -> {c.after!r}" for c in changes(lines, second.stdout.splitlines())][:20])  # fmt: skip

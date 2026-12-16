@@ -1061,7 +1061,9 @@ def main(argv: list[str] | None = None) -> int:
                        *install_args(env), "python", str(Path(path).resolve())]
             print(f"wrote {path} — run it twice from a clean virtualenv and compare stdout (or use --run):\n  {shlex.join(command)}")
         else:
-            print(f"wrote {draft.draft(audit_dir)} — candidates only, review before reporting")
+            path = draft.draft(audit_dir)
+            kept = " (REPORT.draft.md was not written by this command and is kept)" if path.name != "REPORT.draft.md" else ""
+            print(f"wrote {path} — candidates only, review before reporting{kept}")
         return 0
 
     if args.command == "results":

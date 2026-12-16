@@ -349,6 +349,33 @@ def test_a_repro_where_every_case_raised_is_not_a_clean_result(tmp_path, monkeyp
     assert not (tmp_path / "repro_auto.output.txt").exists()  # the unpatched baseline is left alone
 
 
+def test_a_stored_repro_output_says_what_ran(tmp_path, monkeypatch):
+    import subprocess
+
+    from falsepass import verify
+
+    (tmp_path / "env.toml").write_text('[env]\nid = "o/x"\npackage = "x"\nversion = "0.1.0"\nmodule = "x"\nverifiers = "0.5.1"\n'
+                                       'wheel_sha256 = "abcdef0123456789abcdef"\n')  # fmt: skip
+    (tmp_path / "repro.py").write_text("")
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        out = "x==0.1.0 verifiers==0.5.1 datasets==4.0.0\n" if "-c" in command else " 1.000000  expected 0     P1 a on t-1\n"
+        return subprocess.CompletedProcess(command, 0, out, "")
+
+    monkeypatch.setattr(verify.subprocess, "run", run)
+    result = verify.twice(tmp_path, "repro.py")
+    header = (tmp_path / "repro.output.txt").read_text().splitlines()
+    assert header[0].startswith("# uv run") and header[1].startswith("# run twice")
+    assert header[2].startswith("# falsepass ") and "wheel sha256 abcdef0123456789..." in header[2]
+    assert header[2].endswith("installed: x==0.1.0 verifiers==0.5.1 datasets==4.0.0") and result["provenance"]
+    assert header[3] == " 1.000000  expected 0     P1 a on t-1" and result["reproduced"] == 1
+    versions = calls[-1]
+    assert versions[versions.index("-c") - 1] == "python" and "x" in versions and str(tmp_path / "repro.py") not in versions
+    assert verify.stored_command(tmp_path / "repro.output.txt") == calls[0]
+
+
 def test_episodes_left_open_after_one_reply_are_said():
     rows = [_x_row("P3", "zero", 0.0, True)]
     meta = {"environment": "t", "max_reward": 1.0, "one_step": {"replies": 10, "not_done": 9}}

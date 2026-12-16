@@ -640,13 +640,16 @@ def build():
 
     @tool
     def falsepass_draft(env: Env, workdir: Workdir = ".") -> Any:
-        """Write audits/<env>/REPORT.draft.md from the last run: each failing probe group as a
+        """Write audits/<env>/REPORT.draft.md from the last run (REPORT.draft.generated.md when a
+        REPORT.draft.md not written by this tool is already there): each failing probe group as a
         candidate finding with the confirmed static hints attached, and the places marked
         where a person has to judge (defect or design choice, severity). Returns the file
         path and its text. A draft is not a report: confirm each candidate with
         falsepass_repro and the reward code first."""
         _ok(_run(["draft", env], workdir, timeout=300))
-        path = _audit_dir(workdir, env) / "REPORT.draft.md"
+        from falsepass.draft import draft_path
+
+        path = draft_path(_audit_dir(workdir, env))  # a hand-written REPORT.draft.md is kept
         return {"file": str(path), "text": path.read_text()}
 
     @tool

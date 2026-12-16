@@ -12,8 +12,8 @@ Everything an audit writes lives in `audits/<env>/` (or the folder given with `-
 | `job.json`, `job.log` | an audit or reach job started from the MCP server: its `command`, state (`running`, `finished`, `failed`), pid, start time, and its console output | `falsepass mcp` |
 | `reach/<probe>.json`, `reach/latest.json` | per-row counts over many tasks (below) | `falsepass reach` |
 | `repro_auto.py` | stand-alone script that re-scores the failing completions; under a reference-relative scale each line shows the scaled score and, in parentheses, the raw reward with the task's floor and reference | `falsepass repro` |
-| `repro_auto.output.txt`, `repro-run.json` | the first of two runs of a repro script, headed by its command and whether the second was identical; the comparison as JSON (below) | `falsepass repro --run` |
-| `REPORT.draft.md` | candidate findings to review | `falsepass draft` |
+| `repro_auto.output.txt`, `repro-run.json` | the first of two runs of a repro script, headed by its command, whether the second was identical and what ran (falsepass build, audited bytes, resolved versions); the comparison as JSON (below) | `falsepass repro --run` |
+| `REPORT.draft.md` | candidate findings to review (`REPORT.draft.generated.md` when a `REPORT.draft.md` not written by the tool is there) | `falsepass draft` |
 
 ## probe-results.json
 
@@ -198,8 +198,13 @@ Written by `falsepass repro <env> --run` (and returned by MCP `falsepass_repro` 
 ```json
 {"script": "repro_auto.py", "command": "uv run -q --isolated …", "exit_codes": [0, 0],
  "identical": true, "output": "/abs/path/audits/env/repro_auto.output.txt", "lines": 12,
- "differences": [], "cases": 12, "reproduced": 12}
+ "differences": [], "cases": 12, "reproduced": 12,
+ "provenance": "falsepass 0.22.0; wheel sha256 d100cd4c3e91227b...; installed: pkg==0.1.0 verifiers==0.5.1"}
 ```
+
+`provenance` is also the stored output's third header line: the falsepass build, the audited
+bytes (wheel hash, or a source folder's git commit) and the versions the repro's virtualenv
+resolved for the environment package and its direct requirements.
 
 With `--source` (MCP `source`) the result carries `source` and the output is stored as
 `<script>.source.output.txt`, apart from the unpatched baseline. When every case raised, the

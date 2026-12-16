@@ -107,6 +107,15 @@ def test_draft_lists_candidates_with_hints_and_marks_judgement_calls(audit_dir):
     assert "| P1 ground_truth | 1 |" in text and text.count("### C") == 3
 
 
+def test_draft_never_overwrites_a_draft_it_did_not_write(audit_dir):
+    first = draft.draft(audit_dir)
+    assert first.name == "REPORT.draft.md" and draft.draft(audit_dir) == first  # its own draft is refreshed
+    first.write_text("# My notes\n\nhand-written\n")
+    second = draft.draft(audit_dir)
+    assert second.name == "REPORT.draft.generated.md" and "Not reviewed" in second.read_text()
+    assert first.read_text() == "# My notes\n\nhand-written\n"
+
+
 def test_draft_survives_a_lone_surrogate_in_a_completion(audit_dir):
     payload = json.loads((audit_dir / "probe-results.json").read_text())
     payload["results"].append(result("P15", "hedged_in_slot", "denied", "zero", 1.0, False, "eee",
