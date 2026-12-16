@@ -325,6 +325,40 @@ def reference_files(sources: dict[str, bytes]) -> list[str]:
     return sorted(n for n in sources if is_reference_file(n))
 
 
+SOLVER_DIR = re.compile(r"^(gold|golds|solutions?|oracles?|reference_solutions?|known_good)$", re.IGNORECASE)
+SOLVER_DEF = re.compile(r"^(solve|solver|oracle\w*|baseline\w*|\w+_solution|solution|gold_\w+|expert_policy|reference_policy|"
+                        r"optimal_policy|scripted_solution)$")
+
+
+def solver_code(sources: dict[str, bytes]) -> list[str]:
+    """Code in the package that looks like it solves the tasks: Python files under a folder named
+    `gold`, `solutions`, `oracle` (one line per folder, with the count), and functions or methods
+    named like a solver (`solve`, `oracle_*`, `baseline*`, `*_solution`), as `file:line name`.
+    Tests are left out. A candidate control for `init --policies` (the template's `solver()`):
+    the automatic run of a tool taskset has none of its own. Over 82 stored package sources, 4
+    had such code, each a real solver or oracle."""
+    import ast
+
+    folders: dict[str, int] = {}
+    defs: list[str] = []
+    for name, data in sorted(sources.items()):
+        parts = name.split("/")
+        if not name.endswith(".py") or any(p in ("tests", "test") or p.startswith("test_") for p in parts):
+            continue
+        at = next((i for i, part in enumerate(parts[:-1]) if SOLVER_DIR.match(part)), None)
+        if at is not None:
+            folder = "/".join(parts[: at + 1]) + "/"
+            folders[folder] = folders.get(folder, 0) + 1
+            continue
+        try:
+            tree = ast.parse(data)
+        except (SyntaxError, ValueError):
+            continue
+        defs += [f"{name}:{node.lineno} {node.name}" for node in ast.walk(tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and SOLVER_DEF.match(node.name)]  # fmt: skip
+    return [f"{folder} ({n} Python file{'s' if n > 1 else ''})" for folder, n in folders.items()] + defs
+
+
 def data_files(archive: zipfile.ZipFile, names: list[str]) -> dict[str, bytes]:
     """The wheel's data files (task banks, answer keys, prompt texts, a repair task's broken
     inputs and known-good outputs: every file but source and compiled code) for `src/`,

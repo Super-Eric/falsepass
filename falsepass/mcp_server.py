@@ -481,6 +481,10 @@ def build():
                                  "one may be the control, the reply render() returns." if result.get("reference_files") else ""))  # fmt: skip
         else:
             result["next"] = f"Call falsepass_audit(env={result['name']!r})"
+        if result.get("solver_code") and not policies:
+            result["next"] += (f". The package ships code that looks like a solver ({', '.join(result['solver_code'][:3])}): "
+                               "with force=true and policies=true it can be played as solver() in adapter.py, which gives "
+                               "a tool or multi-turn run the control the automatic run lacks")  # fmt: skip
         return result
 
     @tool

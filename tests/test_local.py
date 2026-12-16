@@ -178,6 +178,19 @@ def test_files_named_like_a_known_good_output_are_kept_whatever_their_suffix():
     assert hub.reference_files({**kept, "pkg/solution.py": b""}) == ["pkg/tasks/_reference_good.ocio", "pkg/tasks/gold.exr"]
 
 
+def test_init_names_code_that_looks_like_a_solver():
+    sources = {
+        "pkg/bundle/gold/task-001.py": b"CALLS = []", "pkg/bundle/gold/task-002.py": b"CALLS = []",
+        "pkg/baseline.py": b"def solve(prompt, use):\n    return use('x')\n",
+        "pkg/env.py": b"class Task:\n    def reference_solution(self):\n        pass\n    def score(self):\n        pass\n",
+        "pkg/tests/test_env.py": b"def solve():\n    pass\n",  # tests are left out
+        "pkg/broken.py": b"def (:",  # unreadable code is skipped
+        "pkg/solution.json": b"{}",  # not code: reference_files' business
+    }
+    assert hub.solver_code(sources) == ["pkg/bundle/gold/ (2 Python files)", "pkg/baseline.py:1 solve", "pkg/env.py:2 reference_solution"]
+    assert hub.solver_code({"pkg/env.py": b"def score(reply):\n    return 1.0\n"}) == []
+
+
 def test_discover_lists_openenv_spaces_from_the_hub_listing(monkeypatch):
     rows = [
         {"id": "a/old", "likes": 50, "lastModified": "2020-01-01T00:00:00.000Z", "tags": ["openenv", "docker"]},

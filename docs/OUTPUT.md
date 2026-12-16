@@ -275,6 +275,11 @@ client in the source and a URL that is not local and not a data or documentation
 server, a judge service, a live API); an audit should not reach them. `reference_files` lists
 files in the package named like a known-good output (`_reference_good.ocio`, `gold.exr`), kept
 in `src/` whatever their suffix: for a repair or render task, one is often the control.
+`solver_code` lists code in the package that looks like it solves the tasks: Python files under
+a folder named `gold`, `solutions` or `oracle` (`pkg/bundle/gold/ (25 Python files)`) and
+functions named like a solver (`pkg/fleet.py:156 solve`, `oracle_*`, `baseline*`, `*_solution`).
+For a tool or multi-turn taskset, whose automatic run has no control, play it as `solver()`
+in an `init --policies` adapter.
 
 env.toml records `wheel_sha256` (the exact bytes audited) and the package's `project_urls`
 for a Hub environment.

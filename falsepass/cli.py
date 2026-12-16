@@ -803,6 +803,7 @@ def scaffold(args) -> int:
                           **({"task_data_fields": hub.task_data_fields(info["sources"])} if args.manual and info.get("sources") else {}),
                           **({"automatic_unlikely_because": why} if why else {}),
                           **({"reference_files": refs} if (refs := hub.reference_files(info.get("sources") or {})) else {}),
+                          **({"solver_code": solvers} if (solvers := hub.solver_code(info.get("sources") or {})) else {}),
                           **({"outside_hosts": kind["outside_hosts"]} if kind and kind.get("outside_hosts") else {}),
                           **({"warning": no_export} if no_export else {}),
                           "others": info.get("others", []), "next": f"falsepass audit {ref}"}, indent=1))  # fmt: skip
@@ -838,6 +839,9 @@ def scaffold(args) -> int:
     if refs := hub.reference_files(info.get("sources") or {}):
         print(f"  (files in the package named like a known-good output, copied to src/; one may serve as the control: "
               f"{', '.join(refs[:6])}{', ...' if len(refs) > 6 else ''})")
+    if solvers := hub.solver_code(info.get("sources") or {}):
+        print(f"  (code in the package that looks like a solver, a candidate control for solver() under --policies: "
+              f"{', '.join(solvers[:4])}{', ...' if len(solvers) > 4 else ''})")
     if kind and kind.get("outside_hosts"):
         print(f"  (the code calls an outside service: {', '.join(kind['outside_hosts'])}. An audit should not reach it: "
               "v1 episodes block outside hosts; otherwise give the adapter a local stand-in)")
