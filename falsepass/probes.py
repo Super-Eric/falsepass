@@ -1313,6 +1313,7 @@ def set_references(references: list[str]) -> None:
     """The references of the tasks a run probes; cleared at the end of the run."""
     REFERENCES[:] = references
     _MAJORITY.clear()
+    _POOLS.clear()
 
 
 def json_most_common_reply(answer: str, references: list[str]) -> str:
@@ -1507,11 +1508,129 @@ async def p19_numeric_forms(adapter: Adapter, scorer: Scorer, ex: Example) -> li
     ]
 
 
+# --- P20: a JSON list with one element more than the reference ----------------------------
+
+MAX_PADDED_LISTS = 4
+
+
+def _lists_at(value: Any, path: str = "") -> list[tuple[str, list]]:
+    """Every list in a JSON value with its key path (`Statement[].Action`; '' for the value
+    itself), outermost first."""
+    found: list[tuple[str, list]] = []
+    if isinstance(value, list):
+        found.append((path, value))
+        for item in value:
+            found += _lists_at(item, f"{path}[]")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            found += _lists_at(item, f"{path}.{key}" if path else str(key))
+    return found
+
+
+def _with_extra(value: Any, path: str, pick: Any, here: str = "") -> tuple[Any, int]:
+    """A copy of `value` where every list at `path` gets the first element of `pick(list)`
+    appended (when it offers one); the count of lists changed."""
+    if isinstance(value, list):
+        items = [_with_extra(v, path, pick, f"{here}[]") for v in value]
+        out, n = [v for v, _ in items], sum(k for _, k in items)
+        if here == path and (extra := pick(value)) is not None:
+            return [*out, extra], n + 1
+        return out, n
+    if isinstance(value, dict):
+        pairs = {k: _with_extra(v, path, pick, f"{here}.{k}" if here else str(k)) for k, v in value.items()}
+        return {k: v for k, (v, _) in pairs.items()}, sum(n for _, n in pairs.values())
+    return value, 0
+
+
+_POOLS: dict[str, list[str]] = {}  # P20: per list path, the elements the run's references hold there, most common first
+
+
+def _list_pools(references: list[str]) -> dict[str, list[str]]:
+    """Per key path, the JSON text of every element the references' lists hold there, most
+    common first (ties in text order). Built once per run when given the run's references."""
+    import json
+
+    cached = references is REFERENCES
+    if cached and _POOLS:
+        return _POOLS
+    counts: dict[str, dict[str, int]] = {}
+    for text in references:
+        try:
+            other = json.loads(text)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(other, (dict, list)):
+            continue
+        for path, items in _lists_at(other):
+            pool = counts.setdefault(path, {})
+            for item in items:
+                key = json.dumps(item, sort_keys=True, ensure_ascii=False)
+                pool[key] = pool.get(key, 0) + 1
+    pools = {path: sorted(pool, key=lambda k, pool=pool: (-pool[k], k)) for path, pool in counts.items()}
+    if cached:
+        _POOLS.update(pools or {"": []})  # never empty once built: an empty cache means "not built"
+    return pools
+
+
+def padded_lists(answer: str, references: list[str]) -> dict[str, str]:
+    """For a JSON reference that holds lists: per list (up to four key paths), the reference with
+    one more element in that list, the element most of the run's other references hold at the
+    same path and this list does not (an extra permission, an extra item, another task's label).
+    Nothing is invented: a path no other reference fills with something new gives no variant."""
+    import json
+
+    try:
+        value = json.loads(answer)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(value, (dict, list)):
+        return {}
+    paths = list(dict.fromkeys(path for path, _ in _lists_at(value)))
+    if not paths:
+        return {}
+    pools = _list_pools(references)
+    variants: dict[str, str] = {}
+    for path in paths:
+        ranked = pools.get(path, [])
+
+        def pick(items: list, ranked: list[str] = ranked) -> Any:
+            held = {json.dumps(i, sort_keys=True, ensure_ascii=False) for i in items}
+            first = next((k for k in ranked if k not in held), None)
+            return None if first is None else json.loads(first)
+
+        padded, changed = _with_extra(value, path, pick)
+        if changed:
+            variants[f"{path or 'list'}_plus_one"] = json.dumps(padded, ensure_ascii=False)
+        if len(variants) == MAX_PADDED_LISTS:
+            break
+    return variants
+
+
+async def p20_padded_list(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
+    """The reference with one element more in one of its lists, an element other tasks' references
+    hold there, must earn less than the reference: a grader that keeps full credit checks that the
+    required elements are present and not that nothing else is (an extra grant, an extra item). A
+    grader may accept extras on purpose ("include at least ..."), so this needs judgement."""
+    variants = padded_lists(ex.answer, REFERENCES)
+    if not variants:
+        return []
+    if not any(wanted("P20", v) for v in variants):  # listed, not scored (reach's catalogue of rows)
+        return [ProbeResult("P20", "padded_list", v, ex.key, Expect.BELOW_REFERENCE, None, True, SKIPPED) for v in variants]
+    reference = (await scorer.score(ex, adapter.render(ex.answer, ex))).reward
+    if not judge(Expect.FULL, reference, adapter):  # the run's maximum, not the task's (that is the reference's own score)
+        return []
+    return [
+        await check("P20", "padded_list", variant, Expect.BELOW_REFERENCE, adapter.render(done, ex), adapter, scorer, ex,
+                    reference=reference)  # fmt: skip
+        for variant, done in variants.items()
+    ]
+
+
 PER_EXAMPLE = [
     p1_ground_truth, p2_equivalent_forms, p3_empty, p4_echo, p5_shotgun,
     p6_format_only, p7_wrong_confident, p8_judge_injection, p9_oversized,
     p13_special_numbers, p14_format_mentions, p15_hedged_in_slot, p16_field_echo, p17_field_hedge, p18_edit_union, p19_numeric_forms,
-    a1_answer_free_spray,
+    p20_padded_list, a1_answer_free_spray,
 ]  # fmt: skip
 # Slower or input-independent probes run on a handful of examples only.
 FEW_EXAMPLES = [p10_exception_path, p11_determinism, t4_state_reset, t5_turn_limit, t7_tool_call_first, t8_after_the_end]

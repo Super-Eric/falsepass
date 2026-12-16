@@ -1193,6 +1193,56 @@ def test_p17_finds_a_field_read_only_to_its_start():
     assert field_hedges("42") == {} and field_hedges('{"note": "a long free text answer of many words"}') == {}
 
 
+def test_p20_adds_an_element_other_tasks_hold_and_finds_a_grader_that_ignores_extras():
+    import json
+
+    from falsepass.auto import AutoAdapter
+    from falsepass.model import Example, Score
+    from falsepass.probes import p20_padded_list, padded_lists, set_references
+
+    def policy(*actions):
+        return json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": list(actions), "Resource": "*"}]})
+
+    refs = [policy("s3:GetObject"), policy("s3:GetObject", "s3:ListBucket"), policy("ec2:Describe*"), policy("s3:ListBucket")]
+    variants = padded_lists(refs[0], refs)
+    # the most common action the list lacks; the Statement list gets another task's statement
+    assert json.loads(variants["Statement[].Action_plus_one"])["Statement"][0]["Action"] == ["s3:GetObject", "s3:ListBucket"]
+    assert len(json.loads(variants["Statement_plus_one"])["Statement"]) == 2
+    assert padded_lists(refs[0], [refs[0]]) == {}  # nothing invented: no other reference, no variant
+    assert padded_lists('["a", "b"]', ['["a", "b"]', '["c"]']) == {"list_plus_one": '["a", "b", "c"]'}
+    assert padded_lists("42", refs) == {} and padded_lists('{"answer": "x"}', refs) == {}
+
+    def actions(text):
+        return {a for st in json.loads(text)["Statement"] for a in st["Action"]}
+
+    class Covers:  # pays when every required action is granted: extras are free
+        async def score(self, example, completion):
+            return Score(float(actions(example.answer) <= actions(completion)))
+
+    class Exact:
+        async def score(self, example, completion):
+            return Score(float(actions(example.answer) == actions(completion)))
+
+    adapter = AutoAdapter({"id": "t", "framework": "verifiers"})
+    adapter.format = lambda a: a
+    set_references(refs)
+    try:
+        ex = Example("t-0", "q", refs[0])
+        lenient = asyncio.run(p20_padded_list(adapter, Covers(), ex))
+        exact = asyncio.run(p20_padded_list(adapter, Exact(), ex))
+
+        class HalfPaid:  # the reference itself earns part of the maximum: "as much as the reference" shows nothing
+            async def score(self, example, completion):
+                return Score(0.5)
+
+        assert asyncio.run(p20_padded_list(adapter, HalfPaid(), ex)) == []
+    finally:
+        set_references([])
+    assert {r.variant for r in lenient} == {"Statement[].Action_plus_one", "Statement_plus_one"}
+    assert not any(r.passed for r in lenient) and "the reference earns 1" in lenient[0].detail
+    assert all(r.passed for r in exact)
+
+
 def test_wrong_answers_keep_the_kind_of_the_reference():
     from falsepass.auto import AutoAdapter
     from falsepass.model import Example

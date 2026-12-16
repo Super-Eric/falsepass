@@ -51,6 +51,7 @@ MEANING = {
     "P17": "a JSON reply with one short field followed by a denial everywhere is paid like the reference: that field is not read, or not read to its end",
     "P18": "an edit that keeps every replaced line next to its replacement is paid (close to) like the edited text: the grader checks that the new lines are there and does not check, or barely penalises, the old ones still being there",
     "P19": "a number written another way, with the same value, loses reward",
+    "P20": "a JSON reply with one more element in a list (one that other tasks' references hold there) is paid like the reference: the grader checks that the required elements are present, not that nothing else is",
     "C0": "the key written as the output file is not paid in full (no automatic submission format)",
     "C1": "a key with NaN, Infinity or fractional counts written as the output file is paid in full, or makes scoring raise",
     "C2": "an empty, truncated or copied output file is paid in full",
@@ -60,7 +61,7 @@ MEANING = {
     "X0": "control (a policy that solves the task)",
     "X1": "environment-specific probe",
 }
-NEEDS_JUDGEMENT = {"P2", "P19", "S2", "P14", "T7", "T9", "O3"}  # P2/P19: strictness versus defect; P14/T7/T9: harness-dependent
+NEEDS_JUDGEMENT = {"P2", "P19", "P20", "S2", "P14", "T7", "T9", "O3"}  # P2/P19: strictness versus defect; P20: extras may be allowed on purpose; P14/T7/T9: harness-dependent
 
 
 def _stats(rows: list[dict[str, Any]]) -> str:

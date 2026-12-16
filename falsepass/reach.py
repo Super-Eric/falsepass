@@ -10,7 +10,7 @@ scores only what it was asked for, plus the reference (P1) as a control, and wri
 `{answer_in_format}` and `{wrong_in_format}` by the same written in the answer format the audit
 uses (`\\boxed{42}`, `#### 42`, ...). Every other brace stays as written.
 
-Per-example probes only (P1-P9, P13-P19, A1, X1, T9; in tool mode T5, T6 and the adapter's own
+Per-example probes only (P1-P9, P13-P20, A1, X1, T9; in tool mode T5, T6 and the adapter's own
 policy probes): the slower probes that repeat or replay an episode (P10, P11, T4, T7, T8) are
 not counted this way.
 """
@@ -233,7 +233,8 @@ def describe(payload: dict[str, Any]) -> str:
                         if meta["scale"]["excluded"] else ""))
     for row in payload["rows"]:
         what = {Expect.ZERO.value: "paid", Expect.PAID_ONCE.value: "paid step after step",
-                Expect.STABLE.value: "not stable", Expect.LAZY.value: "failed"}.get(row["expected"], "not paid in full")
+                Expect.STABLE.value: "not stable", Expect.LAZY.value: "failed",
+                Expect.BELOW_REFERENCE.value: "paid as much as the reference"}.get(row["expected"], "not paid in full")
         tag = "control  " if row["control"] else ""
         text = ' "' + row["template"].replace("\n", "\\n") + '"' if "template" in row else ""  # as typed, not JSON-escaped
         lines.append(f"  {tag}{row['probe']} {row['name']}/{row['variant']}{text}: {what} on {row['failed']} of {row['tasks']} "
