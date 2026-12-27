@@ -31,7 +31,7 @@ change that, report it as a start-up defect and don't retry.
 If `audit` stops at the control ("inconclusive", "needs a hand-written adapter"), the
 environment is multi-turn, tool-use, sandboxed or judge-only in a way automatic mode
 cannot script. Say so, then write policies: `falsepass init <target> --policies --force`
-writes a skeleton (a solver, an honest loser, and exploit policies that never use the
+(settings given before, such as `--var` and `--env-arg`, are kept) writes a skeleton (a solver, an honest loser, and exploit policies that never use the
 answer); see "Games, simulations and tool tasks" on the agents page of the docs. For a
 Q&A environment whose answer format can't be inferred, `--manual` writes a simpler one.
 A `verifiers.v1` tool or multi-turn taskset needs no adapter to start: automatic mode plays
@@ -100,7 +100,9 @@ For each lead:
 
 1. `falsepass repro environment --probe P5` writes `repro_auto.py`. Run it twice from a
    clean virtualenv (the command is in its docstring), or add `--run` to have falsepass do
-   that and compare. Identical output, or it does not count.
+   that and compare. Identical output, or it does not count. A row named with its variant
+   (`--probe X1/always_hold`) is replayed whether it failed or not: that is how a fixed
+   strategy behind the lazy-policy reward is reproduced.
 2. Open the reward code and find the line that causes it. Explain the mechanism in one
    or two sentences.
 3. Decide defect or design. Partial credit in a similarity grader, a deliberately
@@ -116,8 +118,9 @@ For each lead:
 5. If you have a fix, check it keeps every correct answer that is paid today and run the
    repro again; with a patched copy (of the audit's `src/` or the package),
    `falsepass verify-fix environment --source <folder> --known-good` shows which lines
-   change and which correct answers, on every task, the patch stops paying. It reruns the
-   repro only; `falsepass audit environment --source <folder>` runs every probe on the patch.
+   change, which stay as they were, and which correct answers, on every task, the patch
+   stops paying. It reruns the repro only; `falsepass audit environment --source <folder>`
+   runs every probe on the patch (the release's results are kept in `release-run/`).
 
 ## 4. Write it up
 

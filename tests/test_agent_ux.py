@@ -39,6 +39,10 @@ def test_the_digest_says_which_reward_term_paid_a_known_bad_row():
     assert terms["format"] == {"term": "format", "weight": 0.2, "nonzero_share": 0.5, "mean": 0.5}
     assert terms["correct"]["nonzero_share"] == 0.0  # the known-good row is not counted
     assert "reward_terms" not in report.digest({**payload, "results": [row("full", {}, 1.0)]})
+    # the rubric can pay more than the reference earned: said in the digest too, not only in summary.md
+    assert "reward_scale_note" not in report.digest({**payload, "meta": {**payload["meta"], "max_reward": 1.2}})
+    scale = report.digest({**payload, "meta": {**payload["meta"], "weights": {"correct": 1.0, "confidence": 1.0}, "max_reward": 1.0}})
+    assert scale["reward_scale_note"].startswith("the rubric's positive weights sum to 2, but the reference earned 1")
 
 
 def test_lone_surrogates_are_escaped_for_json_rpc():

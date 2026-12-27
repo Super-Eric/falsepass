@@ -793,11 +793,37 @@ def test_gym_tuples_are_read_alike_by_the_audit_and_the_repro_script():
         question: Inner
         step: int = 0
 
-    scope: dict = {}
     text = repro.LOAD_OPENENV
-    for name in ("def _number(", "def _fields(", "class _Stepped:", "def _one("):
+    scope: dict = {"inspect": __import__("inspect"), "re": __import__("re")}
+    for name in ("def _number(", "def _fields(", "class _Stepped:", "def _one(", "def _step_fields("):
         start = text.index(name)
         exec(text[start:text.index("\n\n\n", start)], scope)
+    # a step() that takes the action's fields as its own parameters gets them; openenv's form gets the object
+    from pydantic import BaseModel
+
+    class Act(BaseModel):
+        action: str
+        target: str = "api"
+
+    class ByFields:
+        def step(self, action: str, target: str = "api", verbose: bool = False): ...
+
+    class ByObject:
+        def step(self, action, timeout_s=None, **kwargs): ...
+
+    class Typed:
+        def step(self, action: "Act"): ...
+
+    class OneText:
+        def step(self, action: str): ...
+
+    class Other:
+        def step(self, command: str): ...
+
+    for step_fields in (openenv_support.step_fields, scope["_step_fields"]):
+        assert step_fields(ByFields().step, Act) == ["action", "target"] == step_fields(ByFields.step, Act, bound=False)
+        assert step_fields(ByObject().step, Act) == [] and step_fields(Typed().step, Act) == [] and step_fields(Other().step, Act) == []
+        assert step_fields(OneText().step, Act) == ["action"] and step_fields(None, Act) == []
     for from_tuple, number, fields in ((openenv_support._from_tuple, openenv_support._number, openenv_support._dump),
                                        (scope["_one"], scope["_number"], scope["_fields"])):
         assert number(Scalar(0.5)) == 0.5 and number(3) == 3.0 and number("1") is None and number(None) is None
@@ -865,16 +891,24 @@ def test_a_plain_class_with_gym_tuples_and_constructor_arguments_is_driven_and_r
     assert run.returncode == 0, run.stderr[-2000:]
     assert run.stdout.split()[0] == "0.600000"
     # a reward that is a bool, and one that is an object's scalar inside a dict: scored by one step as by the tuple
-    for module, reward, paid in (("bool_core", "right", (1.0, 0.0)), ("dict_core", '{"value": Half(right)}', (0.5, 0.0))):
+    # and a step() that takes the action's field as its own parameter (`step(self, direction: str, effort: int = 1)`)
+    by_object = ("    def step(self, action):\n        right = action.direction.strip()", "Paid(1.0 if right else 0.2)")
+    assert all(part in GRID_ENV for part in by_object)
+    for module, step, reward, paid in (("bool_core", by_object[0], "right", (1.0, 0.0)),
+                                       ("dict_core", by_object[0], '{"value": Half(right)}', (0.5, 0.0)),
+                                       ("fields_core", "    def step(self, direction: str, effort: int = 1):\n        right = direction.strip()",
+                                        by_object[1], (1.0, 0.2))):  # fmt: skip
         other = tmp_path / module
         other.mkdir()
         (other / "openenv.yaml").write_text(f"spec_version: 1\nname: {module}\n")
         half = "class Half:\n    def __init__(self, right):\n        self.right = right\n\n    def __float__(self):\n        return 0.5 if self.right else 0.0\n\n\n"
-        (other / f"{module}.py").write_text(GRID_ENV.replace("class GridEnv:", half + "class GridEnv:").replace("Paid(1.0 if right else 0.2)", reward))
+        (other / f"{module}.py").write_text(GRID_ENV.replace("class GridEnv:", half + "class GridEnv:").replace(by_object[0], step)
+                                            .replace(by_object[1], reward))  # fmt: skip
         _fresh_imports(monkeypatch, other)
-        scorer, pool, _ = openenv_support.load(str(other), 1, None, env_class=f"{module}:GridEnv", action_class=f"{module}:Move")
+        scorer, pool, read = openenv_support.load(str(other), 1, None, env_class=f"{module}:GridEnv", action_class=f"{module}:Move")
         try:
             assert (asyncio.run(scorer.score(pool[0], "right")).reward, asyncio.run(scorer.score(pool[0], "left")).reward) == paid
+            assert any("step() takes the action's fields as its own parameters (direction)" in n for n in read["notes"]) == (module == "fields_core")
         finally:
             asyncio.run(scorer.close())
 
@@ -1559,6 +1593,16 @@ def test_init_reports_the_classes_it_read_the_locked_release_and_constructor_arg
         assert cli.main(["init", str(folder), "--json", *stored, *other]) == 1
         assert f"is already set up without {named} as given" in capsys.readouterr().err
     assert cli.main(["init", str(folder), "--json", *stored]) == 0 and json.loads(capsys.readouterr().out)["existing"] is True
+    # --force to add an adapter or change one value keeps what the call does not name
+    assert cli.main(["init", str(folder), "--json", "--force", "--policies", "--env-arg", "level=easy", "--var", "DATA=x"]) == 0
+    told = json.loads(capsys.readouterr().out)
+    assert told["env"]["env_args"] == {"level": "easy", "size": 3, "tag": "3", "sizes": [1, 2]} and told["kept"] == ["env_args"]
+    assert cli.main(["init", str(folder), "--json", "--force", "--env-class", "guess_env_app:GuessEnvironment"]) == 0
+    told = json.loads(capsys.readouterr().out)
+    assert told["env"]["vars"] == {"DATA": "x"} and told["env"]["env_args"]["level"] == "easy" and told["kept"] == ["vars", "env_args"]
+    assert cli.main(["init", str(folder), "--json", "--force"]) == 0
+    told = json.loads(capsys.readouterr().out)
+    assert told["env"]["env_class"] == "guess_env_app:GuessEnvironment" and told["kept"] == ["vars", "env_args", "env_class"]
     bare = tmp_path / "bare_env"
     bare.mkdir()
     (bare / "openenv.yaml").write_text("spec_version: 1\nname: bare_env\n")
@@ -1567,6 +1611,20 @@ def test_init_reports_the_classes_it_read_the_locked_release_and_constructor_arg
     (bare / "env.py").write_text("class Timer(object):\n    def reset(self): ...\n\n\nclass Base(SomeEnvironment):\n    def step(self, a): ...\n\n\n"
                                  "class Mine(Base):\n    pass\n")
     assert openenv_support.classes_read(bare) == {"environment": ["env:Base", "env:Mine"]}  # not the helper class with a reset()
+    # no openenv Environment, one class with reset() and step(), one action class: init names them, so the first audit runs
+    grid = tmp_path / "grid_env"
+    grid.mkdir()
+    (grid / "openenv.yaml").write_text("spec_version: 1\nname: grid_env\n")
+    (grid / "grid_core.py").write_text(GRID_ENV.replace("Move", "MoveAction"))
+    assert cli.main(["init", str(grid), "--json"]) == 0
+    told = json.loads(capsys.readouterr().out)
+    assert told["env"]["env_class"] == "grid_core:GridEnv" and told["env"]["action_class"] == "grid_core:MoveAction"
+    assert "no openenv Environment subclass" in told["classes_named"] and "grid_core:GridEnv, grid_core:MoveAction" in told["classes_named"]
+    assert tomllib.loads((tmp_path / "audits" / "grid-env" / "env.toml").read_text())["env"]["env_class"] == "grid_core:GridEnv"
+    assert cli.main(["init", str(grid), "--json"]) == 0 and json.loads(capsys.readouterr().out)["existing"] is True
+    (grid / "grid_core.py").write_text(GRID_ENV)  # no class that reads as an action: nothing to name, as before
+    assert cli.main(["init", str(grid), "--json", "--name", "grid-plain"]) == 0
+    assert "classes_named" not in (plain := json.loads(capsys.readouterr().out)) and "env_class" not in plain["env"]
     assert openenv_support.locked_openenv(tmp_path) == ""  # no lock file
 
 

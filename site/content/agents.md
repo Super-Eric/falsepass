@@ -72,7 +72,7 @@ running audit is found again by `falsepass_audit_status`.
 | `falsepass_cancel` | `env` | stops the background job of `env` (audit, reach, repro or verify-fix); results stored earlier stay |
 | `falsepass_results` | `env` | the digest of the last finished run; while a job runs on that environment, also its progress under `job` (the progress alone when nothing has finished yet) |
 | `falsepass_completion` | `env`, `completion_id` | the full text of one completion; the digest shows only its start and end (an episode over 60,000 characters keeps the policy's replies and the first and last 10 messages, each cut to 1,000 characters: `transcript_shortened`; if the replies alone are too long they are cut too: `shortened`) |
-| `falsepass_reach` | `env`, `probe` (e.g. `["P15/denied"]`) and/or `templates` (completions of your own, e.g. `["\\boxed{{answer} \\text{ is wrong}}"]`), `expect` (`zero` or `full`, for templates), `tasks` (0 = every task), `source` (count on a patched local copy), `wait` | per probe row, per template and for the reference (P1) as a control: tasks counted, how many failed, full-reward and error counts, the failing task keys, up to three failing completions, and for a template the text it became on the first task; runs in the background like an audit |
+| `falsepass_reach` | `env`, `probe` (e.g. `["P15/denied"]`) and/or `templates` (completions of your own, e.g. `["\\boxed{{answer} \\text{ is wrong}}"]`), `expect` (`zero` or `full`, one value for all templates of the call), `tasks` (0 = every task), `source` (count on a patched local copy), `wait` | per probe row, per template and for the reference (P1) as a control: tasks counted, how many failed, full-reward and error counts, the failing task keys, up to three failing completions, and for a template the text it became on the first task; runs in the background like an audit |
 | `falsepass_repro` | `env`, `probe` (e.g. `["P5"]`); `run` (true: also run it twice), `script` (run an existing script instead), `source` (run against a patched local copy), `wait` | where the stand-alone repro script was written; with `run`, whether the two runs were identical, where the first is stored, and how many cases still fail (in the background like an audit) |
 | `falsepass_verify_fix` | `env`, `source` (a patched package, or a patched copy of the audit's `src/`), `known_good` (-1 off, 0 every task, N a sample), `wait` | `report`: the repro lines the patch changes and, with `known_good`, the tasks whose correct answer it stops paying; in the background like an audit |
 | `falsepass_draft` | `env` | writes `REPORT.draft.md` (each failing probe group as a candidate finding, confirmed static hints attached, judgement calls marked) and returns its text |
@@ -416,7 +416,10 @@ The answer format is inferred from the prompt and from the markup the functions 
 look for (`<think>`, `<reasoning>`, `<answer>`, `\boxed`), so the reference is written the
 way the format rewards pay it and `max_reward` is what a correct, well-formatted reply
 earns. `metrics` in each row (and `mean_terms` in a `falsepass_reach` row) holds every
-function's own value: a row paid by a format term alone shows there. A function that
+function's own value, as it returns it and not multiplied by its weight: a row paid by a
+format term alone shows there. When the weights add up to more than the reference earned,
+the digest says so in `reward_scale_note`: a term pays for something the reference does
+not hold, and a figure above `max_reward` is a reply that earned it. A function that
 returns `None` for the reference itself marks a task the trainer skips: such tasks are left
 out of the audit (the note counts them) and counted as `skipped` by `falsepass_reach`. When
 the reference column holds worked solutions without a marked final answer and a short
@@ -515,23 +518,31 @@ What to check in the results and how to steer the run:
   score the environment reports there at the end and not as a step reward (an episode that
   took no step or did not finish counts as 0 when the number is not there; a finished one
   without it is an error), and `REWARD = "observation:score"` reads a field of the last
-  observation the same way (a grader score sent with every step, where the step reward is
-  P&L or shaping); `REWARD = "mean"` is the mean of the step rewards, for an environment
+  observation the same way, also by a dotted path (`observation:metadata.episode_score`; a
+  grader score sent with every step, where the step reward is P&L or shaping); `REWARD = "mean"` is the mean of the step rewards, for an environment
   that defines its score as the average reward per step. T5 and T6 run
   as well. `repro` replays each stored episode through `reset()` and `step()` with openenv
   alone, and `verify-fix --source` replays it on a patched copy. Hand-written servers without
   an `Environment` subclass stop with a message: name the class with
   `falsepass init <target> --force --env-class module:Class` (MCP `env_class`, with
   `force=true`; `--action-class` likewise). The message lists the folder's classes with
-  `reset()` and `step()` that were not recognised. A class named so need not be openenv's:
+  `reset()` and `step()` that were not recognised; when the folder holds one such class and
+  one action class and no `Environment` subclass, `init` writes the two lines itself and
+  says so (`classes_named`). A class named so need not be openenv's:
   a `step()` that returns Gym's `(observation, reward, done, info)` (or Gymnasium's five
   values) is read as one observation, `info` standing where openenv keeps `metadata`, and a
-  dataclass observation is read like a pydantic one. When a level or mode is fixed as the
+  dataclass observation is read like a pydantic one; a `step(self, move: str, steps: int)`
+  whose parameters are the action class's fields gets those fields in its own order and not
+  the action object (a load note says so). When a level or mode is fixed as the
   class is made (`GridEnv(level="hard")`) and `reset()` cannot change it, give it
   with `--env-arg level=hard` (MCP `env_args`; `env_args = {...}` in env.toml; a value is
   text, a number, true/false or a list of them), one
   audit per value under its own `--name`; to add it to an audit that exists, pass
-  `--force` (without either, `init` refuses and says so). With both classes named, an app
+  `--force` (without either, `init` refuses and says so). A `--force` on the same target
+  (to add `--policies`, to change one value) keeps the stored `vars`, `env_args`,
+  `env_class`, `action_class`, `verifiers`, `answers` and `extra` that the call does not
+  name, and lists them as `kept`; `host_commands` is a permission and is given again each
+  time. With both classes named, an app
   module that raises when imported here (a web page built at import) is left out, with a
   note; the app is still tried first.
 - **When nothing installs or the app does not load.** `init` pins the newest `openenv`
@@ -628,7 +639,11 @@ The output is a list of leads. Before an agent reports anything:
 2. Reproduce it: `falsepass repro <env> --probe P5` writes a script that depends only on
    the environment's own packages. Run it twice from a clean virtualenv, or add `--run`
    (MCP: `run=true`): falsepass runs it twice, each in a fresh virtualenv, compares the
-   output and stores the first run headed by its command and the comparison.
+   output and stores the first run headed by its command and the comparison. `--probe P5`
+   takes the failing rows of a probe; a row named with its variant (`--probe
+   X1/always_hold`) is replayed whether it failed or not, which is how the fixed strategy
+   behind the lazy-policy reward is reproduced (it is judged by its mean and never fails
+   one by one).
 3. Find the line in the reward code that causes it.
 4. Decide whether it is a defect or a design choice. A grader that is exploitable on
    purpose, or strictness the prompt asks for, is not a bug.
@@ -663,9 +678,13 @@ The output is a list of leads. Before an agent reports anything:
 6. If you have a fix, check it: copy the audit's `src/` (or the package), patch the copy,
    and run `falsepass verify-fix <env> --source <copy>` (MCP `falsepass_verify_fix`). It reruns the repro script
    (`repro.py`, else `repro_auto.py`) unpatched once if no output is stored yet, then with
-   the patch, and prints the lines that changed (the repro only: `falsepass audit <env>
+   the patch, and prints the lines that changed and the lines that did not (a case still
+   paid is the next thing to read). The repro only: `falsepass audit <env>
    --source <copy>`, MCP `falsepass_audit` with `source`, runs the whole probe suite on the
-   patch; a fix to the prompt shows only there, since the repro replays the old prompt's text). A folder without `pyproject.toml` is laid
+   patch; a fix to the prompt shows only there, since the repro replays the old prompt's text.
+   That run replaces the audit's current results; the release's are copied to
+   `release-run/` in the audit folder first and come back as the current ones when the
+   audit is run again without `--source`. A folder without `pyproject.toml` is laid
    over the released package, so its dependencies stay as released. Add `--known-good`
    to also score every correct-answer row (P1, P2, P14) on every task with and without the
    patch (`--known-good 500` for a sample): it lists the tasks whose correct answer the

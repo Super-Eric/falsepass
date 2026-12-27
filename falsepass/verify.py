@@ -367,11 +367,29 @@ def run(audit_dir: Path, source: Path, script: str = "repro.py") -> tuple[list[C
     return changes(body(output.read_text()), body(done.stdout)), done.stderr[-2000:], done.returncode
 
 
-def describe(found: list[Change]) -> str:
+def unchanged(before: list[str], found: list[Change]) -> list[str]:
+    """The stored lines the patched run printed again, in their order."""
+    gone: dict[str, int] = {}
+    for c in found:
+        if c.before is not None:
+            gone[c.before] = gone.get(c.before, 0) + 1
+    kept = []
+    for line in before:
+        if gone.get(line, 0) > 0:
+            gone[line] -= 1
+        else:
+            kept.append(line)
+    return kept
+
+
+def describe(found: list[Change], kept: list[str] | None = None) -> str:
     if not found:
         return "no line changed: the patch does not touch anything this repro measures"
     rows = [f"{len(found)} line(s) changed:"]
     for c in found:
         rows.append(f"  - {c.before}" if c.before is not None else "  - (none)")
         rows.append(f"  + {c.after}" if c.after is not None else "  + (none)")
+    if kept:  # what the patch leaves as it was: a case still paid is the next thing to read
+        rows.append(f"{len(kept)} line(s) unchanged, the same as in the stored run:")
+        rows += [f"    {line}" for line in kept[:12]] + ([f"    ... and {len(kept) - 12} more"] if len(kept) > 12 else [])
     return "\n".join(rows)

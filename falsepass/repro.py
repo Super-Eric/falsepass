@@ -532,10 +532,41 @@ def _one(name, result):
     return result
 
 
+def _step_fields(step, action_cls, bound=True):
+    """The leading parameters of a hand-written `step(self, action: str, target: str = ...)` that are the action
+    class's own fields: that step() gets the fields in its own order, not the action object (as the audit)."""
+    fields = getattr(action_cls, "model_fields", None) or getattr(action_cls, "__dataclass_fields__", None) or {}
+    try:
+        params = [p for p in inspect.signature(step).parameters.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    except (TypeError, ValueError):
+        return []
+    params = params if bound else params[1:]
+    required = [p for p in params if p.default is inspect.Parameter.empty]
+    if not fields or not required or any(p.name not in fields for p in required):
+        return []
+    if len(required) == 1:
+        note = required[0].annotation
+        text = note if isinstance(note, str) else getattr(note, "__name__", "") or str(note)
+        own = [c.__name__ for c in getattr(action_cls, "__mro__", ()) if c.__module__ not in ("builtins", "pydantic.main")]
+        if note is inspect.Parameter.empty or re.search(r"\\b(Any|object|" + "|".join(map(re.escape, own)) + r")\\b", text):
+            return []
+    names = []
+    for p in params:
+        if p.name not in fields:
+            break
+        names.append(p.name)
+    return names
+
+
 async def _call(name, *args, **kwargs):
     """The async override when the environment has one (as openenv's server decides), else the sync method."""
     asynchronous = getattr(type(ENV), name + "_async", None)
-    if asynchronous is not None and asynchronous is not getattr(Environment, name + "_async", None):
+    overridden = asynchronous is not None and asynchronous is not getattr(Environment, name + "_async", None)
+    if name == "step" and len(args) == 1 and not kwargs:
+        taken = _step_fields(asynchronous, type(args[0]), bound=False) if overridden else _step_fields(getattr(ENV, name), type(args[0]))
+        if taken:
+            args = tuple(getattr(args[0], field) for field in taken)
+    if overridden:
         return _one(name, await asynchronous(ENV, *args, **kwargs))
     result = getattr(ENV, name)(*args, **kwargs)
     return _one(name, await result if inspect.isawaitable(result) else result)
@@ -829,8 +860,11 @@ def select(results: list[dict[str, Any]], completions: dict[str, Any], probes: l
             if not stored["script"] or stored.get("shortened"):  # only its start and end were kept: not replayable
                 continue
             stored = stored["script"]
-        wanted = not probes or r["probe"] in probes or f'{r["probe"]}/{r["variant"]}' in probes  # P5 or P5/all_in_one_slot
-        if r["passed"] or r["completion_id"] not in completions or not wanted:
+        by_variant = bool(probes) and f'{r["probe"]}/{r["variant"]}' in probes
+        wanted = not probes or r["probe"] in probes or by_variant  # P5 or P5/all_in_one_slot
+        # a row asked for by its variant is replayed whether it failed or not: a fixed strategy (expected `lazy`) is
+        # judged by its mean and never fails one by one, and it is the row behind the lazy-policy reward
+        if (r["passed"] and not by_variant) or r["completion_id"] not in completions or not wanted:
             continue
         if taken.get(group, 0) >= per_group:
             continue
@@ -861,7 +895,8 @@ def why_none(results: list[dict[str, Any]], completions: dict[str, Any], probes:
         if label not in reasons.setdefault(why, []):
             reasons[why].append(label)
     if not reasons:
-        return "no row of the probes asked for failed" if probes else "no probe row failed"
+        return ("no row of the probes asked for failed (a row that passed, such as a fixed strategy judged by its mean, is "
+                "replayed when it is named with its variant: PROBE/VARIANT)") if probes else "no probe row failed"
     return "no failing row can be replayed: " + "; ".join(f"{', '.join(labels)}: {why}" for why, labels in reasons.items())
 
 

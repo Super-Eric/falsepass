@@ -464,7 +464,11 @@ def tool_results(messages):
 def solver(example):
     """Known-good: does the task properly (it may read example.raw, example.answer or ENV()). Should earn the maximum."""
     def act(messages, tools):
-        raise NotImplementedError("TODO: e.g. `return call('submit_answer', answer=...) if turn(messages) == 0 else 'Done.'`")
+        # each return is one step(): the action's fields as a JSON object in the reply, e.g.
+        #   return json.dumps({{"move": "left", "steps": 2}})        (import json; a plain text fills the free-text field)
+        # or, where the environment is played through MCP tools:
+        #   return call('submit_answer', answer=...) if turn(messages) == 0 else 'Done.'
+        raise NotImplementedError("TODO: return one action per turn (see the comment above this line)")
     return Policy("solver", act, wants_tools=True)
 
 
@@ -848,22 +852,48 @@ def scaffold(args) -> int:
     audit_dir = Path(args.dir or "audits") / name
     ref = name if not args.dir else str(audit_dir.resolve())  # what later commands are given: a name under ./audits, or the path
     existing = audit_dir / "env.toml"
-    if existing.is_file() and not args.force and not (args.manual or args.policies):
-        old = tomllib.loads(existing.read_text())["env"]
-        def differs(key: str) -> bool:  # by value and type: `true` is not 1, and a missing entry is an empty one
-            return json.dumps(info.get(key) or None, sort_keys=True, default=str) != json.dumps(old.get(key) or None, sort_keys=True, default=str)
+    old = tomllib.loads(existing.read_text()).get("env", {}) if existing.is_file() else {}
 
-        named = {"env_args": env_args, "vars": variables, "env_class": getattr(args, "env_class", None),
-                 "action_class": getattr(args, "action_class", None), "host_commands": getattr(args, "host_commands", None),
-                 "extra": args.extra or args.without, "verifiers": args.verifiers, "answers": getattr(args, "answers", None)}  # fmt: skip
+    def differs(key: str) -> bool:  # by value and type: `true` is not 1, and a missing entry is an empty one
+        return json.dumps(info.get(key) or None, sort_keys=True, default=str) != json.dumps(old.get(key) or None, sort_keys=True, default=str)
+
+    named = {"env_args": env_args, "vars": variables, "env_class": getattr(args, "env_class", None),
+             "action_class": getattr(args, "action_class", None), "host_commands": getattr(args, "host_commands", None),
+             "extra": args.extra or args.without, "verifiers": args.verifiers, "answers": getattr(args, "answers", None)}  # fmt: skip
+    # the same target (a value init leaves out when empty, such as a Space's missing version, is the same as none)
+    same_target = bool(old) and all((old.get(k) or None) == (info.get(k) or None)
+                                    for k in ("id", "version", "task", "source", "dataset", "functions", "weights"))  # fmt: skip
+    kept: list[str] = []
+    if same_target and args.force:
+        # --force rewrites env.toml (to add an adapter, to change one setting): what the audit was set up with and this
+        # call does not name stays. host_commands is a permission and is given again each time.
+        for key in ("vars", "env_args"):
+            if old.get(key) and any(k not in (info.get(key) or {}) for k in old[key]):
+                info[key] = {**old[key], **(info.get(key) or {})}
+                kept.append(key)
+        for key in ("env_class", "action_class", "verifiers", "answers", "extra"):
+            if not named[key] and old.get(key) and differs(key):
+                info[key] = old[key]
+                kept.append(key)
+    classes_named = ""
+    if info.get("framework") == "openenv" and local.is_dir() and not any(info.get(k) for k in ("env_class", "action_class", "factory")):
+        # no openenv Environment in the folder, and one class with reset() and step() next to one action class: the audit
+        # could only stop and ask for these two lines, so they are written now
+        read = openenv_support.classes_read(local)
+        plain, actions = read.get("reset_and_step_only", []), read.get("action", [])
+        if not read.get("environment") and len(plain) == 1 and len(actions) == 1:
+            info["env_class"], info["action_class"] = plain[0], actions[0]
+            classes_named = (f"the folder holds no openenv Environment subclass: env_class and action_class were set to the one class "
+                             f"with reset() and step() and the one action class read from the source ({plain[0]}, {actions[0]}). "
+                             "Pass --env-class / --action-class (MCP env_class, action_class) with --force to name others")
+    if existing.is_file() and not args.force and not (args.manual or args.policies):
         asked = [k for k, given in named.items() if given and differs(k)]
         if asked:  # the same target with another setting: without --force it would be dropped silently
             print(f"falsepass: {audit_dir} is already set up without {', '.join(asked)} as given. Pass --force to rewrite its env.toml "
                   "with them (stored results are kept until the next audit), or --name to set up a second audit next to it.",
                   file=sys.stderr)  # fmt: skip
             return 1
-        # the same target: nothing to do (a value init leaves out when empty, such as a Space's missing version, is the same as none)
-        if all((old.get(k) or None) == (info.get(k) or None) for k in ("id", "version", "task", "source", "dataset", "functions", "weights")):
+        if same_target:  # nothing to do
             if args.json:
                 print(json.dumps({"name": name, "folder": str(audit_dir.resolve()), "framework": old.get("framework", "verifiers"),
                                   "env": old, "manual": (audit_dir / "adapter.py").is_file(), "existing": True,
@@ -953,6 +983,9 @@ def scaffold(args) -> int:
                           "automatic_likely": kind["automatic"] if kind else None,
                           # read from the source, nothing imported; {} when no class was recognised
                           **({"classes_read": openenv_support.classes_read(local)} if info.get("framework") == "openenv" else {}),
+                          **({"classes_named": classes_named} if classes_named else {}),
+                          **({"kept": kept, "kept_note": "settings of the existing env.toml that this call did not name were kept; name "
+                              "one again to change it, edit env.toml to remove one (host_commands is never kept)"} if kept else {}),
                           **({"automatic_likely_note": "whether one reply ends an episode shows only when the environment runs: `audit` "
                               "says so and names `--policies` when it does not"} if info.get("framework") == "openenv" and not kind else {}),
                           **({"task_data_fields": hub.task_data_fields(info["sources"])} if args.manual and info.get("sources") else {}),
@@ -991,6 +1024,11 @@ def scaffold(args) -> int:
               f"stops, rerun with --force --manual (or --policies for a game, simulation or tool task):")
     else:
         print(f"created {audit_dir}/env.toml — no adapter needed for single-turn environments with reference answers:")
+    if classes_named and not args.json:
+        print(f"  ({classes_named})")
+    if kept and not args.json:
+        print(f"  (kept from the existing env.toml, as this call did not name them: {', '.join(kept)}; name one again to change it, "
+              "edit env.toml to remove one)")
     if refs := hub.reference_files(info.get("sources") or {}):
         print(f"  (files in the package named like a known-good output, copied to src/; one may serve as the control: "
               f"{', '.join(refs[:6])}{', ...' if len(refs) > 6 else ''})")
@@ -1087,7 +1125,8 @@ def main(argv: list[str] | None = None) -> int:
                                                                      "that is imported rather than installed (repeatable)")
     init.add_argument("--answers", help="HUD: a JSON file with reference answers, either an object from task slug to "
                                         'answer ({"add-2-3": "5"}) or a list in task order (["5", "12"])')
-    init.add_argument("--force", action="store_true", help="rewrite the env.toml of an existing audit folder (adapter.py is kept)")
+    init.add_argument("--force", action="store_true", help="rewrite the env.toml of an existing audit folder (adapter.py is kept, and on the same target the stored "
+                           "settings this call does not name)")
     init.add_argument("--policies", action="store_true",
                       help="like --manual, for games, simulations and tool tasks: an adapter skeleton built around policies")
     init.add_argument("--json", action="store_true", help="print the result as JSON (name to audit with, env.toml fields)")
@@ -1117,7 +1156,8 @@ def main(argv: list[str] | None = None) -> int:
     disc.add_argument("-o", "--output", type=Path, help="also write the full list as JSON")
     repro = sub.add_parser("repro", help="write a stand-alone reproduction script for the failing probes")
     repro.add_argument("env")
-    repro.add_argument("--probe", action="append", help="only these probes, e.g. --probe P6 or --probe P5/all_in_one_slot (repeatable)")
+    repro.add_argument("--probe", action="append", help="only these probes, e.g. --probe P6 or --probe P5/all_in_one_slot (repeatable); a row named with its "
+                            "variant is replayed whether it failed or not")
     repro.add_argument("--per-group", type=int, default=2, help="examples per failing probe variant")
     repro.add_argument("--run", action="store_true",
                        help="then run it twice, each in a fresh virtualenv, compare stdout and store the first run "
@@ -1371,7 +1411,8 @@ def main(argv: list[str] | None = None) -> int:
         if code != 0:
             print(f"falsepass: the patched run exited {code}:\n{stderr}", file=sys.stderr)
             return 1
-        report = [verify.describe(found)]
+        stored_lines = verify.body((audit_dir / (Path(script).stem + ".output.txt")).read_text())
+        report = [verify.describe(found, verify.unchanged(stored_lines, found))]
         if args.known_good:
             counts = {}
             for label, patch in (("release", None), ("patched", source)):

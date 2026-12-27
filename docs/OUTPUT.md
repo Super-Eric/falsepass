@@ -118,7 +118,10 @@ an OpenEnv episode left open after one reply also adds `first_step_rows` (the ro
 step's reward: a grade of the first item where each step grades a new one); otherwise `status` is `"finished"`. When a later run stopped, these are still the results of
 the run before it, and `latest_run` says so with the reason (`summary` output starts with
 the same line). `audited_copy` names the folder when the run used `--source`, so its numbers
-are not the release's. A finished run of task-blind policies (no control) adds `facts_that_hold`, `not_counted` and
+are not the release's (the release's last results are then in `release-run/` next to them).
+`reward_scale_note` is there when the rubric's positive weights add up to more than the
+reference earned: `max_reward` is what the reference earned, and a figure above it is a
+reply that earned a term the reference does not. A finished run of task-blind policies (no control) adds `facts_that_hold`, `not_counted` and
 `next`. `scores` lists the first five failed rows; `scores_note` says so when there are more:
 
 ```json
@@ -285,7 +288,10 @@ cannot be told; its `classes_read` lists what was read from the source without i
 it, as `module:Class` (an empty object when nothing was recognised): `environment`,
 `action`, and `reset_and_step_only` (classes with `reset()` and `step()` that are not
 Environment subclasses by name: one whose base comes from an installed package is still
-tried, the others are driven only when named as `env_class`). An OpenEnv `env` may carry
+tried, the others are driven only when named as `env_class`). `classes_named` is there when
+`init` set `env_class` and `action_class` itself (no Environment subclass, one class of
+each kind), and `kept` lists the settings a `--force` on the same target carried over from
+the existing env.toml because the call did not name them. An OpenEnv `env` may carry
 `openenv_locked`, the openenv release in the folder's own `uv.lock` when it is not the one
 pinned: `audit` falls back to it when the pinned one cannot be installed with the folder's
 requirements. With `false`,

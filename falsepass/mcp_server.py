@@ -411,7 +411,8 @@ def build():
         path: Annotated[list[str] | None, _arg("folders put on sys.path for a package that is imported rather than installed, e.g. a clone's src")] = None,
         manual: Annotated[bool, _arg("also write an adapter.py skeleton, for a Q&A environment automatic mode cannot script")] = False,
         policies: Annotated[bool, _arg("write a policy-based adapter.py skeleton, for a game, simulation or tool task")] = False,
-        force: Annotated[bool, _arg("rewrite an existing audit's env.toml (adapter.py is kept)")] = False,
+        force: Annotated[bool, _arg("rewrite an existing audit's env.toml (adapter.py is kept; on the same target so are the stored "
+                                    "settings this call does not name, listed as `kept`)")] = False,
         workdir: Workdir = ".",
     ) -> Any:  # fmt: skip
         """Set up audits/<name>/ for an environment and return the name to audit it with.
@@ -564,7 +565,8 @@ def build():
                         wait: Wait = 45, workdir: Workdir = ".", offline: Offline = False) -> Any:  # fmt: skip
         """Write audits/<env>/repro_auto.py: a script that depends only on the environment's
         own packages and re-scores the exact failing completions. `probe` limits it to some
-        probes, e.g. ["P5"] or ["X1/denies_both_figures"] (code/variant). Identical output from two clean runs is what makes a lead
+        probes, e.g. ["P5"] or ["X1/denies_both_figures"] (code/variant; a row named with its variant is replayed
+        whether it failed or not, e.g. the fixed strategy behind the lazy-policy reward). Identical output from two clean runs is what makes a lead
         reproducible: with `run`=true the script is also run twice, each in a fresh
         virtualenv, in the background like an audit (status "running": call
         falsepass_audit_status). The result says whether the runs were identical, where the

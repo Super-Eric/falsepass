@@ -103,12 +103,46 @@ def _base_classes() -> tuple[type, type]:
     raise RuntimeError("openenv is not installed: add `openenv` (or the version the environment pins) to env.toml's `openenv`")
 
 
+def step_fields(step: Any, action_cls: Any, bound: bool = True) -> list[str]:
+    """The leading parameters of a hand-written `step(self, action: str, target: str = "api")` that
+    are the action class's own fields: such a step() takes the fields, not the action object, and
+    gets them in its own order. [] for openenv's form, `step(action, ...)` with the object: one
+    required parameter that is untyped or typed as the action class."""
+    fields = getattr(action_cls, "model_fields", None) or getattr(action_cls, "__dataclass_fields__", None) or {}
+    try:
+        params = [p for p in inspect.signature(step).parameters.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    except (TypeError, ValueError):
+        return []
+    params = params if bound else params[1:]
+    required = [p for p in params if p.default is inspect.Parameter.empty]
+    if not fields or not required or any(p.name not in fields for p in required):
+        return []
+    if len(required) == 1:
+        note = required[0].annotation
+        text = note if isinstance(note, str) else getattr(note, "__name__", "") or str(note)
+        own = [c.__name__ for c in getattr(action_cls, "__mro__", ()) if c.__module__ not in ("builtins", "pydantic.main")]
+        if note is inspect.Parameter.empty or re.search(r"\b(Any|object|" + "|".join(map(re.escape, own)) + r")\b", text):
+            return []
+    names: list[str] = []
+    for p in params:
+        if p.name not in fields:
+            break
+        names.append(p.name)
+    return names
+
+
 async def _call(env: Any, name: str, *args: Any, **kwargs: Any) -> Any:
     """`env.reset(...)` / `env.step(...)`: the async override when the environment has one
-    (as openenv's server decides), else the sync method; awaited either way if needed."""
+    (as openenv's server decides), else the sync method; awaited either way if needed. A step()
+    whose parameters are the action's fields gets them, not the action object (`step_fields`)."""
     base, _ = _base_classes()
     asynchronous = getattr(type(env), f"{name}_async", None)
-    if asynchronous is not None and asynchronous is not getattr(base, f"{name}_async", None):
+    overridden = asynchronous is not None and asynchronous is not getattr(base, f"{name}_async", None)
+    if name == "step" and len(args) == 1 and not kwargs:
+        taken = step_fields(asynchronous, type(args[0]), bound=False) if overridden else step_fields(getattr(env, name), type(args[0]))
+        if taken:
+            args = tuple(getattr(args[0], field) for field in taken)
+    if overridden:
         return _from_tuple(name, await asynchronous(env, *args, **kwargs))
     result = getattr(env, name)(*args, **kwargs)
     return _from_tuple(name, await result if inspect.isawaitable(result) else result)
@@ -2159,6 +2193,10 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
             "whose render() returns a JSON object with the action's fields (falsepass init --force --manual)"
         )
     build = (lambda: make_env(**env_args)) if env_args else make_env
+    taken = step_fields(getattr(make_env, "step", None), action_cls, bound=False) if inspect.isclass(make_env) else []
+    if taken:
+        notes.append(f"step() takes the action's fields as its own parameters ({', '.join(taken)}): each step passes them in that "
+                     f"order, not the {action_cls.__name__} object")  # fmt: skip
     if env_args:
         notes.append("the environment is built with " + ", ".join(f"{k}={v!r}" for k, v in env_args.items()) + " (env.toml's env_args)")
     scorer = OpenEnvEpisodeScorer(build, action_cls, plan, reward) if episodes else OpenEnvScorer(build, action_cls, plan)

@@ -1517,6 +1517,10 @@ def test_repro_says_why_no_row_can_be_replayed():
     assert "not stored" in repro.why_none([row("P10", "")], stored, None)
     assert repro.why_none([row("X1", "t", passed=True)], stored, None) == "no probe row failed"
     assert "asked for" in repro.why_none([row("X1", "t")], stored, ["P5"])
+    # a fixed strategy judged by its mean never fails one by one: named with its variant it is replayed all the same
+    lazy = [{**row("X1", "t", passed=True), "expected": "lazy"}]
+    assert repro.select(lazy, stored, ["X1"], 3) == [] and "named with its variant" in repro.why_none(lazy, stored, ["X1"])
+    assert [case["variant"] for case in repro.select(lazy, stored, ["X1/v"], 3)] == ["v"]
 
 
 def test_a_long_conversation_keeps_the_replies_whole():

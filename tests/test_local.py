@@ -414,6 +414,25 @@ def test_the_commit_of_a_cloned_source_is_recorded(tmp_path: Path):
     (clone / "app.py").write_text("x = 2\n")
     assert runner.source_commit(str(clone)) == f"{head} with local changes"
     git("checkout", "-q", "app.py", cwd=clone)
+    # bytecode the repository tracks is rewritten when the audit imports the code: not a change to the source
+    (clone / "__pycache__").mkdir()
+    (clone / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"old")
+    git("add", "-f", "__pycache__/app.cpython-312.pyc", cwd=clone)
+    git("commit", "-q", "-m", "bytecode", cwd=clone)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=clone, capture_output=True, text=True).stdout.strip()
+    (clone / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"new")
+    assert runner.source_commit(str(clone)) == head
+    # a run on a local copy keeps the results stored for the release; a second such run leaves that copy alone
+    out = tmp_path / "audit"
+    out.mkdir()
+    assert runner.keep_release_run(out, True) == ""  # nothing stored yet
+    (out / "probe-results.json").write_text(json.dumps({"meta": {"environment": "x"}, "results": []}))
+    (out / "summary.md").write_text("release")
+    assert runner.keep_release_run(out, False) == "" and not (out / "release-run").exists()
+    assert "kept in release-run/" in runner.keep_release_run(out, True) and (out / "release-run" / "summary.md").read_text() == "release"
+    (out / "probe-results.json").write_text(json.dumps({"meta": {"environment": "x", "source": "/copy"}, "results": []}))
+    (out / "summary.md").write_text("copy")
+    assert runner.keep_release_run(out, True) == "" and (out / "release-run" / "summary.md").read_text() == "release"
     # A Git LFS file fetched in place of its pointer (init does that for a Space) is the commit's own content.
     (clone / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
     (clone / "data.bin").write_text("version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 4\n")

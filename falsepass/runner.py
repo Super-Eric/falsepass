@@ -198,6 +198,31 @@ def scored_rows(adapter: Adapter, examples: list) -> dict[str, dict[str, str]]:
     return {ex.key: digests for ex in examples if isinstance(ex.raw, Mapping) and (digests := field_digests(ex.raw))}
 
 
+RELEASE_RUN = "release-run"
+
+
+def keep_release_run(out: Path, patched: bool) -> str:
+    """A run on a local copy (--source) is about to replace the stored results of a run on the
+    release: those are copied to `release-run/` first, so nothing measured on the release is lost.
+    Returns the note for the results, '' when there is nothing to keep."""
+    import shutil
+
+    stored = out / "probe-results.json"
+    if not patched or not stored.is_file():
+        return ""
+    try:
+        if json.loads(stored.read_text()).get("meta", {}).get("source"):
+            return ""  # the stored run was a copy's too: the release's results, if kept, stay where they are
+    except ValueError:
+        return ""
+    (out / RELEASE_RUN).mkdir(exist_ok=True)
+    for name in ("probe-results.json", "completions.json", "summary.md"):
+        if (out / name).is_file():
+            shutil.copy2(out / name, out / RELEASE_RUN / name)
+    return (f"this run audited a local copy (--source); the results stored for the release before it are kept in {RELEASE_RUN}/ "
+            "(probe-results.json, completions.json, summary.md). Audit again without --source to make the release's results current")
+
+
 def source_commit(folder: str | None) -> str:
     """The git commit of a local source folder (a cloned Space, a checkout), with a mark when tracked
     files in it differ from that commit: which bytes were audited. '' outside a git work tree, and
@@ -224,6 +249,8 @@ def source_commit(folder: str | None) -> str:
             fields = done.stdout.split("\0") if done.returncode == 0 else []
             lfs = {fields[i] for i in range(0, len(fields) - 2, 3) if fields[i + 2] == "lfs"}
             changed = [name for name in changed if name not in lfs]
+        # bytecode a repository tracks is rewritten by the audit's own import of the code: not a change to the source
+        changed = [name for name in changed if not name.endswith((".pyc", ".pyo"))]
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return head + (" with local changes" if changed else "")
@@ -492,6 +519,9 @@ def run(
     }
     if release_note:
         payload["meta"]["notes"] = [*payload["meta"].get("notes", []), release_note]
+    if kept := keep_release_run(out, bool(payload["meta"].get("source"))):
+        payload["meta"]["notes"] = [*payload["meta"].get("notes", []), kept]
+        print(f"falsepass: {kept}", file=sys.stderr, flush=True)
     used = dict.fromkeys(r.completion_id for r in results if r.completion_id)  # in result order, whatever ran first
     (out / "completions.json").write_text(
         json.dumps({k: probes.STORE[k] for k in used if k in probes.STORE}, ensure_ascii=True)

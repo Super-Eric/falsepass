@@ -11,6 +11,10 @@ def test_header_lines_are_ignored_and_only_changed_lines_are_reported():
     assert [(c.before, c.after) for c in found] == [("B 0.0", "B 1.0")]
     assert verify.describe([]).startswith("no line changed")
     assert "+ B 1.0" in verify.describe(found)
+    # what the patch leaves as it was is listed too: a case still paid is the next thing to read
+    kept = verify.unchanged(verify.body(stored), found)
+    assert kept == ["A 1.0", "C 0.5"] and verify.describe(found, kept).endswith("2 line(s) unchanged, the same as in the stored run:\n    A 1.0\n    C 0.5")
+    assert verify.unchanged(["A", "A", "B"], [verify.Change("A", "Z")]) == ["A", "B"]
 
 
 def test_the_stored_install_line_is_reused_with_the_package_swapped(tmp_path: Path):

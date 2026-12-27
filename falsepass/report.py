@@ -456,6 +456,7 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
         **extra,
         "environment": meta["environment"],
         **({"audited_copy": f"{meta['source']}: a local copy (--source), not the release"} if meta.get("source") else {}),
+        **({"reward_scale_note": scale} if (scale := reward_scale_note(meta)) else {}),
         "meta": {  # the rest of the run's metadata is in probe-results.json
             **{k: meta[k] for k in ("date", "falsepass", "versions", "examples", "max_reward", "notes", "source", "commit") if k in meta},
             "adapter": {k: adapter[k] for k in ("format", "answers", "turns", "validity", "note") if adapter.get(k)}
@@ -655,14 +656,18 @@ def _weight_lines(meta: dict[str, Any], results: list[dict[str, Any]] | None = N
                f"{_fmt(pooled)} of the reference." if (pooled := pooled_share(results or [], scaled.get("points") or {},
                                                                               headline(results)["lazy_policy_via"] if results else None)) is not None else "")
         ]
+    return [f"- **Reward scale:** {note}"] if (note := reward_scale_note(meta)) else []
+
+
+def reward_scale_note(meta: dict[str, Any]) -> str:
+    """Said when the rubric can pay more than the reference earned: "of 1" is then not "of a full solution"."""
     positive = sum(w for w in (meta.get("weights") or {}).values() if w and w > 0)
-    if positive > meta["max_reward"] + 1e-9:
-        return [
-            f"- **Reward scale:** the rubric's positive weights sum to {_fmt(positive)}, but the reference "
-            f"earned {_fmt(meta['max_reward'])}. Check what the `answer` field really is before reading the "
-            "numbers below as fractions of a full solution."
-        ]
-    return []
+    if not isinstance(meta.get("max_reward"), (int, float)) or positive <= meta["max_reward"] + 1e-9:
+        return ""
+    return (f"the rubric's positive weights sum to {_fmt(positive)}, but the reference earned {_fmt(meta['max_reward'])}, and "
+            f"every figure is read against that {_fmt(meta['max_reward'])} (`max_reward`). Either the `answer` field is not the "
+            "whole solution, or a term pays for something the reference does not hold (a second thing the prompt asks for, "
+            "such as a confidence): a reply above the reference earned such a term, and the reward-terms table says which.")
 
 
 def _adapter_lines(adapter: Any) -> list[str]:
