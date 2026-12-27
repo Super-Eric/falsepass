@@ -26,7 +26,8 @@ def headline(results: list[dict[str, Any]]) -> dict[str, Any]:
     # A closed label set: what always saying one label earns (A1's constant rows). A correct grader pays it the
     # share of tasks that hold the label, so it is reported next to the lazy-policy reward, not inside it.
     base_value, base_via = lazy_policy([r for r in results if base_rate(r) and r["score"] is not None and not not_an_action(r)])
-    of_base = [r for r in results if base_via and f'{r["probe"]} {r["name"]}/{r["variant"]}' == base_via and r["score"] is not None]
+    of_base = [r for r in results if base_via and f'{r["probe"]} {r["name"]}/{r["variant"]}' == base_via and r["score"] is not None
+               and not not_an_action(r)]
     elsewhere = [r for r in of_base if OWN_LABEL not in (r.get("detail") or "")]  # tasks whose reference is another label
     return {
         "lazy_policy_reward": lazy_value,

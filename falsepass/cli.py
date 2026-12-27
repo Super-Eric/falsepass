@@ -140,8 +140,10 @@ def resolves(command: list[str]) -> bool:
     cut = next((i for i in range(len(command) - 2) if command[i : i + 3] == ["python", "-P", "-m"]), None)
     if cut is None or "uv" not in command[:cut]:
         return True
+    print("falsepass: the run ended before falsepass started in its virtualenv; asking uv whether the requirements can be "
+          "installed together (three minutes at most) ...", file=sys.stderr)  # fmt: skip
     try:
-        probe = subprocess.run([*command[:cut], "python", "-c", "pass"], capture_output=True, text=True, errors="replace", check=False, timeout=600)
+        probe = subprocess.run([*command[:cut], "python", "-c", "pass"], capture_output=True, text=True, errors="replace", check=False, timeout=180)
     except (OSError, subprocess.TimeoutExpired):
         return True
     return not (probe.returncode and UNRESOLVED in probe.stderr)
@@ -151,18 +153,23 @@ def run_watched(command: list[str], audit_dir: Path, rebuild: Any = None) -> int
     """Run the isolated command. When uv cannot resolve the requirements together it names
     packages, not what to change: this adds the env.toml lines that decide. An OpenEnv folder
     whose own uv.lock holds another openenv release (`openenv_locked`) is tried once more with
-    that one, written to env.toml (and taken back when that does not resolve either)."""
+    that one, written to env.toml (and taken back unless falsepass started with it)."""
     import tempfile
     import time
 
     from falsepass.runner import LAUNCHED_AT
 
+    began = {"last": False}  # whether falsepass started in the virtualenv of the last run, also when it was interrupted
+
     def once(words: list[str]) -> tuple[int, bool]:
+        began["last"] = False
         with tempfile.TemporaryDirectory(prefix="falsepass-started-") as folder:
             marker = Path(folder) / "started"
-            # LAUNCHED_AT: the runner reports the set-up time
-            code = subprocess.call(words, env={**os.environ, LAUNCHED_AT: str(time.time()), STARTED: str(marker)})
-            return code, bool(code) and not marker.exists() and not resolves(words)
+            try:  # LAUNCHED_AT: the runner reports the set-up time
+                code = subprocess.call(words, env={**os.environ, LAUNCHED_AT: str(time.time()), STARTED: str(marker)})
+            finally:
+                began["last"] = marker.exists()
+            return code, bool(code) and not began["last"] and not resolves(words)
 
     code, unresolved = once(command)
     if not unresolved:
@@ -178,10 +185,17 @@ def run_watched(command: list[str], audit_dir: Path, rebuild: Any = None) -> int
             print(f"falsepass: {current} does not install together with the folder's own requirements (uv's message is above). "
                   f"Trying once more with the release in the folder's uv.lock, {locked}: it is now the `openenv` line of {toml}.",
                   file=sys.stderr)  # fmt: skip
-            code, unresolved = once(rebuild())
-            if not unresolved:
+            try:
+                code, unresolved = once(rebuild())
+            finally:
+                if not began["last"]:  # nothing ran with the other release (also after an interrupt): env.toml is as it was
+                    toml.write_text(text)
+            if began["last"]:
                 return code
-            toml.write_text(text)  # the other release was not what stood in the way: env.toml is as it was
+            if not unresolved:
+                print(f"falsepass: with {locked} the requirements can be installed together, but the run ended before falsepass "
+                      f"started (uv's message is above); the `openenv` line of {toml} is {current} again.", file=sys.stderr)  # fmt: skip
+                return code
             print(f"falsepass: {locked} does not install with them either; the `openenv` line of {toml} is {current} again.", file=sys.stderr)
     fields = "`openenv` (the openenv release), `extra` (the folder's other requirements) and `python`" if env.get("framework") == "openenv" \
         else "`extra`, `verifiers` or the framework's own line, and `python`"
@@ -704,12 +718,55 @@ def missing_audit(env: str, needs: str = "env.toml") -> int:
     return 1
 
 
+def given_settings(args) -> tuple[dict[str, str], dict[str, Any], str]:
+    """`--var` and `--env-arg` as given: (the variables, the keyword arguments, what is wrong with
+    one of them or ''). Read before anything is cloned or written, so a refused call leaves nothing behind."""
+    variables: dict[str, str] = {}
+    env_args: dict[str, Any] = {}
+    for setting in getattr(args, "vars", None) or []:
+        name, equals, value = setting.partition("=")
+        if not equals or not name.strip():
+            return {}, {}, f"--var takes NAME=VALUE, not {setting!r}"
+        if value and (value.startswith(("./", "../", "~")) or Path(value).exists()) and not Path(value).expanduser().is_absolute():
+            value = str(Path(value).expanduser().resolve())  # a path given relative to here: the runs start elsewhere
+        variables[name.strip()] = value
+    for setting in getattr(args, "env_args", None) or []:
+        name, equals, value = setting.partition("=")
+        if not equals or not name.strip().isidentifier():
+            return {}, {}, f"--env-arg takes NAME=VALUE (a keyword the environment class is built with), not {setting!r}"
+        try:
+            parsed = json.loads(value)  # 3, true, 0.5, "text", [1, 2]; anything else is the text itself
+        except ValueError:
+            parsed = value
+
+        def plain(item: Any) -> bool:  # what a TOML inline table holds: no null, no NaN or Infinity
+            return isinstance(item, (str, int, bool)) or isinstance(item, float) and item == item and abs(item) != float("inf")
+
+        if not (plain(parsed) or isinstance(parsed, list) and all(plain(item) for item in parsed)):
+            import shlex
+
+            return {}, {}, (f"--env-arg {name.strip()} takes text, a number, true/false or a list of them (env.toml holds it), "
+                            f"not {value!r}; to pass it as text: --env-arg {shlex.quote(name.strip() + '=' + json.dumps(value))}")  # fmt: skip
+        env_args[name.strip()] = parsed
+    for flag, table in (("--var", variables), ("--env-arg", env_args)):
+        for key, value in table.items():
+            try:
+                tomllib.loads(f"x = {{{toml_value(key)} = {toml_value(value)}}}")
+            except tomllib.TOMLDecodeError as exc:
+                return {}, {}, f"{flag} {key}: env.toml cannot hold this value ({exc}); it may contain a character TOML has no form for"
+    return variables, env_args, ""
+
+
 def scaffold(args) -> int:
     import os
     import re
 
     from falsepass import hub, hud_support, inspect_support, openenv_support, reward_support
 
+    variables, env_args, wrong = given_settings(args)
+    if wrong:
+        print(f"falsepass: {wrong}", file=sys.stderr)
+        return 2
     local = Path(args.env_id)
     space = re.match(r"^(?:hf:|https?://huggingface\.co/spaces/)([\w.-]+)/([\w.-]+?)/?$", args.env_id)
     fresh_clone = False
@@ -775,32 +832,10 @@ def scaffold(args) -> int:
         info["verifiers"] = args.verifiers
     if args.extra:
         info["extra"] = [*info.get("extra", []), *args.extra]
-    for setting in getattr(args, "vars", None) or []:
-        name, equals, value = setting.partition("=")
-        if not equals or not name.strip():
-            print(f"falsepass: --var takes NAME=VALUE, not {setting!r}", file=sys.stderr)
-            return 2
-        if value and (value.startswith(("./", "../", "~")) or Path(value).exists()) and not Path(value).expanduser().is_absolute():
-            value = str(Path(value).expanduser().resolve())  # a path given relative to here: the runs start elsewhere
-        info.setdefault("vars", {})[name.strip()] = value
-    for setting in getattr(args, "env_args", None) or []:
-        name, equals, value = setting.partition("=")
-        if not equals or not name.strip().isidentifier():
-            print(f"falsepass: --env-arg takes NAME=VALUE (a keyword the environment class is built with), not {setting!r}", file=sys.stderr)
-            return 2
-        try:
-            parsed = json.loads(value)  # 3, true, 0.5, "text", [1, 2]; anything else is the text itself
-        except ValueError:
-            parsed = value
-
-        def plain(item: Any) -> bool:  # what a TOML inline table holds: no null, no NaN or Infinity
-            return isinstance(item, (str, int, bool)) or isinstance(item, float) and item == item and abs(item) != float("inf")
-
-        if not (plain(parsed) or isinstance(parsed, list) and all(plain(item) for item in parsed)):
-            print(f"falsepass: --env-arg {name.strip()} takes text, a number, true/false or a list of them (env.toml holds it), "
-                  f"not {value!r}; quote it to pass it as text: {name.strip()}='\"{value}\"'", file=sys.stderr)  # fmt: skip
-            return 2
-        info.setdefault("env_args", {})[name.strip()] = parsed
+    if variables:
+        info.setdefault("vars", {}).update(variables)
+    if env_args:
+        info.setdefault("env_args", {}).update(env_args)
     if args.without:
         from falsepass.openenv_support import requirement_name
 
@@ -815,7 +850,13 @@ def scaffold(args) -> int:
     existing = audit_dir / "env.toml"
     if existing.is_file() and not args.force and not (args.manual or args.policies):
         old = tomllib.loads(existing.read_text())["env"]
-        asked = [k for k in ("env_args", "vars", "env_class", "action_class", "host_commands") if info.get(k) and info[k] != old.get(k)]
+        def differs(key: str) -> bool:  # by value and type: `true` is not 1, and a missing entry is an empty one
+            return json.dumps(info.get(key) or None, sort_keys=True, default=str) != json.dumps(old.get(key) or None, sort_keys=True, default=str)
+
+        named = {"env_args": env_args, "vars": variables, "env_class": getattr(args, "env_class", None),
+                 "action_class": getattr(args, "action_class", None), "host_commands": getattr(args, "host_commands", None),
+                 "extra": args.extra or args.without, "verifiers": args.verifiers, "answers": getattr(args, "answers", None)}  # fmt: skip
+        asked = [k for k, given in named.items() if given and differs(k)]
         if asked:  # the same target with another setting: without --force it would be dropped silently
             print(f"falsepass: {audit_dir} is already set up without {', '.join(asked)} as given. Pass --force to rewrite its env.toml "
                   "with them (stored results are kept until the next audit), or --name to set up a second audit next to it.",
@@ -834,11 +875,6 @@ def scaffold(args) -> int:
         print(f"falsepass: {audit_dir} already exists. Pass --force to rewrite its env.toml (stored results are kept "
               "until the next audit), or --name to set up a second audit next to it.", file=sys.stderr)  # fmt: skip
         return 1
-    if audit_dir.exists():
-        import shutil
-
-        shutil.rmtree(audit_dir / "src", ignore_errors=True)
-    audit_dir.mkdir(parents=True, exist_ok=True)
     keys = ("id", "framework", "task", "package", "version", "module", "index", "verifiers", "python", "inspect_ai", "hud",
             "openenv", "openenv_declared", "openenv_locked", "app", "env_class", "action_class", "factory", "host_commands", "dataset", "split", "dataset_config", "functions", "weights",
             "answer_column", "prompt_column", "map", "pythonpath", "source", "answers", "extra", "wheel_sha256",
@@ -853,9 +889,13 @@ def scaffold(args) -> int:
     try:
         tomllib.loads(written)
     except tomllib.TOMLDecodeError as exc:  # a value TOML cannot hold: said now, not by the next command
-        print(f"falsepass: the settings do not make a valid env.toml ({exc}); nothing was written. A value given with --var or "
-              "--env-arg may hold a character or a number TOML has no form for.", file=sys.stderr)  # fmt: skip
+        print(f"falsepass: the settings do not make a valid env.toml ({exc}); nothing was written or removed.", file=sys.stderr)
         return 2
+    if audit_dir.exists():
+        import shutil
+
+        shutil.rmtree(audit_dir / "src", ignore_errors=True)
+    audit_dir.mkdir(parents=True, exist_ok=True)
     (audit_dir / "env.toml").write_text(written)
     for source, content in info.get("sources", {}).items():  # the wheel's source, for the static pre-scan
         target = audit_dir / "src" / source

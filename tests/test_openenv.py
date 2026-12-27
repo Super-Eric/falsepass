@@ -771,6 +771,10 @@ def test_gym_tuples_are_read_alike_by_the_audit_and_the_repro_script():
         def __float__(self):
             return float(self.number)
 
+    class Refuses:
+        def __float__(self):
+            raise RuntimeError("only one element tensors can be converted to Python scalars")
+
     class Paid:
         value = Scalar(0.25)
 
@@ -796,7 +800,10 @@ def test_gym_tuples_are_read_alike_by_the_audit_and_the_repro_script():
         exec(text[start:text.index("\n\n\n", start)], scope)
     for from_tuple, number, fields in ((openenv_support._from_tuple, openenv_support._number, openenv_support._dump),
                                        (scope["_one"], scope["_number"], scope["_fields"])):
-        assert number(Scalar(0.5)) == 0.5 and number(3) == 3.0 and number(True) is None and number("1") is None and number(None) is None
+        assert number(Scalar(0.5)) == 0.5 and number(3) == 3.0 and number("1") is None and number(None) is None
+        assert number(True) == 1.0 and number(False) == 0.0  # a bool is a reward wherever one is read
+        assert number(Refuses()) is None  # a tensor of several elements raises RuntimeError: no reward, not a crash
+        assert from_tuple("step", ("plain text", True, True, {})).reward == 1.0
         stepped = from_tuple("step", (Outer(Inner("Which one?")), Scalar(0.5), False, {"progress": 1}))
         assert stepped.reward == 0.5 and stepped.done is False and stepped.metadata == {"progress": 1}
         assert stepped.model_dump() == {"question": {"text": "Which one?"}, "step": 0}  # nested: as dataclasses.asdict
@@ -804,6 +811,7 @@ def test_gym_tuples_are_read_alike_by_the_audit_and_the_repro_script():
         assert from_tuple("step", ("plain text", 1, True, "note")).model_dump() == {"observation": "plain text"}
         out = Out("Pick.", ["a", "b"], 1.0, True)
         assert from_tuple("step", out) is out and from_tuple("reset", out) is out  # the environment's own observation
+        assert fields(out) == {"prompt": "Pick.", "options": ["a", "b"], "reward": 1.0, "done": True}
         assert from_tuple("reset", ("Start here.", {"seed": 1})) == "Start here." and fields("Start here.") == {"observation": "Start here."}
         assert fields("") == {} and fields(7) == {}
     assert openenv_support._reward_value(Scalar(0.5)) == 0.5 and openenv_support._reward_value({"value": Scalar(2)}) == 2.0
@@ -856,6 +864,19 @@ def test_a_plain_class_with_gym_tuples_and_constructor_arguments_is_driven_and_r
     run = subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=120, cwd=tmp_path)
     assert run.returncode == 0, run.stderr[-2000:]
     assert run.stdout.split()[0] == "0.600000"
+    # a reward that is a bool, and one that is an object's scalar inside a dict: scored by one step as by the tuple
+    for module, reward, paid in (("bool_core", "right", (1.0, 0.0)), ("dict_core", '{"value": Half(right)}', (0.5, 0.0))):
+        other = tmp_path / module
+        other.mkdir()
+        (other / "openenv.yaml").write_text(f"spec_version: 1\nname: {module}\n")
+        half = "class Half:\n    def __init__(self, right):\n        self.right = right\n\n    def __float__(self):\n        return 0.5 if self.right else 0.0\n\n\n"
+        (other / f"{module}.py").write_text(GRID_ENV.replace("class GridEnv:", half + "class GridEnv:").replace("Paid(1.0 if right else 0.2)", reward))
+        _fresh_imports(monkeypatch, other)
+        scorer, pool, _ = openenv_support.load(str(other), 1, None, env_class=f"{module}:GridEnv", action_class=f"{module}:Move")
+        try:
+            assert (asyncio.run(scorer.score(pool[0], "right")).reward, asyncio.run(scorer.score(pool[0], "left")).reward) == paid
+        finally:
+            asyncio.run(scorer.close())
 
 
 LEVEL_APP = '''
@@ -1507,9 +1528,22 @@ def test_init_reports_the_classes_it_read_the_locked_release_and_constructor_arg
     assert env["env_args"] == {"level": "hard", "size": 3, "tag": "3", "sizes": [1, 2]} == told["env"]["env_args"]
     assert cli.main(["init", str(folder), "--json", "--force", "--env-arg", "level"]) == 2
     assert "--env-arg takes NAME=VALUE" in capsys.readouterr().err
+    kept = tmp_path / "audits" / "guess-env" / "src" / "kept.py"
+    kept.parent.mkdir(exist_ok=True)
+    kept.write_text("")
     for unheld in ("level=null", "level=NaN", "level=-Infinity", "level=1e400", 'level={"a": 1}'):  # env.toml cannot hold it
         assert cli.main(["init", str(folder), "--json", "--force", "--env-arg", unheld]) == 2
         assert "takes text, a number, true/false or a list of them" in capsys.readouterr().err
+    assert cli.main(["init", str(folder), "--json", "--force", "--env-arg", 'cfg={"a": 1}']) == 2
+    hint = capsys.readouterr().err.split("to pass it as text: --env-arg ")[1].strip()
+    import shlex
+
+    assert json.loads(shlex.split(hint)[0].partition("=")[2]) == '{"a": 1}'  # the hint, typed as it stands, passes the text
+    # a character TOML has no form for (what argv holds for an undecodable byte): refused before anything is made or removed
+    assert cli.main(["init", str(folder), "--json", "--force", "--env-arg", "level=a\udc80b"]) == 2
+    assert "--env-arg level: env.toml cannot hold this value" in capsys.readouterr().err and kept.is_file()
+    assert cli.main(["init", str(folder), "--json", "--name", "guess-lone", "--var", "TOKEN=a\udc80b"]) == 2
+    assert "--var TOKEN: env.toml cannot hold this value" in capsys.readouterr().err and not (tmp_path / "audits" / "guess-lone").exists()
     assert tomllib.loads((tmp_path / "audits" / "guess-env" / "env.toml").read_text())["env"]["env_args"]["level"] == "hard"  # untouched
     assert cli.main(["init", str(folder), "--json", "--name", "guess-emoji", "--env-arg", "mood=\U0001f600 ok"]) == 0
     capsys.readouterr()
@@ -1519,6 +1553,12 @@ def test_init_reports_the_classes_it_read_the_locked_release_and_constructor_arg
     assert "is already set up without env_args as given" in capsys.readouterr().err
     assert tomllib.loads((tmp_path / "audits" / "guess-env" / "env.toml").read_text())["env"]["env_args"]["level"] == "hard"
     assert cli.main(["init", str(folder), "--json"]) == 0 and json.loads(capsys.readouterr().out)["existing"] is True
+    # by value and type (`true` is not the stored 3, `3.0` is not 3), and for every setting the call names
+    stored = ["--env-arg", "size=3", "--env-arg", "level=hard", "--env-arg", 'tag="3"', "--env-arg", "sizes=[1, 2]"]
+    for other, named in ((["--env-arg", "size=true"], "env_args"), (["--env-arg", "size=3.0"], "env_args"), (["--with", "numpy==1.26.4"], "extra")):
+        assert cli.main(["init", str(folder), "--json", *stored, *other]) == 1
+        assert f"is already set up without {named} as given" in capsys.readouterr().err
+    assert cli.main(["init", str(folder), "--json", *stored]) == 0 and json.loads(capsys.readouterr().out)["existing"] is True
     bare = tmp_path / "bare_env"
     bare.mkdir()
     (bare / "openenv.yaml").write_text("spec_version: 1\nname: bare_env\n")
@@ -1550,7 +1590,7 @@ if any(a == "openenv==1.2.0" or a.startswith("bad-") for a in args):
     sys.exit(1)
 if args[-2:] == ["-c", "pass"]:
     sys.exit(0)
-if "crash-before-start" in args:
+if "crash-before-start" in args or any(a.startswith("crashy-") for a in args):
     sys.stderr.write("boom\\n")
     sys.exit(2)
 open(os.environ["FALSEPASS_STARTED_FILE"], "w").close()
@@ -1593,7 +1633,14 @@ sys.exit(3 if "exit-3" in args else 0)
     assert cli.run_watched(command("exit-3"), audit, command) == 3
     assert capfd.readouterr().err == "falsepass: ran\n" and len(calls()) == 1
     assert cli.run_watched(command("crash-before-start"), audit, command) == 2
-    assert capfd.readouterr().err == "boom\n" and len(calls()) == 2
+    said = capfd.readouterr().err
+    assert said.startswith("boom\nfalsepass: the run ended before falsepass started") and said.count("\n") == 2 and len(calls()) == 2
+    # the locked release installs, but the run with it ends before falsepass starts: nothing ran with it, the line is put back
+    toml.write_text('[env]\nid = "local/pinned"\nframework = "openenv"\nopenenv = "openenv==1.2.0"\nopenenv_locked = "crashy-openenv==1"\n')
+    assert cli.run_watched(command(), audit, command) == 2
+    said = capfd.readouterr().err
+    assert "with crashy-openenv==1 the requirements can be installed together, but the run ended before falsepass started" in said
+    assert "nothing ran: uv could not" not in said and tomllib.loads(toml.read_text())["env"]["openenv"] == "openenv==1.2.0" and len(calls()) == 4
     assert cli.resolves([sys.executable, "-c", "pass"])  # not a uv command: nothing to ask
 
 

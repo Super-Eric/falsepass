@@ -1379,7 +1379,9 @@ def json_union_reply(answer: str, references: list[str]) -> str:
     becomes one object built the same way from the lists' members (each key at its most common
     value, its lists filled likewise). An element only one reference holds is that task's own
     answer and is left out, so a policy that knows the label set and no answer could write this
-    reply. '' when no list gains an element, and when fewer than three references share the keys."""
+    reply. '' when it would be the majority's reply again (the same lists, in any order), and when
+    fewer than three references share the keys; a list can also come out shorter than the majority's,
+    when that one holds elements no second reference has."""
     import json
 
     base = json_most_common_reply(answer, references)
@@ -1535,10 +1537,12 @@ def constant_labels(adapter: Adapter) -> dict[str, str]:
         return {}
     labels = [label for label in getattr(adapter, "common_labels", None) or list(adapter.labels)[:6] if str(label).strip()]
     shorts = [re.sub(r"[^\w.+-]+", "_", str(label)).strip("_") for label in labels]
+    ranked = {f"label_{rank}" for rank in range(1, len(labels) + 1)}
     rows: dict[str, str] = {}
     for rank, (label, short) in enumerate(zip(labels, shorts), 1):
-        # two labels that would share a name (`<5` and `>5`, `C` and `C#`) are both named by rank, so neither is dropped
-        plain = 0 < len(short) <= 20 and not re.search(r"[{}\[\]\n]", str(label)) and shorts.count(short) == 1
+        # two labels that would share a name (`<5` and `>5`, `C` and `C#`), and a label spelled like a rank's name
+        # (`label_2`), are named by rank, so no row is dropped
+        plain = 0 < len(short) <= 20 and not re.search(r"[{}\[\]\n]", str(label)) and shorts.count(short) == 1 and short not in ranked
         rows["constant=" + (short if plain else f"label_{rank}")] = label
     return rows
 

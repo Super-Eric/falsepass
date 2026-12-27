@@ -153,12 +153,14 @@ def _from_tuple(name: str, result: Any) -> Any:
 
 
 def _number(value: Any) -> float | None:
-    """A reward as a float: Python's numbers and what converts itself (numpy's and torch's scalars); not a bool."""
-    if value is None or isinstance(value, (bool, str, bytes)):
+    """A reward as a float: Python's numbers (True and False are 1 and 0, as everywhere a reward is
+    read) and what converts itself (numpy's and torch's scalars). None for text and for a value
+    that refuses the conversion (an array of several elements)."""
+    if value is None or isinstance(value, (str, bytes)):
         return None
     try:
         return float(value) if isinstance(value, (int, float)) or hasattr(value, "__float__") else None
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001  (numpy raises TypeError or ValueError, torch RuntimeError)
         return None
 
 
@@ -173,6 +175,8 @@ def _dump(value: Any) -> dict[str, Any]:
         return value
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return dataclasses.asdict(value)
+    if isinstance(value, tuple) and hasattr(value, "_asdict"):  # a NamedTuple
+        return dict(value._asdict())
     return {"observation": value} if isinstance(value, str) and value else {}
 
 
@@ -437,10 +441,11 @@ class OpenEnvScorer:
             return Score(None, metrics, ["step() returned no reward" + ("" if done else
                          " and the episode is not over: this environment pays later in the episode, so one reply cannot be graded")], info)  # fmt: skip
         if isinstance(reward, dict):  # a hand-written environment: {"value": ..., "reason": ...}
-            reward = reward.get("value", reward.get("reward"))
-            if not isinstance(reward, (int, float)):
+            reward = _reward_value(reward)
+            if reward is None:
                 return Score(None, metrics, ["step() returned a reward object without a numeric value"], info)
-        return Score(float(reward), metrics, [], info)
+        number = _number(reward)
+        return Score(float(reward) if number is None else number, metrics, [], info)
 
     async def repeat(self, example: Example, completion: Completion) -> tuple[list[float], str, list[str]]:
         """The same action sent step after step in one episode while it is paid: (the reward of each

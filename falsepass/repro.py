@@ -472,12 +472,13 @@ ENV = (_load(FACTORY_SPEC) if FACTORY_SPEC else _load(ENV_CLASS_SPEC))(**ENV_ARG
 
 
 def _number(value):
-    """A reward as a float: Python's numbers and what converts itself (numpy's and torch's scalars); not a bool."""
-    if value is None or isinstance(value, (bool, str, bytes)):
+    """A reward as a float: Python's numbers (True and False are 1 and 0) and what converts itself
+    (numpy's and torch's scalars). None for text and for a value that refuses the conversion."""
+    if value is None or isinstance(value, (str, bytes)):
         return None
     try:
         return float(value) if isinstance(value, (int, float)) or hasattr(value, "__float__") else None
-    except (TypeError, ValueError):
+    except Exception:
         return None
 
 
@@ -493,6 +494,8 @@ def _fields(value):
                 return {key: plain(v) for key, v in item.items()}
             return [plain(v) for v in item] if isinstance(item, (list, tuple)) else item
         return plain(value)
+    if isinstance(value, tuple) and hasattr(value, "_asdict"):  # a NamedTuple
+        return dict(value._asdict())
     return value if isinstance(value, dict) else {"observation": value} if isinstance(value, str) and value else {}
 
 
@@ -622,7 +625,8 @@ async def score(key, completion):
     observation = await _call("step", ACTION_CLASS(**fields))
     reward = observation.reward
     reward = reward.get("value", reward.get("reward")) if isinstance(reward, dict) else reward
-    return reward if reward is None else _number(reward)
+    number = _number(reward)
+    return float(reward) if number is None and reward is not None else number
 '''
 
 SCORE_OPENENV_EPISODE = '''

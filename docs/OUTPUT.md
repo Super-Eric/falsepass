@@ -181,13 +181,16 @@ The headline numbers:
   the reference answer. On a closed answer set, one fixed label earns its share of the
   dataset under any correct grader. That base rate is measured apart and is not part of
   the lazy-policy reward: A1's `constant=<label>` rows say each of the six most frequent
-  labels on every task (`constant=label_<rank>` for a long or structured label), and the
+  labels on every task (`constant=label_<rank>` for a long or structured label and for one
+  whose name another label would share), and the
   headline carries the best of them as `constant_label_reward`, with `constant_label_via`,
   `constant_label_tasks` (a pair `[tasks whose reference is that label, tasks it ran on]`:
   the share a correct grader pays) and `constant_label_paid_elsewhere` (`[tasks where it
   still earned something, tasks whose reference is another label]`). A first number above
   zero there is partial credit or a defect: read those rows. The summary's lazy-policy line
-  says which.
+  says which. An OpenEnv action with a decision field is measured by O1's `fixed_choice`
+  rows instead, and those are counted in the lazy-policy reward: read it there against the
+  label's share of the tasks.
 - **false-fail rate**: the share of known-good completions denied full reward. Some of
   these are deliberate strictness about format; read the variant names.
 - **near misses paid** (`near_misses_paid`, `near_misses_paid_via`; only when there are

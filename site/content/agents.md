@@ -609,7 +609,9 @@ What to check in the results and how to steer the run:
   `constant_label_tasks` is `[tasks whose reference is that label, tasks it ran on]`, and
   `constant_label_paid_elsewhere` is `[tasks where it still earned something, tasks whose
   reference is another label]`. Only a label paid where it is not the reference says
-  something about the grader.
+  something about the grader. (An OpenEnv action with a decision field is measured by O1's
+  `fixed_choice` rows instead, and those do count in `lazy_policy_reward`: compare it with
+  the label's share of the tasks.)
 - **`false_fail_rate`**: correct answers refused. Some of it is deliberate strictness.
 - **`static_hints` with `verdict: confirmed`**: a probe of the kind that targets the hint failed
   somewhere in the run, so this is the line to read first. It does not show that the line ran:

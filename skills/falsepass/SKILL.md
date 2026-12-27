@@ -71,7 +71,8 @@ check reads the source and is not a sandbox: a Space you do not trust belongs in
   share of the tasks under any correct grader: `constant_label_reward` is that base rate
   as measured (A1's `constant=<label>` rows), kept out of the lazy figure; a constant
   label paid where it is not the reference (`constant_label_paid_elsewhere`) is worth
-  reading.
+  reading. For an OpenEnv decision field the fixed labels are O1's rows, which do count
+  in the lazy figure: compare it with the label's share of the tasks.
 - `false_fail_rate`: correct answers refused. Read the variant names: rejecting
   `\boxed{6.}` or lower-case letters can be deliberate strictness.
 - `static_hints` with `verdict: confirmed` point at the line that likely causes a failure.

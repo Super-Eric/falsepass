@@ -599,12 +599,19 @@ def test_auto_adapter_infers_format_and_wrong_answers():
     assert "it also earned something on 6 of the 6 where it is not the reference: read those rows" in report._constant_label_clause(generous)
     assert "constant_label_reward" not in report.headline([{**vars(r), "expected": r.expected.value, "errors": []}
                                                            for r in rows if not r.variant.startswith("constant=")])
+    # rows the action class refused are in neither count, as they are not in the reward
+    turned_away = {id(r) for r in [r for r in constant if probes.OWN_LABEL not in r.detail][:3]}
+    refused = [{**vars(r), "expected": r.expected.value, "errors": [],
+                **({"metrics": {"not_an_action": 1.0}, "score": 0.0} if id(r) in turned_away else {})} for r in rows]
+    assert report.headline(refused)["constant_label_tasks"] == [2, 5] and report.headline(refused)["constant_label_paid_elsewhere"] == [0, 3]
     assert all(not term for term, *_ in report.term_leak([{**vars(r), "expected": r.expected.value, "metrics": {"exact": r.score}}
                                                           for r in constant], {}))  # base-rate rows say nothing about a term
     # labels that would share a row name are named by rank, so neither is dropped; a blank label is no label to say
     adapter.common_labels = ["<5", ">5", "C", "C#", "", "D"]
     assert probes.constant_labels(adapter) == {"constant=label_1": "<5", "constant=label_2": ">5", "constant=label_3": "C",
                                                "constant=label_4": "C#", "constant=D": "D"}
+    adapter.common_labels = ["label_2", "{x}"]  # a label spelled like a rank's name
+    assert probes.constant_labels(adapter) == {"constant=label_1": "label_2", "constant=label_2": "{x}"}
     adapter.common_labels = [""]  # a pool without references
     assert probes.constant_labels(adapter) == {}
     adapter.closed = False
