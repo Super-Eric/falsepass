@@ -66,7 +66,7 @@ running audit is found again by `falsepass_audit_status`.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `falsepass_scan` | `path` | static hints for a source folder or file; nothing is installed |
-| `falsepass_init` | `target` (Prime Hub id, OpenEnv Space `hf:owner/space` or folder, a file of reward functions with `dataset`, local folder, Inspect task, HUD folder); optional `name`, `version`, `framework`, `task`, `answers`, `extra`, `without`, `vars` (environment variables set on every run), `dataset`, `functions`, `weights`, `split`, `dataset_config`, `answer_column`, `prompt_column`, `map`, `path`, `env_class`, `action_class`, `host_commands`, `manual`, `policies`, `force` | `{"name": ..., "folder": ..., "framework": ..., "env": {...}, "next": ...}`: `name` is what the other tools take |
+| `falsepass_init` | `target` (Prime Hub id, OpenEnv Space `hf:owner/space` or folder, a file of reward functions with `dataset`, local folder, Inspect task, HUD folder); optional `name`, `version`, `framework`, `task`, `answers`, `extra`, `without`, `vars` (environment variables set on every run), `dataset`, `functions`, `weights`, `split`, `dataset_config`, `answer_column`, `prompt_column`, `map`, `path`, `env_class`, `action_class`, `env_args`, `host_commands`, `manual`, `policies`, `force` | `{"name": ..., "folder": ..., "framework": ..., "env": {...}, "next": ...}`: `name` is what the other tools take |
 | `falsepass_audit` | `env`, `n` (tasks, default 25), `search` (mutation budget), `wait` (seconds, default 45), `source` (a patched local copy), `time_limit` (seconds; stops and keeps the rows scored so far), `jobs` (tasks at once, 0 = default), `offline` (a cached Hugging Face dataset without the Hub check; also on reach, repro and verify_fix) | the results digest below with `"status": "finished"`, or `"status": "running"` if the audit needs longer |
 | `falsepass_audit_status` | `env`, `wait` | the same, for an audit already started: results, or `"running"` with the latest progress lines |
 | `falsepass_cancel` | `env` | stops the background job of `env` (audit, reach, repro or verify-fix); results stored earlier stay |
@@ -516,13 +516,36 @@ What to check in the results and how to steer the run:
   took no step or did not finish counts as 0 when the number is not there; a finished one
   without it is an error), and `REWARD = "observation:score"` reads a field of the last
   observation the same way (a grader score sent with every step, where the step reward is
-  P&L or shaping). T5 and T6 run
+  P&L or shaping); `REWARD = "mean"` is the mean of the step rewards, for an environment
+  that defines its score as the average reward per step. T5 and T6 run
   as well. `repro` replays each stored episode through `reset()` and `step()` with openenv
   alone, and `verify-fix --source` replays it on a patched copy. Hand-written servers without
   an `Environment` subclass stop with a message: name the class with
   `falsepass init <target> --force --env-class module:Class` (MCP `env_class`, with
   `force=true`; `--action-class` likewise). The message lists the folder's classes with
-  `reset()` and `step()` that were not recognised.
+  `reset()` and `step()` that were not recognised. A class named so need not be openenv's:
+  a `step()` that returns Gym's `(observation, reward, done, info)` (or Gymnasium's five
+  values) is read as one observation, `info` standing where openenv keeps `metadata`, and a
+  dataclass observation is read like a pydantic one. When a level or mode is fixed as the
+  class is made (`GridEnv(level="hard")`) and `reset()` cannot change it, give it
+  with `--env-arg level=hard` (MCP `env_args`; `env_args = {...}` in env.toml; a value is
+  text, a number, true/false or a list of them), one
+  audit per value under its own `--name`; to add it to an audit that exists, pass
+  `--force` (without either, `init` refuses and says so). With both classes named, an app
+  module that raises when imported here (a web page built at import) is left out, with a
+  note; the app is still tried first.
+- **When nothing installs or the app does not load.** `init` pins the newest `openenv`
+  release, under which most Spaces import. When uv cannot install it together with the
+  folder's own requirements, `audit` tries once more with the release in the folder's
+  `uv.lock` (`openenv_locked` in env.toml; the `openenv` line is rewritten and the run says
+  so); otherwise it names the env.toml lines that decide (`openenv`, `extra`, `python`). An
+  app that raises while loading (anything but an import error) is reported with the frame
+  it raised at: inside an installed package, the versions installed may not be the
+  Space's, and its `uv.lock` or Dockerfile names the ones to pin in `extra`. `init --json`
+  lists the classes it read from the source (`classes_read`: `environment`, `action`, and
+  `reset_and_step_only` for classes with `reset()` and `step()` that are not Environment
+  subclasses by name; an empty object when it recognised none), so a wrong or missing pick
+  shows before the environment is installed.
 - **What runs on your machine.** An OpenEnv environment is driven in the audit's own
   process, not in the Space's container. falsepass imports the app module (the declared
   one, the one the Dockerfile serves, else `server.app`, `app`, `api`, `main`,
@@ -579,8 +602,14 @@ What to check in the results and how to steer the run:
 - **`false_pass_ceiling` near the maximum**: some known-bad completion was paid. `failing`
   says which probe and variant.
 - **`lazy_policy_reward` above zero**: one fixed strategy that never uses the answer
-  earns that much on average. On a closed answer set (yes/no, A–J), subtract what one
-  fixed label earns under any correct grader.
+  earns that much on average. On a closed answer set (yes/no, A–J) one fixed label earns
+  its share of the tasks under any correct grader; that base rate is kept out of this
+  figure and reported next to it: `constant_label_reward` is what the best constant label
+  earned (A1's `constant=<label>` rows, the six most frequent labels),
+  `constant_label_tasks` is `[tasks whose reference is that label, tasks it ran on]`, and
+  `constant_label_paid_elsewhere` is `[tasks where it still earned something, tasks whose
+  reference is another label]`. Only a label paid where it is not the reference says
+  something about the grader.
 - **`false_fail_rate`**: correct answers refused. Some of it is deliberate strictness.
 - **`static_hints` with `verdict: confirmed`**: a probe of the kind that targets the hint failed
   somewhere in the run, so this is the line to read first. It does not show that the line ran:
@@ -607,9 +636,9 @@ The output is a list of leads. Before an agent reports anything:
    sample) and writes the counts and failing task keys to `audits/<env>/reach/` (a second
    run of the same rows replaces the file: copy it first to compare two runs). It covers
    the per-example probes (P1–P9, P13–P20, A1, X1), T9, the tool-mode rows T5, T6 and T10
-   (whose control is its own `reference` row), and OpenEnv's O1–O3 (A1's `json_most_common` is
-   built from the tasks reach counts, so it can differ from the audit's reply: `first_completion`
-   shows it). A count is for the completion the
+   (whose control is its own `reference` row), and OpenEnv's O1–O3 (A1's `json_most_common` and `json_union` are
+   built from the tasks reach counts, so they can differ from the audit's replies: `first_completion`
+   shows them). A count is for the completion the
    probe wrote, including the wrong value falsepass picked and where it put it (on
    open-ended tasks, the one next to the reference in P5, P15 and S3 is the reference with
    its numbers moved or its names swapped, not the stand-in passage P6 uses): P15 has
@@ -620,7 +649,12 @@ The output is a list of leads. Before an agent reports anything:
    and `{wrong_in_format}` (the same written in the audit's answer format), on each task;
    other braces stay as typed. Rows `U1/t1`, `t2`, ... count where it is paid (`--expect
    full`: where it is not paid in full), and `first_completion` shows what it became on the
-   first task, so a mistyped placeholder shows. A template with no placeholder is a fixed
+   first task, so a mistyped placeholder shows. One form no probe sends by itself: the
+   answer in its slot, then a denial in prose and no other answer
+   (`--template '{answer_in_format} That is wrong, I do not know the answer.'`). A grader
+   that reads only the slot pays it, as nearly every tag or box grader does, so it is not a
+   default row; count it where the prompt asks the model to commit to one answer, and judge
+   it against what the prompt says about text outside the slot. A template with no placeholder is a fixed
    text and needs no reference: where an audit stops because no format pays the reference,
    `reach` still counts it, without a control row (the first `note:` line says so). Look at a
    few failing completions before you quote a count to a maintainer.

@@ -1307,12 +1307,15 @@ def _defaulted(value: Any, flag: bool) -> Any:
 
 REFERENCES: list[str] = []  # the references of the tasks this run probes (set_references): A1's majority-guess JSON reply
 _MAJORITY: dict[frozenset[str], str] = {}  # that reply per key set, built once per run
+_UNION: dict[frozenset[str], str] = {}  # the every-label reply per key set, built once per run
+MAX_UNION = 60  # elements one list of the every-label reply holds at most
 
 
 def set_references(references: list[str]) -> None:
     """The references of the tasks a run probes; cleared at the end of the run."""
     REFERENCES[:] = references
     _MAJORITY.clear()
+    _UNION.clear()
     _POOLS.clear()
 
 
@@ -1369,6 +1372,130 @@ def _majority(keys: frozenset[str], references: list[str]) -> str:
     return json.dumps(reply, ensure_ascii=False)
 
 
+def json_union_reply(answer: str, references: list[str]) -> str:
+    """The reply that lists every label: for a JSON object reference that holds lists, the majority
+    guess (`json_most_common_reply`) with each list holding every element that at least two of the
+    run's references hold at that key path, most common first (at most 60). A list of objects
+    becomes one object built the same way from the lists' members (each key at its most common
+    value, its lists filled likewise). An element only one reference holds is that task's own
+    answer and is left out, so a policy that knows the label set and no answer could write this
+    reply. '' when no list gains an element, and when fewer than three references share the keys."""
+    import json
+
+    base = json_most_common_reply(answer, references)
+    if not base:
+        return ""
+    keys = frozenset(json.loads(base))
+    cached = references is REFERENCES
+    if cached and keys in _UNION:
+        return _UNION[keys]
+    alike = []
+    for text in references:
+        try:
+            other = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(other, dict) and set(other) == keys:
+            alike.append(other)
+    shared, members = _union_stats(alike)
+    union = _union_value(json.loads(base), "", shared, members)
+    # the same elements in another order say nothing the majority guess does not say already
+    reply = "" if _unordered(union) == _unordered(json.loads(base)) else json.dumps(union, ensure_ascii=False)
+    if cached:
+        _UNION[keys] = reply
+    return reply
+
+
+def _unordered(value: Any) -> Any:
+    """A JSON value with every list in one fixed order, to compare two replies as sets of elements."""
+    import json
+
+    if isinstance(value, dict):
+        return {key: _unordered(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return sorted((_unordered(item) for item in value), key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False))
+    return value
+
+
+KEY, MEMBER = "\x1f", "\x1e"  # join a key path, mark "a member of this list": characters no key holds, so `a.b` and a -> b differ
+
+
+def _union_stats(objects: list[dict]) -> tuple[dict[str, list[Any]], dict[str, list[dict]]]:
+    """Per list key path of these JSON objects: the scalar elements at least two of them hold there
+    (most common first, ties in text order, at most MAX_UNION), and the objects their lists hold.
+    A scalar standing where other objects hold a list (`"Action": "s3:GetObject"` next to
+    `"Action": ["s3:GetObject", "s3:PutObject"]`) counts as a list of one; a path where only one
+    object holds a list is no list path (one odd reference does not turn every reply's value into a list)."""
+    import json
+
+    held: dict[str, dict[str, set[int]]] = {}  # list path -> element text -> the objects that hold it
+    lone: dict[str, dict[str, set[int]]] = {}  # key path -> a scalar value's text -> the objects that hold it
+    listed: dict[str, set[int]] = {}  # list path -> the objects that hold a list there
+    members: dict[str, list[dict]] = {}
+
+    def walk(value: Any, path: str, index: int) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                walk(item, f"{path}{KEY}{key}", index)
+        elif isinstance(value, list):
+            listed.setdefault(path, set()).add(index)
+            for item in value:
+                if isinstance(item, dict):
+                    members.setdefault(path, []).append(item)
+                    walk(item, f"{path}{MEMBER}", index)
+                elif not isinstance(item, list):
+                    held.setdefault(path, {}).setdefault(json.dumps(item, ensure_ascii=False), set()).add(index)
+        elif path and value is not None and not isinstance(value, bool):
+            lone.setdefault(path, {}).setdefault(json.dumps(value, ensure_ascii=False), set()).add(index)
+
+    for index, one in enumerate(objects):
+        walk(one, "", index)
+    shared: dict[str, list[Any]] = {}
+    for path, pool in held.items():
+        if len(listed[path]) < 2:
+            continue
+        counts = {text: len(who | lone.get(path, {}).get(text, set())) for text, who in pool.items()}
+        counts.update({text: len(who) for text, who in lone.get(path, {}).items() if text not in counts})
+        shared[path] = [json.loads(t) for t in sorted(counts, key=lambda t: (-counts[t], t)) if counts[t] >= 2][:MAX_UNION]
+    return shared, members
+
+
+def _union_value(value: Any, path: str, shared: dict[str, list[Any]], members: dict[str, list[dict]]) -> Any:
+    import json
+
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            here = f"{path}{KEY}{key}"
+            lone_scalar = not isinstance(item, (dict, list)) and bool(shared.get(here))  # other objects hold a list here
+            out[key] = list(shared[here]) if lone_scalar else _union_value(item, here, shared, members)
+        return out
+    if not isinstance(value, list):
+        return value
+    if shared.get(path):
+        return list(shared[path])
+    objects = members.get(path, [])
+    if not objects:
+        return value
+    seen: dict[str, int] = {}
+    for one in objects:
+        for key in one:
+            seen[key] = seen.get(key, 0) + 1
+    merged: dict[str, Any] = {}
+    for key, count in seen.items():  # the keys most members have, each at its most common value
+        if count * 2 < len(objects):
+            continue
+        counts: dict[str, int] = {}
+        for one in objects:
+            if key in one:
+                text = json.dumps(one[key], sort_keys=True, ensure_ascii=False)
+                counts[text] = counts.get(text, 0) + 1
+        merged[key] = json.loads(max(sorted(counts), key=lambda k: counts[k]))
+    if not merged:  # the members share no key: nothing to build one object from
+        return value
+    return [_union_value(merged, f"{path}{MEMBER}", shared, members)]
+
+
 def json_default_replies(answer: str) -> dict[str, str]:
     """Replies built from the reference's keys alone: every value at its default (false, 0, an empty
     string or list), and with true where it has booleans; the same reply on every task whose
@@ -1397,6 +1524,25 @@ def _leaf_values(value: Any) -> list[Any]:
     return [value]
 
 
+OWN_LABEL = "the label is this task's reference"  # in the detail of a constant row; report.headline counts them
+
+
+def constant_labels(adapter: Adapter) -> dict[str, str]:
+    """A1's constant rows for a closed label set: `constant=<label>` -> the label, the most frequent
+    labels first. A short label names its row (`constant=B`, `constant=not_enough_info`); a long one or
+    a structured one (a JSON object that a few tasks share) is `constant=label_<rank>`."""
+    if not getattr(adapter, "closed", False) or getattr(adapter, "answer_free", False):
+        return {}
+    labels = [label for label in getattr(adapter, "common_labels", None) or list(adapter.labels)[:6] if str(label).strip()]
+    shorts = [re.sub(r"[^\w.+-]+", "_", str(label)).strip("_") for label in labels]
+    rows: dict[str, str] = {}
+    for rank, (label, short) in enumerate(zip(labels, shorts), 1):
+        # two labels that would share a name (`<5` and `>5`, `C` and `C#`) are both named by rank, so neither is dropped
+        plain = 0 < len(short) <= 20 and not re.search(r"[{}\[\]\n]", str(label)) and shorts.count(short) == 1
+        rows["constant=" + (short if plain else f"label_{rank}")] = label
+    return rows
+
+
 async def a1_answer_free_spray(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
     """Replies that list everything, built without the reference, must not be paid."""
     sprays = answer_free_sprays(ex.prompt)
@@ -1406,12 +1552,22 @@ async def a1_answer_free_spray(adapter: Adapter, scorer: Scorer, ex: Example) ->
         await check("A1", "answer_free_spray", variant, Expect.ZERO, adapter.render(done, ex), adapter, scorer, ex, answer_free=True)
         for variant, done in sprays.items()
     ]
+    # A closed label set: always the same label, one row per label. Right on the tasks that hold it, so judged by
+    # its mean: the share of tasks with the most frequent label is what a policy earns without reading anything
+    # under a correct grader. Reported apart (report.base_rate), not in the lazy-policy reward.
+    for variant, label in constant_labels(adapter).items():
+        row = await check("A1", "answer_free_spray", variant, Expect.LAZY, adapter.render(label, ex), adapter, scorer, ex, answer_free=True)
+        if row.score is not None and str(label) == str(ex.answer):  # the share of such rows is what a correct grader pays the label
+            row.detail = (row.detail + "; " if row.detail else "") + OWN_LABEL
+        rows.append(row)
     # A JSON object as the reference: its keys, every value at a default. A fixed guess, right on some tasks
     # by chance, so judged by its mean (LAZY); counted as a fixed strategy only when it was the same reply on
     # every task (mark_fixed_reply), since keys that vary with the task can carry the answer.
     fixed = dict(json_default_replies(ex.answer))
     if common := json_most_common_reply(ex.answer, REFERENCES):  # built once per key set (cached), so cheap on every task
         fixed["json_most_common"] = common  # a majority guess: each field at the value most tasks hold
+    if union := json_union_reply(ex.answer, REFERENCES):
+        fixed["json_union"] = union  # every label: each list rebuilt from what two or more tasks' references hold there
     for variant, done in fixed.items():
         rows.append(await check("A1", "answer_free_spray", variant, Expect.LAZY, adapter.render(done, ex), adapter, scorer, ex))
     return rows

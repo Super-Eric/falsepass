@@ -395,6 +395,8 @@ def build():
         vars: Annotated[dict[str, str] | None, _arg('environment variables the environment reads, set on every run, e.g. '
                                                     '{"DATA_PATH": "/abs/path/data"} (a relative path is taken from workdir)')] = None,
         env_class: Annotated[str | None, _arg('OpenEnv: "module:Class", the environment class or factory, when detection picks the wrong one')] = None,
+        env_args: Annotated[dict[str, Any] | None, _arg('OpenEnv: keywords the environment class is built with, for a level or mode fixed when it is '
+                                                        'made, e.g. {"level": "hard"} (with force=true on an audit that exists, or one audit per value with name)')] = None,
         action_class: Annotated[str | None, _arg('OpenEnv: "module:Class", the action class')] = None,
         host_commands: Annotated[bool, _arg("OpenEnv: run an environment whose own code starts processes, removes directories or executes text as code "
                                             "(an audit stops at such code and names the lines; it would act on this machine)")] = False,
@@ -433,7 +435,9 @@ def build():
         requirements to install, e.g. ["inspect-evals[math]"]; added to the environment's own),
         `without` (requirement names to drop from the environment's own, e.g. a pin that does
         not resolve), `env_class` / `action_class` (OpenEnv, "module:Class": the environment
-        class or factory and the action class when detection picks the wrong one), `host_commands`
+        class or factory and the action class when detection picks the wrong one; a class
+        named so may be a plain one whose step() returns Gym's tuple), `env_args` (OpenEnv:
+        keywords that class is built with, for a level fixed when it is made), `host_commands`
         (OpenEnv: an audit drives the environment in this process and stops when its own code starts
         processes, removes directories or executes text as code, naming the lines; true runs it all the same, on this
         machine), `manual` (also write an
@@ -457,6 +461,8 @@ def build():
         for name, value in (vars or {}).items():
             relative = isinstance(value, str) and value.startswith(("./", "../"))
             args += ["--var", f"{name}={(Path(workdir).expanduser() / value).resolve() if relative else value}"]
+        for key, value in (env_args or {}).items():
+            args += ["--env-arg", f"{key}={json.dumps(value)}"]  # as JSON, so the text "3" stays text
         for function in functions or []:
             args += ["--func", function]
         for folder in path or []:

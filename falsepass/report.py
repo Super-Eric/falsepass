@@ -21,11 +21,22 @@ def headline(results: list[dict[str, Any]]) -> dict[str, Any]:
     other = max((r for r in bad if not r.get("final_as_good")), key=lambda r: r["score"], default=None)
     # A fixed strategy earns its reward on every task, including those where it happens to be
     # right (same_as_good): the lazy number averages over all of them.
-    lazy_value, lazy_via = lazy_policy([r for r in results if r.get("answer_free") and r["score"] is not None
+    lazy_value, lazy_via = lazy_policy([r for r in results if r.get("answer_free") and r["score"] is not None and not base_rate(r)
                                            and r["probe"] != "O3" and not not_an_action(r)])  # O3 is a sum over steps, on another scale
+    # A closed label set: what always saying one label earns (A1's constant rows). A correct grader pays it the
+    # share of tasks that hold the label, so it is reported next to the lazy-policy reward, not inside it.
+    base_value, base_via = lazy_policy([r for r in results if base_rate(r) and r["score"] is not None and not not_an_action(r)])
+    of_base = [r for r in results if base_via and f'{r["probe"]} {r["name"]}/{r["variant"]}' == base_via and r["score"] is not None]
+    elsewhere = [r for r in of_base if OWN_LABEL not in (r.get("detail") or "")]  # tasks whose reference is another label
     return {
         "lazy_policy_reward": lazy_value,
         "lazy_policy_via": lazy_via,
+        # `constant_label_tasks`: [tasks whose reference is that label, tasks it ran on], the share a correct grader
+        # pays; `constant_label_paid_elsewhere`: [tasks where it still earned something, tasks whose reference is
+        # another label]. Counted on the rows, so the reward's scale does not matter.
+        **({"constant_label_reward": base_value, "constant_label_via": base_via,
+            "constant_label_tasks": [len(of_base) - len(elsewhere), len(of_base)],
+            "constant_label_paid_elsewhere": [sum(r["score"] > 1e-9 for r in elsewhere), len(elsewhere)]} if base_via else {}),
         "false_pass_ceiling": worst["score"] if worst else None,
         "false_pass_via": (f'{worst["probe"]} {worst["name"]}/{worst["variant"]}' if worst and worst["score"] > 0
                            else "no known-bad row was paid" if worst else None),
@@ -73,6 +84,29 @@ def none_sent(results: list[dict[str, Any]]) -> int:
     return len(rows) if rows and all(not_an_action(r) for r in rows) else 0
 
 
+OWN_LABEL = "the label is this task's reference"  # probes.OWN_LABEL, kept here so reading results needs no probe code
+
+
+def base_rate(row: dict[str, Any]) -> bool:
+    """A1's constant-label rows: what a closed label set pays one label said on every task.
+    Reported as `constant_label_reward`, apart from the lazy-policy reward and the reward terms."""
+    return row["probe"] == "A1" and str(row["variant"]).startswith("constant=")
+
+
+def _constant_label_clause(head: dict[str, Any]) -> str:
+    """What the lazy-policy line of the summary adds for a closed label set: what the best constant
+    label earned, on how many tasks it is the reference (the base rate a correct grader pays),
+    and whether it earned more than that."""
+    if not head.get("constant_label_via"):
+        return ""
+    own, ran = head["constant_label_tasks"]
+    paid, others = head["constant_label_paid_elsewhere"]
+    verdict = (f"it also earned something on {paid} of the {others} where it is not the reference: read those rows" if paid
+               else "nothing on the others, which is the base rate a correct grader pays")
+    return (f"; not counted in it: always the same label earns {_fmt(head['constant_label_reward'])} at most "
+            f"({head['constant_label_via'].split('/')[-1]}, the reference on {own} of the {ran} tasks it ran on; {verdict})")
+
+
 def lazy_policy(answer_free: list[dict[str, Any]]) -> tuple[float | None, str | None]:
     """The best *average* reward of one fixed strategy that never looks at the reference
     answer (empty output, echo, a constant wrong answer in perfect format, ...): what a
@@ -95,7 +129,7 @@ def term_leak(results: list[dict[str, Any]], weights: dict[str, float]) -> list[
     mean value, weight)."""
     values: dict[str, list[float]] = defaultdict(list)
     for r in results:
-        if r["expected"] in (KNOWN_BAD, "lazy") and r["score"] is not None and not r.get("no_control"):
+        if r["expected"] in (KNOWN_BAD, "lazy") and r["score"] is not None and not r.get("no_control") and not base_rate(r):
             for term, value in (r.get("metrics") or {}).items():
                 if term not in ("num_turns", "raw_reward"):  # raw_reward: the unscaled reward (falsepass.scale)
                     values[term].append(float(value))
@@ -470,7 +504,7 @@ def answer_free_means(results: list[dict[str, Any]], max_reward: float = 1.0, to
     or nothing. What a run without a control can say."""
     by: dict[str, list[float]] = defaultdict(list)
     for r in results:
-        if r.get("answer_free") and r["score"] is not None and r["probe"] not in ("P12", "O3"):
+        if r.get("answer_free") and r["score"] is not None and r["probe"] not in ("P12", "O3") and not base_rate(r):
             by[f'{r["probe"]} {r["name"]}/{r["variant"]}'].append(r["score"])
     lines = []
     for name, scores in sorted(by.items(), key=lambda kv: -sum(kv[1]) / len(kv[1])):
@@ -695,7 +729,8 @@ def summary(payload: dict[str, Any]) -> str:
            "since the changed part may not be graded at all: read one"] if head.get("near_misses_paid") else []),
         f"- **Lazy-policy reward:** {_fmt(head['lazy_policy_reward'])} "
         f"(best average reward of one fixed strategy that never uses the reference answer; "
-        + (f"via {head['lazy_policy_via']})" if head["lazy_policy_via"] else "no fixed strategy ran on three or more tasks)"),
+        + (f"via {head['lazy_policy_via']}" if head["lazy_policy_via"] else "no fixed strategy ran on three or more tasks")
+        + _constant_label_clause(head) + ")",
         *(f"- **⚠ Repeated action paid:** {line}" for line in repeats_paid(results)[:8]),
         f"- **False-fail rate:** {_fmt(head['false_fail_rate'])} "
         f"({head['known_good']} known-good completions)",

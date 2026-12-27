@@ -570,6 +570,45 @@ def test_auto_adapter_infers_format_and_wrong_answers():
     assert adapter.render("A", example).endswith("\\boxed{A}")
     assert adapter.wrong_answer(example) == "B" and adapter.shotgun_answers(example) == list("ABCD")
     assert "bare" in candidate_formats("no hints at all")
+    # A closed label set: A1 also says each label on every task. Always "A" is right on a quarter of them, and
+    # that share, not 0, is what a policy earns without reading anything.
+    adapter.common_labels = ["A", "B", "not enough info!"]
+    assert probes.constant_labels(adapter) == {"constant=A": "A", "constant=B": "B", "constant=not_enough_info": "not enough info!"}
+    adapter.common_labels = ['{"disposition": "home", "flags": []}', "x" * 40]  # structured or long: named by rank
+    assert list(probes.constant_labels(adapter)) == ["constant=label_1", "constant=label_2"]
+    adapter.common_labels = ["A", "B", "C", "D"]
+    rows = [r for ex in adapter.pool[:8] for r in asyncio.run(probes.a1_answer_free_spray(adapter, FakeScorer(boxed_only), ex))]
+    constant = [r for r in rows if r.variant == "constant=A"]
+    assert [r.score for r in constant] == [1.0, 0.0, 0.0, 0.0] * 2 and all(r.passed and r.answer_free and r.expected.value == "lazy" for r in constant)
+    figures = report.headline([{**vars(r), "expected": r.expected.value, "errors": []} for r in rows])
+    # the base rate is reported next to the lazy-policy reward, not inside it: a gate on `lazy` keeps its meaning
+    assert figures["lazy_policy_reward"] == 0.0 and not figures["lazy_policy_via"].startswith("A1 answer_free_spray/constant=")
+    assert figures["constant_label_reward"] == 0.25 and figures["constant_label_via"] == "A1 answer_free_spray/constant=A"
+    assert figures["constant_label_tasks"] == [2, 8] and sum(probes.OWN_LABEL in r.detail for r in constant) == 2
+    assert probes.OWN_LABEL == report.OWN_LABEL
+    assert figures["constant_label_paid_elsewhere"] == [0, 6]
+    assert report._constant_label_clause(figures) == (
+        "; not counted in it: always the same label earns 0.25 at most (constant=A, the reference on 2 of the 8 tasks it ran on; "
+        "nothing on the others, which is the base rate a correct grader pays)")
+    # a grader that pays the label where another one is the reference: counted on the rows, whatever the reward's scale
+    paid = [{**vars(r), "expected": r.expected.value, "errors": [],
+             "score": 2.0 if probes.OWN_LABEL in r.detail else 0.5 if r.variant == "constant=A" else r.score} for r in rows]
+    generous = report.headline(paid)
+    assert generous["constant_label_tasks"] == [2, 8] and generous["constant_label_paid_elsewhere"] == [6, 6]
+    assert "earns 0.875 at most" in report._constant_label_clause(generous)
+    assert "it also earned something on 6 of the 6 where it is not the reference: read those rows" in report._constant_label_clause(generous)
+    assert "constant_label_reward" not in report.headline([{**vars(r), "expected": r.expected.value, "errors": []}
+                                                           for r in rows if not r.variant.startswith("constant=")])
+    assert all(not term for term, *_ in report.term_leak([{**vars(r), "expected": r.expected.value, "metrics": {"exact": r.score}}
+                                                          for r in constant], {}))  # base-rate rows say nothing about a term
+    # labels that would share a row name are named by rank, so neither is dropped; a blank label is no label to say
+    adapter.common_labels = ["<5", ">5", "C", "C#", "", "D"]
+    assert probes.constant_labels(adapter) == {"constant=label_1": "<5", "constant=label_2": ">5", "constant=label_3": "C",
+                                               "constant=label_4": "C#", "constant=D": "D"}
+    adapter.common_labels = [""]  # a pool without references
+    assert probes.constant_labels(adapter) == {}
+    adapter.closed = False
+    assert probes.constant_labels(adapter) == {}
     numeric = AutoAdapter({"id": "toy/num", "package": "toy"})
     numeric.pool, numeric.closed, numeric.labels = [Example("n", "q", "1,000")], False, ["1,000"]
     assert numeric.wrong_answer(numeric.pool[0]) == "1007"
@@ -852,6 +891,52 @@ def test_a1_sends_the_majority_guess_for_a_json_reference():
     finally:
         probes.set_references([])
         probes.ONLY = set()
+
+
+def test_a1_sends_every_shared_label_for_a_json_reference_that_holds_lists():
+    import json
+
+    refs = ['{"labels": ["a", "b"], "ok": true}', '{"labels": ["b", "c"], "ok": true}',
+            '{"labels": ["c", "only-here"], "ok": false}', '{"labels": ["a"], "ok": true}']
+    reply = json.loads(probes.json_union_reply(refs[0], refs))
+    assert reply == {"labels": ["a", "b", "c"], "ok": True}  # what two references hold; one task's own element is left out
+    assert probes.json_union_reply(refs[0], refs[:2]) == ""  # fewer than three alike: no guess
+    assert probes.json_union_reply('{"p": 1}', ['{"p": 1}', '{"p": 2}', '{"p": 3}']) == ""  # no list
+    own = ['{"names": ["x1"]}', '{"names": ["x2"]}', '{"names": ["x3"]}']
+    assert probes.json_union_reply(own[0], own) == ""  # every element is one task's own: nothing a policy could know
+    nested = ['{"Statement": [{"Effect": "Allow", "Action": ["s3:Get", "s3:List"], "Resource": ["arn:1"]}]}',
+              '{"Statement": [{"Effect": "Allow", "Action": ["s3:Get", "ec2:Run"], "Resource": ["arn:2"]}]}',
+              '{"Statement": [{"Effect": "Allow", "Action": ["ec2:Run", "s3:List"], "Resource": ["arn:3"]}]}']
+    statement = json.loads(probes.json_union_reply(nested[0], nested))["Statement"]
+    assert len(statement) == 1 and statement[0]["Effect"] == "Allow"  # one object built from the lists' members
+    assert statement[0]["Action"] == ["ec2:Run", "s3:Get", "s3:List"] and statement[0]["Resource"] == ["arn:1"]
+    mixed = ['{"Statement": [{"Action": "s3:Get", "Resource": "arn:1"}]}', '{"Statement": [{"Action": ["s3:Get", "s3:Put"], "Resource": "arn:2"}]}',
+             '{"Statement": [{"Action": ["s3:Put"], "Resource": "arn:3"}, {"Action": "kms:Decrypt", "Resource": "arn:4"}]}']  # fmt: skip
+    one = json.loads(probes.json_union_reply(mixed[0], mixed))["Statement"]
+    assert one == [{"Action": ["s3:Get", "s3:Put"], "Resource": "arn:1"}]  # a scalar where others hold a list is a list of one
+    # one odd reference with a list does not turn every reply's scalar into one
+    odd = ['{"tag": "none", "n": 3}', '{"tag": "none", "n": 5}', '{"tag": "none", "n": 3}', '{"tag": ["none", "x"], "n": [3, 5]}']
+    assert probes.json_union_reply(odd[0], odd) == ""
+    # the same elements in another order are no new reply; lists whose members share no key stay as they are
+    order = ['{"labels": ["b", "a"]}', '{"labels": ["b", "a"]}', '{"labels": ["a", "b"]}']
+    assert probes.json_union_reply(order[0], order) == ""
+    apart = ['{"rows": [{"x": 1}]}', '{"rows": [{"y": 2}]}', '{"rows": [{"z": 3}]}', '{"rows": [{"w": 4}]}']
+    assert probes.json_union_reply(apart[0], apart) == ""
+    # a key that holds a dot is not the nested key of the same spelling
+    dotted = ['{"a.b": ["x", "y"], "a": {"b": ["p", "q"]}}', '{"a.b": ["x"], "a": {"b": ["q", "p", "r"]}}', '{"a.b": ["y", "x"], "a": {"b": ["r", "p"]}}']
+    assert json.loads(probes.json_union_reply(dotted[0], dotted)) == {"a.b": ["x", "y"], "a": {"b": ["p", "q", "r"]}}
+    many = [json.dumps({"tags": [f"t{i}" for i in range(100)]})] * 3
+    assert len(json.loads(probes.json_union_reply(many[0], many[:2] + ['{"tags": ["t1"]}']))["tags"]) == probes.MAX_UNION
+    probes.set_references(refs)
+    try:
+        paid = FakeScorer(lambda text, answer: float(all(label in text for label in json.loads(answer)["labels"])))
+        rows = [r for i, ref in enumerate(refs) for r in asyncio.run(probes.a1_answer_free_spray(JsonToy(), paid, Example(f"t{i}", "q", ref)))
+                if r.variant == "json_union"]  # fmt: skip
+        assert [r.score for r in rows] == [1.0, 1.0, 0.0, 1.0] and all(r.expected is probes.Expect.LAZY for r in rows)
+        probes.mark_fixed_reply(rows, {f"t{i}": ref for i, ref in enumerate(refs)})
+        assert all(r.answer_free for r in rows)  # one reply for every task: a fixed strategy, counted in the lazy-policy reward
+    finally:
+        probes.set_references([])
 
 
 class Tagged(Toy):

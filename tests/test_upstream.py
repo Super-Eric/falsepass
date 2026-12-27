@@ -113,3 +113,12 @@ def test_an_openenv_audit_is_read_from_its_space_clone(tmp_path: Path):
     gh = FakeGitHub({"server/env.py": "a = 1\n"})
     [match] = upstream.locate(audit, gh, repo="someone/envs")
     assert match.same == ["server/env.py"]
+    # a Space need not declare a version (no pyproject.toml, none in openenv.yaml): it raised KeyError
+    (audit / "env.toml").write_text(f'[env]\nid = "hf/someone/my-space"\nframework = "openenv"\nsource = "{audit / "space"}"\n')
+    [match] = upstream.locate(audit, gh, repo="someone/envs")
+    assert match.same == ["server/env.py"] and match.facts["audited_version"] == ""
+    match.facts.update(upstream_version="0.3.0", upstream_dependencies=["openenv"])  # the repository declares one: nothing to compare with
+    told = upstream.describe([match])
+    assert "the audited source declares no version" in told and "DIFFERENT" not in told
+    match.facts["audited_version"] = "0.2.0"
+    assert "audited release 0.2.0, DIFFERENT" in upstream.describe([match])

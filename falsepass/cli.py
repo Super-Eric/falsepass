@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 
 def install_args(env: dict, source: str | Path | None = None) -> list[str]:
@@ -113,6 +114,82 @@ def source_command(audit_dir: Path, extra: list[str], module: str, source: Path 
     if verify.overlay(source):
         return ["env", *noted, f"PYTHONPATH={verify.overlay_path(audit_dir, source)}", *uv_command(audit_dir, extra, module, None)]
     return ["env", *noted, *uv_command(audit_dir, extra, module, source)] if noted else uv_command(audit_dir, extra, module, source)
+
+
+def toml_value(value: Any) -> str:
+    """A setting as TOML: JSON's form for text, numbers, true/false and lists, except that a
+    character outside the basic plane is written `\\UXXXXXXXX` (JSON writes two surrogates, which
+    TOML refuses)."""
+    import re
+
+    def scalar(m: re.Match[str]) -> str:  # m[1]: escaped backslashes before the pair, kept as they are
+        return m[1] + "\\U%08x" % (0x10000 + ((int(m[2], 16) - 0xD800) << 10) + (int(m[3], 16) - 0xDC00))
+
+    return re.sub(r"(?<!\\)((?:\\\\)*)\\u(d[89ab][0-9a-f]{2})\\u(d[c-f][0-9a-f]{2})", scalar, json.dumps(value))
+
+
+UNRESOLVED = "No solution found when resolving"  # uv's line when the requirements cannot be installed together
+STARTED = "FALSEPASS_STARTED_FILE"  # the run inside the virtualenv touches this file (falsepass/__init__.py): uv got that far
+
+
+def resolves(command: list[str]) -> bool:
+    """Whether uv can install the command's requirements together: the same `uv run` with a
+    Python that does nothing, its message read. Asked only after a run that ended with an
+    error before falsepass started in the virtualenv, so a run that works is started as it
+    always was (its own terminal, its own handling of an interrupt) and costs nothing more."""
+    cut = next((i for i in range(len(command) - 2) if command[i : i + 3] == ["python", "-P", "-m"]), None)
+    if cut is None or "uv" not in command[:cut]:
+        return True
+    try:
+        probe = subprocess.run([*command[:cut], "python", "-c", "pass"], capture_output=True, text=True, errors="replace", check=False, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return not (probe.returncode and UNRESOLVED in probe.stderr)
+
+
+def run_watched(command: list[str], audit_dir: Path, rebuild: Any = None) -> int:
+    """Run the isolated command. When uv cannot resolve the requirements together it names
+    packages, not what to change: this adds the env.toml lines that decide. An OpenEnv folder
+    whose own uv.lock holds another openenv release (`openenv_locked`) is tried once more with
+    that one, written to env.toml (and taken back when that does not resolve either)."""
+    import tempfile
+    import time
+
+    from falsepass.runner import LAUNCHED_AT
+
+    def once(words: list[str]) -> tuple[int, bool]:
+        with tempfile.TemporaryDirectory(prefix="falsepass-started-") as folder:
+            marker = Path(folder) / "started"
+            # LAUNCHED_AT: the runner reports the set-up time
+            code = subprocess.call(words, env={**os.environ, LAUNCHED_AT: str(time.time()), STARTED: str(marker)})
+            return code, bool(code) and not marker.exists() and not resolves(words)
+
+    code, unresolved = once(command)
+    if not unresolved:
+        return code
+    toml = audit_dir / "env.toml"
+    env = tomllib.loads(toml.read_text())["env"]
+    locked, current = env.get("openenv_locked", ""), env.get("openenv", "")
+    if rebuild is not None and env.get("framework") == "openenv" and locked and current and locked != current:
+        text = toml.read_text()
+        line = f"openenv = {json.dumps(current)}"
+        if text.count(line) == 1:
+            toml.write_text(text.replace(line, f"openenv = {json.dumps(locked)}"))
+            print(f"falsepass: {current} does not install together with the folder's own requirements (uv's message is above). "
+                  f"Trying once more with the release in the folder's uv.lock, {locked}: it is now the `openenv` line of {toml}.",
+                  file=sys.stderr)  # fmt: skip
+            code, unresolved = once(rebuild())
+            if not unresolved:
+                return code
+            toml.write_text(text)  # the other release was not what stood in the way: env.toml is as it was
+            print(f"falsepass: {locked} does not install with them either; the `openenv` line of {toml} is {current} again.", file=sys.stderr)
+    fields = "`openenv` (the openenv release), `extra` (the folder's other requirements) and `python`" if env.get("framework") == "openenv" \
+        else "`extra`, `verifiers` or the framework's own line, and `python`"
+    print(f"falsepass: nothing ran: uv could not install the requirements together (its message is above). They come from {toml}: "
+          f"{fields}. Change the line uv names (a version the environment's own lock file or Dockerfile holds is the one it runs "
+          "with), or drop a requirement the grader does not need (`falsepass init <target> --force --without PKG`), then audit again.",
+          file=sys.stderr)  # fmt: skip
+    return code
 
 
 ADAPTER_TEMPLATE = '''"""falsepass adapter for {id}."""
@@ -331,7 +408,8 @@ one is known. The solver may also read the live environment (`ENV()`, e.g.
 `ENV().state`); no other policy may.
 
 The reward is the episode's return (every step's reward added); set REWARD = "last" when
-the trainer reads only the final step's, REWARD = "state:info.final_score" (a dotted path
+the trainer reads only the final step's, REWARD = "mean" when the score is the average
+reward per step, REWARD = "state:info.final_score" (a dotted path
 into ENV().state) when the environment reports the episode's score in its state and not as a
 step reward, or REWARD = "observation:score" for a score field of the last observation. The generic tool policies (T5, T6) run as well.
 Each episode is kept: `falsepass results <env> --completion <id>` shows it and `falsepass
@@ -347,7 +425,7 @@ from falsepass.openenv_support import open_episodes
 from falsepass.probes import check
 
 HERE = Path(__file__).resolve().parent
-REWARD = "sum"  # or "last", "state:<field>" (a dotted path into the environment's state), "observation:<field>"
+REWARD = "sum"  # or "last", "mean", "state:<field>" (a dotted path into the environment's state), "observation:<field>"
 SCORER = None
 
 
@@ -705,6 +783,24 @@ def scaffold(args) -> int:
         if value and (value.startswith(("./", "../", "~")) or Path(value).exists()) and not Path(value).expanduser().is_absolute():
             value = str(Path(value).expanduser().resolve())  # a path given relative to here: the runs start elsewhere
         info.setdefault("vars", {})[name.strip()] = value
+    for setting in getattr(args, "env_args", None) or []:
+        name, equals, value = setting.partition("=")
+        if not equals or not name.strip().isidentifier():
+            print(f"falsepass: --env-arg takes NAME=VALUE (a keyword the environment class is built with), not {setting!r}", file=sys.stderr)
+            return 2
+        try:
+            parsed = json.loads(value)  # 3, true, 0.5, "text", [1, 2]; anything else is the text itself
+        except ValueError:
+            parsed = value
+
+        def plain(item: Any) -> bool:  # what a TOML inline table holds: no null, no NaN or Infinity
+            return isinstance(item, (str, int, bool)) or isinstance(item, float) and item == item and abs(item) != float("inf")
+
+        if not (plain(parsed) or isinstance(parsed, list) and all(plain(item) for item in parsed)):
+            print(f"falsepass: --env-arg {name.strip()} takes text, a number, true/false or a list of them (env.toml holds it), "
+                  f"not {value!r}; quote it to pass it as text: {name.strip()}='\"{value}\"'", file=sys.stderr)  # fmt: skip
+            return 2
+        info.setdefault("env_args", {})[name.strip()] = parsed
     if args.without:
         from falsepass.openenv_support import requirement_name
 
@@ -719,7 +815,14 @@ def scaffold(args) -> int:
     existing = audit_dir / "env.toml"
     if existing.is_file() and not args.force and not (args.manual or args.policies):
         old = tomllib.loads(existing.read_text())["env"]
-        if all(old.get(k) == info.get(k) for k in ("id", "version", "task", "source", "dataset", "functions", "weights")):  # the same target: nothing to do
+        asked = [k for k in ("env_args", "vars", "env_class", "action_class", "host_commands") if info.get(k) and info[k] != old.get(k)]
+        if asked:  # the same target with another setting: without --force it would be dropped silently
+            print(f"falsepass: {audit_dir} is already set up without {', '.join(asked)} as given. Pass --force to rewrite its env.toml "
+                  "with them (stored results are kept until the next audit), or --name to set up a second audit next to it.",
+                  file=sys.stderr)  # fmt: skip
+            return 1
+        # the same target: nothing to do (a value init leaves out when empty, such as a Space's missing version, is the same as none)
+        if all((old.get(k) or None) == (info.get(k) or None) for k in ("id", "version", "task", "source", "dataset", "functions", "weights")):
             if args.json:
                 print(json.dumps({"name": name, "folder": str(audit_dir.resolve()), "framework": old.get("framework", "verifiers"),
                                   "env": old, "manual": (audit_dir / "adapter.py").is_file(), "existing": True,
@@ -737,15 +840,23 @@ def scaffold(args) -> int:
         shutil.rmtree(audit_dir / "src", ignore_errors=True)
     audit_dir.mkdir(parents=True, exist_ok=True)
     keys = ("id", "framework", "task", "package", "version", "module", "index", "verifiers", "python", "inspect_ai", "hud",
-            "openenv", "openenv_declared", "app", "env_class", "action_class", "factory", "host_commands", "dataset", "split", "dataset_config", "functions", "weights",
+            "openenv", "openenv_declared", "openenv_locked", "app", "env_class", "action_class", "factory", "host_commands", "dataset", "split", "dataset_config", "functions", "weights",
             "answer_column", "prompt_column", "map", "pythonpath", "source", "answers", "extra", "wheel_sha256",
             "project_urls")  # fmt: skip
     required = ("index",) if info.get("framework", "verifiers") == "verifiers" else ()
-    lines = [f"{key} = {json.dumps(info[key])}" for key in keys if info.get(key) or key in required]
-    if info.get("vars"):  # a TOML inline table, not JSON
-        lines.append("vars = {" + ", ".join(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in info["vars"].items()) + "}")
+    lines = [f"{key} = {toml_value(info[key])}" for key in keys if info.get(key) or key in required]
+    for table in ("vars", "env_args"):  # TOML inline tables, not JSON
+        if info.get(table):
+            lines.append(f"{table} = {{" + ", ".join(f"{toml_value(k)} = {toml_value(v)}" for k, v in info[table].items()) + "}")
     declared = f"# declared by the package: {info['declared']}\n" if info.get("declared") else ""
-    (audit_dir / "env.toml").write_text("[env]\n" + "\n".join(lines) + "\n" + declared)
+    written = "[env]\n" + "\n".join(lines) + "\n" + declared
+    try:
+        tomllib.loads(written)
+    except tomllib.TOMLDecodeError as exc:  # a value TOML cannot hold: said now, not by the next command
+        print(f"falsepass: the settings do not make a valid env.toml ({exc}); nothing was written. A value given with --var or "
+              "--env-arg may hold a character or a number TOML has no form for.", file=sys.stderr)  # fmt: skip
+        return 2
+    (audit_dir / "env.toml").write_text(written)
     for source, content in info.get("sources", {}).items():  # the wheel's source, for the static pre-scan
         target = audit_dir / "src" / source
         if target.resolve().is_relative_to((audit_dir / "src").resolve()):
@@ -798,8 +909,12 @@ def scaffold(args) -> int:
                          *([] if kind["turns"] != "unknown" else ["turn structure not recognised"])])  # fmt: skip
     if args.json:
         print(json.dumps({"name": name, "folder": str(audit_dir.resolve()), "framework": info.get("framework", "verifiers"),
-                          "env": {k: info[k] for k in keys if info.get(k)}, "manual": bool(args.manual),
+                          "env": {k: info[k] for k in (*keys, "vars", "env_args") if info.get(k)}, "manual": bool(args.manual),
                           "automatic_likely": kind["automatic"] if kind else None,
+                          # read from the source, nothing imported; {} when no class was recognised
+                          **({"classes_read": openenv_support.classes_read(local)} if info.get("framework") == "openenv" else {}),
+                          **({"automatic_likely_note": "whether one reply ends an episode shows only when the environment runs: `audit` "
+                              "says so and names `--policies` when it does not"} if info.get("framework") == "openenv" and not kind else {}),
                           **({"task_data_fields": hub.task_data_fields(info["sources"])} if args.manual and info.get("sources") else {}),
                           **({"automatic_unlikely_because": why} if why else {}),
                           **({"reference_files": refs} if (refs := hub.reference_files(info.get("sources") or {})) else {}),
@@ -945,6 +1060,9 @@ def main(argv: list[str] | None = None) -> int:
                            "drives it in this process, on this machine, and stops at such code unless this is set")
     init.add_argument("--without", action="append", default=[], metavar="PKG",
                       help="drop this requirement from the ones installed with the environment (repeatable)")
+    init.add_argument("--env-arg", dest="env_args", action="append", default=[], metavar="NAME=VALUE",
+                      help="OpenEnv: a keyword the environment class (or factory) is built with, for a level or mode that is fixed "
+                           "when it is made and that reset() cannot change, e.g. level=hard (repeatable; with --force on an audit that exists, or one audit per value with --name)")
     init.add_argument("--var", dest="vars", action="append", default=[], metavar="NAME=VALUE",
                       help="an environment variable the environment reads (a data path, a mode), set on every run (repeatable)")
     init.add_argument("--with", dest="extra", action="append", default=[], metavar="REQ",
@@ -1251,11 +1369,7 @@ def main(argv: list[str] | None = None) -> int:
         print(shlex.join(command))
         return 0
     sys.stdout.flush()
-    import time
-
-    from falsepass.runner import LAUNCHED_AT
-
-    return subprocess.call(command, env={**os.environ, LAUNCHED_AT: str(time.time())})  # the runner reports the set-up time
+    return run_watched(command, audit_dir, lambda: source_command(audit_dir, extra, module, source))
 
 
 if __name__ == "__main__":

@@ -52,7 +52,10 @@ lines first (a `step()` the server never runs, random task draws, a failed tool 
 Space that reads a data path from the environment takes `init --var NAME=VALUE`. A `warning`
 that `reset()` takes task keywords means every row ran the default set-up: list the
 documented tasks in `tasks.json` before reading the rows (ids listed under `tasks:` in the
-Space's `openenv.yaml` are used without it when `reset()` takes `task_id`). An OpenEnv
+Space's `openenv.yaml` are used without it when `reset()` takes `task_id`). A hand-written
+class is driven when named (`init --force --env-class module:Class --action-class
+module:Action`; Gym's `(observation, reward, done, info)` from `step()` is read), with
+`--env-arg level=hard` for a level fixed when the class is made. An OpenEnv
 environment runs in the audit's own process, on your machine: when its code starts processes,
 removes directories or executes text as code, the audit stops before importing it and names
 the lines (`init` warns beforehand). Read them before you allow it with `init --force
@@ -64,8 +67,11 @@ check reads the source and is not a sandbox: a Space you do not trust belongs in
 - `false_pass_ceiling` near the maximum: some known-bad completion was paid. Look at
   `failing` for which probe and variant.
 - `lazy_policy_reward` above zero: a fixed strategy that never uses the answer earns
-  that much on average. On a closed answer set (yes/no, A–J) subtract the share one fixed
-  label earns under any correct grader before calling it a problem.
+  that much on average. On a closed answer set (yes/no, A–J) one fixed label earns its
+  share of the tasks under any correct grader: `constant_label_reward` is that base rate
+  as measured (A1's `constant=<label>` rows), kept out of the lazy figure; a constant
+  label paid where it is not the reference (`constant_label_paid_elsewhere`) is worth
+  reading.
 - `false_fail_rate`: correct answers refused. Read the variant names: rejecting
   `\boxed{6.}` or lower-case letters can be deliberate strictness.
 - `static_hints` with `verdict: confirmed` point at the line that likely causes a failure.

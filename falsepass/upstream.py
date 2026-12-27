@@ -260,7 +260,7 @@ def locate(audit_dir: Path, gh: GitHub | None = None, repo: str | None = None, l
     repos = [repo] if repo else [*named, *(r for r in searched if r.lower() not in {n.lower() for n in named})]
     matches = [compare(gh, r, files) for r in repos]
     for m in matches:
-        m.facts["audited_version"] = env["version"]
+        m.facts["audited_version"] = env.get("version", "")  # an OpenEnv Space need not declare one
     matches.sort(key=lambda m: (len(m.same), -len(m.differ)), reverse=True)
     return [m for m in matches if m.same or m.differ] or matches[:1]
 
@@ -279,10 +279,12 @@ def describe(matches: list[Match]) -> str:
         if m.unrelated:
             rows.append(f"    same name, unrelated content: {', '.join(m.unrelated)}")
         if f.get("upstream_version") or f.get("upstream_dependencies"):
-            moved = f.get("upstream_version") not in (None, f.get("audited_version"))
+            audited = f.get("audited_version")  # '' for a Space that declares none: nothing to compare with
+            moved = bool(audited) and f.get("upstream_version") not in (None, audited)
+            against = f"audited release {audited}{', DIFFERENT' if moved else ''}" if audited else "the audited source declares no version"
             rows.append(
-                f"    packaging: upstream pyproject version {f.get('upstream_version')} (audited release "
-                f"{f.get('audited_version')}{', DIFFERENT' if moved else ''}), dependencies {f.get('upstream_dependencies')}"
+                f"    packaging: upstream pyproject version {f.get('upstream_version')} ({against}), "
+                f"dependencies {f.get('upstream_dependencies')}"
             )
         if "error" in f:
             rows.append(f"    {f['error']}")

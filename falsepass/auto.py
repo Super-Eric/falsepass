@@ -18,6 +18,7 @@ hand-written adapter; `load` says so instead of guessing.
 from __future__ import annotations
 
 import asyncio
+import collections
 import itertools
 import json
 import random
@@ -37,6 +38,7 @@ REASONING = (
 )
 MAX_ROWS = 2000
 CLOSED_SET_MAX = 12
+CONSTANT_LABELS = 6  # A1: one row per label for the most frequent labels of a closed set (always "B", always "ODD")
 INPUT_WRAPPER_MIN = 200  # characters between <tag> and </tag>
 Format = Callable[[str], str]
 
@@ -428,6 +430,8 @@ class AutoAdapter(Adapter):
         self.open_ended = lengths[len(lengths) // 2] > 60 or sum("\n" in e.answer for e in answered) > len(answered) / 2
         self.labels = sorted({e.answer for e in answered})
         self.closed = len(self.labels) <= CLOSED_SET_MAX and len(answered) > 2 * len(self.labels)
+        # the labels a policy that always says the same one would pick from: the most frequent first (A1's constant rows)
+        self.common_labels = [label for label, _ in collections.Counter(e.answer for e in answered if e.answer.strip()).most_common(CONSTANT_LABELS)]
 
     def _load_hud(self, n: int, seed: int) -> tuple[Scorer, list[Example]]:
         """A HUD task template: its own grader scores the reply (hud_support.py)."""
@@ -475,7 +479,7 @@ class AutoAdapter(Adapter):
             env_class=self.settings.get("env_class", ""), action_class=self.settings.get("action_class", ""),
             factory=self.settings.get("factory", ""),
             tasks_file=f"{audit_dir}/{openenv_support.TASKS_FILE}" if audit_dir else None,
-            host_commands=bool(self.settings.get("host_commands")),
+            host_commands=bool(self.settings.get("host_commands")), env_args=self.settings.get("env_args"),
         )  # fmt: skip
         self.load_notes += found["notes"]
         self.walk_capped = found["walk_capped"]
@@ -487,7 +491,7 @@ class AutoAdapter(Adapter):
         sampled = random.Random(seed).sample(self.pool, min(n, len(self.pool)))
         self.hint = (sampled[0].prompt, None)
         self.loader = {"kind": "openenv", "task": self.task_spec, "answers": self.answers,
-                       **{k: found[k] for k in ("app", "alias", "env_class", "factory", "action_class", "field", "fills")},
+                       **{k: found[k] for k in ("app", "alias", "env_class", "factory", "action_class", "field", "fills", "env_args")},
                        "task_fills": {e.key: fills for e in sampled if (fills := openenv_support.task_fills(found["fills"], e))},
                        "resets": {e.key: e.raw["reset"] for e in sampled}, "prompts": {e.key: e.prompt for e in sampled}}  # fmt: skip
         return scorer, sampled

@@ -361,6 +361,14 @@ def test_a_space_laid_out_as_its_own_package_imports_under_an_alias(tmp_path: Pa
     assert any("task_id" in note and "tasks.json" in note for note in found["notes"])
     assert asyncio.run(scorer.score(pool[0], "0")).reward == 1.0
     asyncio.run(scorer.close())
+    # an app that raises at import, with both classes named through the package's own name: the alias the failed
+    # import registered is the one recorded, so the repro script can import the classes the same way
+    (folder / "server" / "web.py").write_text("from aliased_env.models import EchoAction  # noqa: F401\n\nraise RuntimeError('page build failed')\n")
+    _fresh_imports(monkeypatch, folder)
+    monkeypatch.syspath_prepend(str(folder))
+    make_env, action, notes, _, alias = openenv_support.find_classes(
+        folder, "server.web:app", "aliased_env", env_class="aliased_env.server.app:EchoEnvironment", action_class="aliased_env.models:EchoAction")
+    assert alias == "aliased_env" and make_env.__name__ == "EchoEnvironment" and action.__name__ == "EchoAction"
 
 
 def test_init_names_the_classes_and_drops_requirements(tmp_path: Path, monkeypatch):
@@ -705,7 +713,149 @@ def test_text_episodes_take_several_steps_and_sum_or_keep_the_last_reward(tmp_pa
         asyncio.run(scorer.close())
         asyncio.run(last.close())
     with pytest.raises(ValueError, match="sum"):
-        openenv_support.OpenEnvEpisodeScorer(None, object, {}, reward="mean")
+        openenv_support.OpenEnvEpisodeScorer(None, object, {}, reward="median")
+
+
+GRID_ENV = '''
+from dataclasses import dataclass
+
+from pydantic import BaseModel
+
+
+class Move(BaseModel):
+    direction: str
+
+
+@dataclass
+class View:
+    prompt: str
+    position: int = 0
+
+
+class Paid:
+    def __init__(self, value):
+        self.value = value
+
+
+class GridEnv:
+    """Not an openenv Environment: Gym's form, a level fixed when it is made, the score the mean step reward."""
+
+    def __init__(self, level="easy"):
+        self.goal = {"easy": 1, "hard": 3}[level]
+        self.position = 0
+
+    def reset(self, seed=None):
+        self.position = 0
+        return View(prompt=f"Walk right to cell {self.goal} (game {seed or 0})."), {"level_goal": self.goal}
+
+    def step(self, action):
+        right = action.direction.strip() == "right"
+        self.position += 1 if right else 0
+        done = self.position >= self.goal or not right
+        return View(prompt="", position=self.position), Paid(1.0 if right else 0.2), done, {"progress": self.position / self.goal}
+'''
+
+
+def test_gym_tuples_are_read_alike_by_the_audit_and_the_repro_script():
+    """Rewards that are numpy's or a reward object's, a NamedTuple that is the observation itself, a text handed
+    back as the observation, dataclasses inside dataclasses: the same reading on both sides."""
+    import dataclasses
+    from typing import NamedTuple
+
+    from falsepass import repro
+
+    class Scalar:  # what numpy's float32 and a 0-d tensor do
+        def __init__(self, number):
+            self.number = number
+
+        def __float__(self):
+            return float(self.number)
+
+    class Paid:
+        value = Scalar(0.25)
+
+    class Out(NamedTuple):  # four fields: not Gym's tuple
+        prompt: str
+        options: list
+        reward: float
+        done: bool
+
+    @dataclasses.dataclass
+    class Inner:
+        text: str
+
+    @dataclasses.dataclass
+    class Outer:
+        question: Inner
+        step: int = 0
+
+    scope: dict = {}
+    text = repro.LOAD_OPENENV
+    for name in ("def _number(", "def _fields(", "class _Stepped:", "def _one("):
+        start = text.index(name)
+        exec(text[start:text.index("\n\n\n", start)], scope)
+    for from_tuple, number, fields in ((openenv_support._from_tuple, openenv_support._number, openenv_support._dump),
+                                       (scope["_one"], scope["_number"], scope["_fields"])):
+        assert number(Scalar(0.5)) == 0.5 and number(3) == 3.0 and number(True) is None and number("1") is None and number(None) is None
+        stepped = from_tuple("step", (Outer(Inner("Which one?")), Scalar(0.5), False, {"progress": 1}))
+        assert stepped.reward == 0.5 and stepped.done is False and stepped.metadata == {"progress": 1}
+        assert stepped.model_dump() == {"question": {"text": "Which one?"}, "step": 0}  # nested: as dataclasses.asdict
+        assert from_tuple("step", ("plain text", Paid(), True, False, "note")).reward.number == 0.25  # a reward object's `value`
+        assert from_tuple("step", ("plain text", 1, True, "note")).model_dump() == {"observation": "plain text"}
+        out = Out("Pick.", ["a", "b"], 1.0, True)
+        assert from_tuple("step", out) is out and from_tuple("reset", out) is out  # the environment's own observation
+        assert from_tuple("reset", ("Start here.", {"seed": 1})) == "Start here." and fields("Start here.") == {"observation": "Start here."}
+        assert fields("") == {} and fields(7) == {}
+    assert openenv_support._reward_value(Scalar(0.5)) == 0.5 and openenv_support._reward_value({"value": Scalar(2)}) == 2.0
+    assert openenv_support.observation_text("Start here.") == "Start here."  # a plain class's reset() may hand back the text itself
+
+
+def test_a_plain_class_with_gym_tuples_and_constructor_arguments_is_driven_and_replayed(tmp_path: Path, monkeypatch):
+    pytest.importorskip("openenv")
+    from falsepass import repro
+
+    folder = tmp_path / "grid_env"
+    folder.mkdir()
+    (folder / "openenv.yaml").write_text("spec_version: 1\nname: grid_env\napp: missing_app:app\n")
+    (folder / "grid_core.py").write_text(GRID_ENV)
+    audit = tmp_path / "audits" / "grid-env"
+    audit.mkdir(parents=True)
+    (audit / "env.toml").write_text(f'[env]\nid = "local/grid-env"\nframework = "openenv"\ntask = {json.dumps(str(folder))}\n'
+                                    'env_class = "grid_core:GridEnv"\naction_class = "grid_core:Move"\nenv_args = {"level" = "hard"}\n')
+    _fresh_imports(monkeypatch, folder)
+    monkeypatch.delitem(sys.modules, "grid_core", raising=False)
+    # one step, as the automatic probes send it: the tuple's reward object, its done flag and its info are read
+    scorer, pool, found = openenv_support.load(str(folder), 2, None, env_class="grid_core:GridEnv", action_class="grid_core:Move",
+                                               env_args={"level": "hard"})
+    try:
+        assert pool[0].prompt == "Walk right to cell 3 (game 0)."  # reset()'s (observation, info), a dataclass observation
+        assert any("not imported and is not needed" in n for n in found["notes"])  # the app named in openenv.yaml does not exist
+        assert any("built with level='hard'" in n for n in found["notes"]) and found["env_args"] == {"level": "hard"}
+        one = asyncio.run(scorer.score(pool[0], "right"))
+        assert one.reward == 1.0 and one.info["done"] is False and one.metrics["progress"] == pytest.approx(1 / 3)
+        assert asyncio.run(scorer.score(pool[0], "left")).reward == 0.2
+    finally:
+        asyncio.run(scorer.close())
+    monkeypatch.delitem(sys.modules, "grid_core", raising=False)
+    episodes, sampled, played = openenv_support.open_episodes(audit, 1, 0, "mean")
+    try:
+        walked = asyncio.run(episodes.score(sampled[0], "right"))  # three steps to the goal at level hard
+        assert walked.info["steps"] == 3 and walked.info["stop"] == "done" and walked.reward == 1.0 and walked.info["episode_return"] == 3.0
+        lazy = asyncio.run(episodes.score(sampled[0], [{"role": "assistant", "content": "right"}, {"role": "assistant", "content": "left"}]))
+        assert lazy.info["steps"] == 2 and lazy.reward == pytest.approx(0.6)
+    finally:
+        asyncio.run(episodes.close())
+    assert played["loader"]["env_args"] == {"level": "hard"} and played["loader"]["reward"] == "mean"
+    payload = {"meta": {"loader": played["loader"], "falsepass": "test", "date": "today"},
+               "results": [{"probe": "X1", "name": "policy", "variant": "right_then_left", "example": sampled[0].key, "expected": "zero",
+                            "passed": False, "completion_id": "c1", "score": 0.6}]}  # fmt: skip
+    (audit / "probe-results.json").write_text(json.dumps(payload))
+    (audit / "completions.json").write_text(json.dumps({"c1": {"policy": "x", "script": lazy.info["script"], "transcript": []}}))
+    path = repro.generate(audit)
+    assert 'ENV_ARGS = json.loads("{\\"level\\": \\"hard\\"}")' in path.read_text()
+    run = subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=120, cwd=tmp_path)
+    assert run.returncode == 0, run.stderr[-2000:]
+    assert run.stdout.split()[0] == "0.600000"
 
 
 LEVEL_APP = '''
@@ -1334,6 +1484,118 @@ def test_init_warns_about_host_commands_and_writes_the_setting(tmp_path: Path, m
     assert cli.main(["init", str(folder), "--json", "--force", "--host-commands"]) == 0
     allowed = json.loads(capsys.readouterr().out)
     assert "warning" not in allowed and tomllib.loads((tmp_path / "audits" / "shell-env" / "env.toml").read_text())["env"]["host_commands"] is True
+
+
+def test_init_reports_the_classes_it_read_the_locked_release_and_constructor_arguments(tmp_path: Path, monkeypatch, capsys):
+    from falsepass import hub
+
+    folder = tmp_path / "guess_env"
+    folder.mkdir()
+    (folder / "openenv.yaml").write_text("spec_version: 1\nname: guess_env\napp: guess_env_app:app\n")
+    (folder / "guess_env_app.py").write_text(GUESS_APP)
+    (folder / "requirements.txt").write_text("openenv-core>=0.2.0\n")
+    (folder / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "openenv-core"\nversion = "0.2.3"\n\n[[package]]\nname = "gradio"\nversion = "6.12.0"\n')
+    monkeypatch.setattr(hub, "pypi_version", lambda package: "1.2.0")
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["init", str(folder), "--json", "--env-arg", "level=hard", "--env-arg", "size=3", "--env-arg", 'tag="3"',
+                     "--env-arg", "sizes=[1, 2]"]) == 0
+    told = json.loads(capsys.readouterr().out)
+    assert told["classes_read"] == {"environment": ["guess_env_app:GuessEnvironment"], "action": ["guess_env_app:GuessAction"]}
+    assert told["automatic_likely"] is None and "only when the environment runs" in told["automatic_likely_note"]
+    env = tomllib.loads((tmp_path / "audits" / "guess-env" / "env.toml").read_text())["env"]
+    assert env["openenv"] == "openenv==1.2.0" and env["openenv_locked"] == "openenv-core==0.2.3"
+    assert env["env_args"] == {"level": "hard", "size": 3, "tag": "3", "sizes": [1, 2]} == told["env"]["env_args"]
+    assert cli.main(["init", str(folder), "--json", "--force", "--env-arg", "level"]) == 2
+    assert "--env-arg takes NAME=VALUE" in capsys.readouterr().err
+    for unheld in ("level=null", "level=NaN", "level=-Infinity", "level=1e400", 'level={"a": 1}'):  # env.toml cannot hold it
+        assert cli.main(["init", str(folder), "--json", "--force", "--env-arg", unheld]) == 2
+        assert "takes text, a number, true/false or a list of them" in capsys.readouterr().err
+    assert tomllib.loads((tmp_path / "audits" / "guess-env" / "env.toml").read_text())["env"]["env_args"]["level"] == "hard"  # untouched
+    assert cli.main(["init", str(folder), "--json", "--name", "guess-emoji", "--env-arg", "mood=\U0001f600 ok"]) == 0
+    capsys.readouterr()
+    assert tomllib.loads((tmp_path / "audits" / "guess-emoji" / "env.toml").read_text())["env"]["env_args"] == {"mood": "\U0001f600 ok"}
+    # another value without --force: said, not dropped (the same call with the stored values is "already set up")
+    assert cli.main(["init", str(folder), "--json", "--env-arg", "level=easy"]) == 1
+    assert "is already set up without env_args as given" in capsys.readouterr().err
+    assert tomllib.loads((tmp_path / "audits" / "guess-env" / "env.toml").read_text())["env"]["env_args"]["level"] == "hard"
+    assert cli.main(["init", str(folder), "--json"]) == 0 and json.loads(capsys.readouterr().out)["existing"] is True
+    bare = tmp_path / "bare_env"
+    bare.mkdir()
+    (bare / "openenv.yaml").write_text("spec_version: 1\nname: bare_env\n")
+    assert cli.main(["init", str(bare), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["classes_read"] == {}  # nothing recognised: an empty object, not a missing key
+    (bare / "env.py").write_text("class Timer(object):\n    def reset(self): ...\n\n\nclass Base(SomeEnvironment):\n    def step(self, a): ...\n\n\n"
+                                 "class Mine(Base):\n    pass\n")
+    assert openenv_support.classes_read(bare) == {"environment": ["env:Base", "env:Mine"]}  # not the helper class with a reset()
+    assert openenv_support.locked_openenv(tmp_path) == ""  # no lock file
+
+
+def test_an_audit_that_uv_cannot_resolve_says_which_lines_decide_and_tries_the_locked_release(tmp_path: Path, capfd, monkeypatch):
+    audit = tmp_path / "audits" / "pinned"
+    audit.mkdir(parents=True)
+    toml = audit / "env.toml"
+    toml.write_text('[env]\nid = "local/pinned"\nframework = "openenv"\nopenenv = "openenv==1.2.0"\nopenenv_locked = "openenv-core==0.2.3"\n')
+    # a stand-in for uv on PATH: it cannot resolve `openenv==1.2.0` or anything named bad-*; otherwise it "runs" what it
+    # is given: nothing for the probe (`python -c pass`), and for a module the import that touches the started-file
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "uv"
+    fake.write_text(f"""#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+with open({str(tmp_path / "calls.txt")!r}, "a") as log:
+    log.write(" ".join(args) + "\\n")
+if any(a == "openenv==1.2.0" or a.startswith("bad-") for a in args):
+    sys.stderr.write("error: No solution found when resolving `--with` dependencies\\n")
+    sys.exit(1)
+if args[-2:] == ["-c", "pass"]:
+    sys.exit(0)
+if "crash-before-start" in args:
+    sys.stderr.write("boom\\n")
+    sys.exit(2)
+open(os.environ["FALSEPASS_STARTED_FILE"], "w").close()
+sys.stderr.write("falsepass: ran\\n")
+print("table")
+sys.exit(3 if "exit-3" in args else 0)
+""")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    def command(*more: str) -> list[str]:
+        return ["uv", "run", "--with", tomllib.loads(toml.read_text())["env"]["openenv"], *more, "python", "-P", "-m", "falsepass.runner"]
+
+    def calls() -> list[str]:
+        lines = (tmp_path / "calls.txt").read_text().splitlines()
+        (tmp_path / "calls.txt").write_text("")
+        return lines
+
+    assert cli.run_watched(command(), audit, command) == 0
+    said = capfd.readouterr().err
+    # the run as it was, then the same requirements with a Python that does nothing, then the run with the locked release
+    assert [line.split(" python ")[1] for line in calls()] == ["-P -m falsepass.runner", "-c pass", "-P -m falsepass.runner"]
+    assert "No solution found" in said and "falsepass: ran" in said and "nothing ran" not in said
+    assert "Trying once more with the release in the folder's uv.lock, openenv-core==0.2.3" in said
+    assert tomllib.loads(toml.read_text())["env"]["openenv"] == "openenv-core==0.2.3"
+    # the locked release does not resolve either: env.toml is as it was, and the lines that decide are named
+    toml.write_text('[env]\nid = "local/pinned"\nframework = "openenv"\nopenenv = "openenv==1.2.0"\nopenenv_locked = "bad-openenv==9"\n')
+    assert cli.run_watched(command(), audit, command) == 1
+    said = capfd.readouterr().err
+    assert "bad-openenv==9 does not install with them either" in said and "is openenv==1.2.0 again" in said
+    assert "falsepass: nothing ran: uv could not install the requirements together" in said and "`openenv` (the openenv release)" in said
+    assert tomllib.loads(toml.read_text())["env"]["openenv"] == "openenv==1.2.0" and len(calls()) == 4
+    # nothing else to try: the exit code is uv's
+    toml.write_text('[env]\nid = "local/pinned"\nframework = "openenv"\nopenenv = "openenv==1.2.0"\n')
+    assert cli.run_watched(command(), audit, command) == 1
+    assert "falsepass: nothing ran" in capfd.readouterr().err and len(calls()) == 2
+    # a run that started and failed is not asked about again; one that failed before it started, with requirements
+    # that do resolve, costs one question and passes through untouched
+    toml.write_text('[env]\nid = "local/pinned"\nframework = "openenv"\nopenenv = "openenv==1.3.0"\n')
+    assert cli.run_watched(command("exit-3"), audit, command) == 3
+    assert capfd.readouterr().err == "falsepass: ran\n" and len(calls()) == 1
+    assert cli.run_watched(command("crash-before-start"), audit, command) == 2
+    assert capfd.readouterr().err == "boom\n" and len(calls()) == 2
+    assert cli.resolves([sys.executable, "-c", "pass"])  # not a uv command: nothing to ask
+
 
 
 def test_policies_see_the_numbers_an_observation_carries_beside_its_labels():

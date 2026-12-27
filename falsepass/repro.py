@@ -468,16 +468,74 @@ def _load(spec):
 
 
 ACTION_CLASS = _load(ACTION_CLASS_SPEC)
-ENV = (_load(FACTORY_SPEC) if FACTORY_SPEC else _load(ENV_CLASS_SPEC))()
+ENV = (_load(FACTORY_SPEC) if FACTORY_SPEC else _load(ENV_CLASS_SPEC))(**ENV_ARGS)
+
+
+def _number(value):
+    """A reward as a float: Python's numbers and what converts itself (numpy's and torch's scalars); not a bool."""
+    if value is None or isinstance(value, (bool, str, bytes)):
+        return None
+    try:
+        return float(value) if isinstance(value, (int, float)) or hasattr(value, "__float__") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _fields(value):
+    """An observation's fields: a pydantic model's, a mapping, a dataclass's (at any depth), a text."""
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if hasattr(type(value), "__dataclass_fields__"):
+        def plain(item):
+            if hasattr(type(item), "__dataclass_fields__") and not isinstance(item, type):
+                return {name: plain(getattr(item, name)) for name in type(item).__dataclass_fields__}
+            if isinstance(item, dict):
+                return {key: plain(v) for key, v in item.items()}
+            return [plain(v) for v in item] if isinstance(item, (list, tuple)) else item
+        return plain(value)
+    return value if isinstance(value, dict) else {"observation": value} if isinstance(value, str) and value else {}
+
+
+class _Stepped:
+    """Gym's `(observation, reward, done, info)` from step() (or Gymnasium's five), read as one observation."""
+
+    def __init__(self, parts):
+        observation, reward, *flags, info = parts
+        if not isinstance(reward, dict) and reward is not None:
+            number = _number(reward)
+            reward = number if number is not None else getattr(reward, "value", getattr(reward, "reward", None))
+        self.observation, self.reward, self.done = observation, reward, any(bool(flag) for flag in flags)
+        self.metadata = info if isinstance(info, dict) else {} if isinstance(info, str) else _fields(info)
+
+    def model_dump(self):
+        return _fields(self.observation)
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        observation = self.__dict__.get("observation")
+        if isinstance(observation, dict) and name in observation:
+            return observation[name]
+        return getattr(observation, name)
+
+
+def _one(name, result):
+    if type(result) is not tuple:  # a NamedTuple is the environment's own observation, read by its fields
+        return result
+    if name == "step" and len(result) in (4, 5):
+        return _Stepped(result)
+    if name == "reset" and len(result) == 2 and isinstance(result[1], dict):
+        return result[0]
+    return result
 
 
 async def _call(name, *args, **kwargs):
     """The async override when the environment has one (as openenv's server decides), else the sync method."""
     asynchronous = getattr(type(ENV), name + "_async", None)
     if asynchronous is not None and asynchronous is not getattr(Environment, name + "_async", None):
-        return await asynchronous(ENV, *args, **kwargs)
+        return _one(name, await asynchronous(ENV, *args, **kwargs))
     result = getattr(ENV, name)(*args, **kwargs)
-    return await result if inspect.isawaitable(result) else result
+    return _one(name, await result if inspect.isawaitable(result) else result)
 
 
 def _reset_kwargs(key):
@@ -498,6 +556,9 @@ def _text(observation):
         if isinstance(value, dict):
             for v in value.values():
                 walk(v)
+        elif hasattr(type(value), "__dataclass_fields__"):  # a plain class's own observation, at any depth
+            for name in type(value).__dataclass_fields__:
+                walk(getattr(value, name))
         elif isinstance(value, (list, tuple)):
             for v in value:
                 walk(v)
@@ -517,6 +578,9 @@ def _parts(observation):
         if isinstance(value, dict):
             for v in value.values():
                 walk(v)
+        elif hasattr(type(value), "__dataclass_fields__"):  # a plain class's own observation, at any depth
+            for name in type(value).__dataclass_fields__:
+                walk(getattr(value, name))
         elif isinstance(value, (list, tuple)):
             for v in value:
                 walk(v)
@@ -557,7 +621,8 @@ async def score(key, completion):
     fields = {**fills, **data} if named else {**fills, FIELD: reply}
     observation = await _call("step", ACTION_CLASS(**fields))
     reward = observation.reward
-    return reward.get("value") if isinstance(reward, dict) else reward
+    reward = reward.get("value", reward.get("reward")) if isinstance(reward, dict) else reward
+    return reward if reward is None else _number(reward)
 '''
 
 SCORE_OPENENV_EPISODE = '''
@@ -568,7 +633,7 @@ SCORE_OPENENV_EPISODE = '''
 def _reward(observation):
     reward = getattr(observation, "reward", None)
     reward = reward.get("value", reward.get("reward")) if isinstance(reward, dict) else reward
-    return float(reward) if isinstance(reward, (int, float)) and not isinstance(reward, bool) else None
+    return _number(reward)
 
 
 async def score(key, completion):
@@ -644,6 +709,8 @@ async def score(key, completion):
             return 0.0
         return float(value)
     paid = [r for r in rewards if r is not None]
+    if REWARD == "mean":  # the average reward per step
+        return float(sum(paid)) / len(paid) if paid else 0.0
     return float(sum(paid)) if REWARD == "sum" else (paid[-1] if paid else 0.0)
 '''
 
@@ -849,6 +916,7 @@ def generate(audit_dir: Path, probes: list[str] | None = None, per_group: int = 
             "RESETS": {k: v for k, v in loader.get("resets", {}).items() if k in keys}, "PROMPTS": prompts,
             "RETRIES": loader.get("retries", 150), "REWARD": loader.get("reward", "sum"), "TOOL_FILLS": loader.get("tool_fills", {}),
             "TASK_FILLS": {k: v for k, v in loader.get("task_fills", {}).items() if k in keys},
+            "ENV_ARGS": loader.get("env_args") or {},
         }  # fmt: skip
         script += "".join(f"{name} = json.loads({json.dumps(json.dumps(value, ensure_ascii=True))})\n"  # null, true: JSON, not Python
                           for name, value in settings.items()) + LOAD_OPENENV  # fmt: skip

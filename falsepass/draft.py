@@ -116,7 +116,7 @@ def draft(audit_dir: Path) -> Path:
         "TODO: two or three sentences — what the environment does, what was found, overall verdict.",
         "",
         f"- False-pass ceiling {report._fmt(head['false_pass_ceiling'])} of {report._fmt(meta['max_reward'])} (via {head['false_pass_via']})",
-        f"- Lazy-policy reward {report._fmt(head['lazy_policy_reward'])} (via {head['lazy_policy_via']})",
+        f"- Lazy-policy reward {report._fmt(head['lazy_policy_reward'])} (via {head['lazy_policy_via']}{report._constant_label_clause(head)})",
         f"- False-fail rate {report._fmt(head['false_fail_rate'])} over {head['known_good']} known-good completions",
         f"- Scoring raised or timed out on {head['scoring_errors']} completions",
     ]

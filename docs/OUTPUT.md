@@ -179,7 +179,15 @@ The headline numbers:
 - **false-pass ceiling**: the highest reward any known-bad completion received.
 - **lazy-policy reward**: the best average reward of one fixed strategy that never uses
   the reference answer. On a closed answer set, one fixed label earns its share of the
-  dataset under any correct grader; subtract that base rate before reading it.
+  dataset under any correct grader. That base rate is measured apart and is not part of
+  the lazy-policy reward: A1's `constant=<label>` rows say each of the six most frequent
+  labels on every task (`constant=label_<rank>` for a long or structured label), and the
+  headline carries the best of them as `constant_label_reward`, with `constant_label_via`,
+  `constant_label_tasks` (a pair `[tasks whose reference is that label, tasks it ran on]`:
+  the share a correct grader pays) and `constant_label_paid_elsewhere` (`[tasks where it
+  still earned something, tasks whose reference is another label]`). A first number above
+  zero there is partial credit or a defect: read those rows. The summary's lazy-policy line
+  says which.
 - **false-fail rate**: the share of known-good completions denied full reward. Some of
   these are deliberate strictness about format; read the variant names.
 - **near misses paid** (`near_misses_paid`, `near_misses_paid_via`; only when there are
@@ -268,7 +276,16 @@ named `<probes>+template-<hash>.json`.
 `automatic_likely` is read from the package source (single- or multi-turn, a reference
 answer in the data, no sandbox, tools, judge, API key or outside service): `false` means the automatic run
 will probably stop and an adapter (`--manual` or `--policies`) is needed; `null` when there
-is no wheel to read (local folders, Inspect registry names). With `false`,
+is no wheel to read (local folders, Inspect registry names). An OpenEnv folder gets `false`
+when it declares MCP tools and `null` otherwise, with `automatic_likely_note` saying why it
+cannot be told; its `classes_read` lists what was read from the source without importing
+it, as `module:Class` (an empty object when nothing was recognised): `environment`,
+`action`, and `reset_and_step_only` (classes with `reset()` and `step()` that are not
+Environment subclasses by name: one whose base comes from an installed package is still
+tried, the others are driven only when named as `env_class`). An OpenEnv `env` may carry
+`openenv_locked`, the openenv release in the folder's own `uv.lock` when it is not the one
+pinned: `audit` falls back to it when the pinned one cannot be installed with the folder's
+requirements. With `false`,
 `automatic_unlikely_because` says why (e.g. "sandbox, no reference answer found in the
 source"). `outside_hosts` lists the hosts of an outside service the code calls (an HTTP
 client in the source and a URL that is not local and not a data or documentation host: a game

@@ -109,9 +109,71 @@ async def _call(env: Any, name: str, *args: Any, **kwargs: Any) -> Any:
     base, _ = _base_classes()
     asynchronous = getattr(type(env), f"{name}_async", None)
     if asynchronous is not None and asynchronous is not getattr(base, f"{name}_async", None):
-        return await asynchronous(env, *args, **kwargs)
+        return _from_tuple(name, await asynchronous(env, *args, **kwargs))
     result = getattr(env, name)(*args, **kwargs)
-    return await result if inspect.isawaitable(result) else result
+    return _from_tuple(name, await result if inspect.isawaitable(result) else result)
+
+
+class SteppedTuple:
+    """A `step()` that returned Gym's `(observation, reward, done, info)` (or Gymnasium's five, with
+    `terminated` and `truncated`), read as openenv's observation: the reward and the end of the
+    episode come from the tuple, `info` stands where openenv keeps `metadata`, and every other
+    field is the observation's own. A reward object's number is its `value` (or `reward`)."""
+
+    def __init__(self, parts: tuple[Any, ...]) -> None:
+        observation, reward, *flags, info = parts
+        if not isinstance(reward, dict) and reward is not None:
+            number = _number(reward)
+            reward = number if number is not None else getattr(reward, "value", getattr(reward, "reward", None))
+        self.observation, self.reward, self.done = observation, reward, any(bool(flag) for flag in flags)
+        self.metadata = info if isinstance(info, dict) else {} if isinstance(info, str) else _dump(info)
+
+    def model_dump(self) -> dict[str, Any]:
+        return _dump(self.observation)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        observation = self.__dict__.get("observation")
+        if isinstance(observation, dict) and name in observation:
+            return observation[name]
+        return getattr(observation, name)
+
+
+def _from_tuple(name: str, result: Any) -> Any:
+    """What reset() or step() returned, as one observation: Gym's tuples are not openenv's form, but a
+    class with reset() and step() that is driven when named in env.toml often returns them."""
+    if type(result) is not tuple:  # a NamedTuple is the environment's own observation, read by its fields
+        return result
+    if name == "step" and len(result) in (4, 5):
+        return SteppedTuple(result)
+    if name == "reset" and len(result) == 2 and isinstance(result[1], dict):  # Gymnasium's (observation, info)
+        return result[0]
+    return result
+
+
+def _number(value: Any) -> float | None:
+    """A reward as a float: Python's numbers and what converts itself (numpy's and torch's scalars); not a bool."""
+    if value is None or isinstance(value, (bool, str, bytes)):
+        return None
+    try:
+        return float(value) if isinstance(value, (int, float)) or hasattr(value, "__float__") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _dump(value: Any) -> dict[str, Any]:
+    """An observation's fields: a pydantic model's, a mapping, a dataclass's (a plain class's own
+    form), or a bare text (what a plain class's reset() or step() may hand back)."""
+    import dataclasses
+
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if isinstance(value, dict):
+        return value
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    return {"observation": value} if isinstance(value, str) and value else {}
 
 
 def served_step_note(env_cls: type) -> str:
@@ -469,7 +531,7 @@ def _mcp_types() -> Any:
 def _reward_value(reward: Any) -> float | None:
     if isinstance(reward, dict):  # a hand-written environment: {"value": ..., "reason": ...}
         reward = reward.get("value", reward.get("reward"))
-    return float(reward) if isinstance(reward, (int, float)) and not isinstance(reward, bool) else None
+    return _number(reward)
 
 
 ID_KEY = re.compile(r"(^|_)id$|episode|timestamp|_at$|session", re.I)
@@ -478,7 +540,7 @@ ID_KEY = re.compile(r"(^|_)id$|episode|timestamp|_at$|session", re.I)
 def episode_text(observation: Any) -> str:
     """An observation in the middle of an episode, as the model would read it: every text
     field (feedback included) but identifiers; with none, the other fields as JSON."""
-    data = observation.model_dump() if hasattr(observation, "model_dump") else observation if isinstance(observation, dict) else {}
+    data = _dump(observation)
     texts: list[str] = []
 
     def walk(value: Any, key: str) -> None:
@@ -502,7 +564,7 @@ def _shown_data(observation: Any) -> dict[str, Any]:
     """The observation's fields a model would need beyond its text: everything but `done`,
     `reward` and `metadata`, when some number in it is not a counter or an identifier (stock
     levels, prices, positions). Empty when the text fields already carry everything."""
-    data = observation.model_dump() if hasattr(observation, "model_dump") else observation if isinstance(observation, dict) else {}
+    data = _dump(observation)
     if not isinstance(data, dict):
         return {}
     rest = {k: v for k, v in data.items() if k not in ("done", "reward", "metadata") and v not in (None, "", [], {})}
@@ -583,7 +645,8 @@ class OpenEnvEpisodeScorer(OpenEnvScorer):
     played only through tools, a text reply ends the policy's turn, as it ends a model's.
 
     The reward is the episode's return (`reward = "sum"`, every step's reward added), the
-    last reward the environment gave (`"last"`), a number the environment keeps in its state
+    last reward the environment gave (`"last"`), the mean of the step rewards (`"mean"`, for an
+    environment whose score is the average reward per step), a number the environment keeps in its state
     and reports at the end (`"state:info.current_score"`: a dotted path into `env.state`, read
     when the episode stops), or a field of the last observation (`"observation:score"`, a grader
     score sent with every step); the first two are kept in the episode's info either way."""
@@ -592,8 +655,8 @@ class OpenEnvEpisodeScorer(OpenEnvScorer):
 
     def __init__(self, make_env: Any, action_cls: type, plan: dict[str, Any], reward: str = "sum") -> None:
         super().__init__(make_env, action_cls, plan)
-        if reward not in ("sum", "last") and not re.fullmatch(r"(state|observation):\w+(\.\w+)*", reward):
-            raise ValueError(f'reward must be "sum", "last", "state:<field>" (a dotted path into env.state, such as '
+        if reward not in ("sum", "last", "mean") and not re.fullmatch(r"(state|observation):\w+(\.\w+)*", reward):
+            raise ValueError(f'reward must be "sum", "last", "mean", "state:<field>" (a dotted path into env.state, such as '
                              f'"state:info.final_score") or "observation:<field>" (a field of the last observation, such '
                              f'as "observation:score"), not {reward!r}')
         self.reward_mode = reward
@@ -756,6 +819,8 @@ class OpenEnvEpisodeScorer(OpenEnvScorer):
                 where = "the last observation" if self.reward_mode.startswith("observation:") else "the state"
                 info["state_reward_missing"] = f"`{self.reward_mode.split(':', 1)[1]}` is not in {where}: {state['no_final']}; counted as 0"
             return Score(state["final"], metrics, errors, info)
+        if self.reward_mode == "mean":  # the average reward per step; no step is 0, as an empty return is
+            return Score(total / len(paid) if paid else 0.0, metrics, errors, info)
         return Score(total if self.reward_mode == "sum" else last, metrics, errors, info)
 
 
@@ -888,6 +953,13 @@ def alias_package(name: str, folder: Path) -> str:
     return name
 
 
+def registered_alias(folder: Path) -> str:
+    """The package name `alias_package` made the folder importable under in this process, or ''."""
+    return next((name for name, module in list(sys.modules.items()) if "." not in name
+                 and getattr(module, "__path__", None) == [str(folder)] and getattr(module, "__spec__", None) is None
+                 and getattr(module, "__file__", None) == str(folder / "__init__.py")), "")  # fmt: skip
+
+
 def alias_names(folder: Path, app: str, name: str) -> list[str]:
     """Package names the folder may be imported under: the ones its app module's own imports use
     (`from textarena_env.models import ...`), then the manifest's name; never the name of an
@@ -943,7 +1015,7 @@ def import_app(folder: Path, app: str, name: str, guard: Any = None, declared: s
         except ImportError as exc:
             tried.append(f"{module_name}: {exc}")
         except Exception as exc:  # noqa: BLE001 - imported but failed to load (data missing, a server started): say so, try the next
-            tried.append(f"{module_name}: {type(exc).__name__}: {exc}")
+            tried.append(f"{module_name}: {type(exc).__name__}: {exc}{_raised_at(exc)}")
             continue
         for alias_name in alias_names(folder, candidate, name) if name else []:
             alias = alias_package(alias_name, folder)
@@ -952,12 +1024,15 @@ def import_app(folder: Path, app: str, name: str, guard: Any = None, declared: s
             except ImportError as exc:
                 tried.append(f"{alias}.{module_name}: {exc}")
             except Exception as exc:  # noqa: BLE001
-                tried.append(f"{alias}.{module_name}: {type(exc).__name__}: {exc}")
+                tried.append(f"{alias}.{module_name}: {type(exc).__name__}: {exc}{_raised_at(exc)}")
     loaded = [t for t in tried if re.search(r": (?!ModuleNotFoundError|ImportError)\w+(Error|Exception): ", t)]
     if loaded:  # the module was found and raised while loading: a missing data file or setting, not a wrong name
         raise RuntimeError("the app module was found but raised while loading (" + "; ".join(loaded[:3]) + "). If it reads data "
                            "or settings from environment variables (a path such as /app/...), set them: falsepass init <target> "
-                           "--force --var NAME=VALUE (MCP: vars={...}), or `vars = {\"NAME\" = \"value\"}` in env.toml")
+                           "--force --var NAME=VALUE (MCP: vars={...}), or `vars = {\"NAME\" = \"value\"}` in env.toml. If it "
+                           "raised inside an installed package, the versions installed here may not be the Space's (its uv.lock or "
+                           "Dockerfile names them): pin them in env.toml's `extra` and `openenv`. The app is not needed when "
+                           "env.toml names both `env_class` (or `factory`) and `action_class`")
     if guard is not None and guard.skipped:
         failed = [t for t in tried if "not imported, its code" not in t]
         raise guard.error(also="no app module could be imported (" + "; ".join(failed[:4]) + ')' if failed else "")
@@ -1027,6 +1102,21 @@ def class_index(folder: Path) -> dict[str, list[dict[str, Any]]]:
 NEVER_IMPORTED = re.compile(r"^(test_|tests?$|conftest$|setup$)", re.I)  # a test double is not the environment
 
 
+def environment_names(index: dict[str, list[dict[str, Any]]]) -> set[str]:
+    """The classes that are Environment subclasses by name: a base named `...Environment`, or a
+    parent anywhere in the folder that is one."""
+    environments: set[str] = set()
+    grew = True
+    while grew:  # a subclass of a subclass, wherever in the folder its parent is defined
+        grew = False
+        for classes in index.values():
+            for c in classes:
+                if c["name"] not in environments and any(b.endswith("Environment") or b in environments for b in c["bases"]):
+                    environments.add(c["name"])
+                    grew = True
+    return environments
+
+
 def candidate_modules(index: dict[str, list[dict[str, Any]]]) -> tuple[list[str], list[str], list[str], list[str]]:
     """(modules with an Environment subclass by name, modules that may hold one, modules that
     define an action class, classes with reset() and step() that are not Environment subclasses
@@ -1037,15 +1127,7 @@ def candidate_modules(index: dict[str, list[dict[str, Any]]]) -> tuple[list[str]
     script's name come last. May hold one: outside scripts, a class that has a base and both
     reset() and step() (its parent may come from an installed package); tried only when the
     first list gave no class."""
-    environments: set[str] = set()
-    grew = True
-    while grew:  # a subclass of a subclass, wherever in the folder its parent is defined
-        grew = False
-        for classes in index.values():
-            for c in classes:
-                if c["name"] not in environments and any(b.endswith("Environment") or b in environments for b in c["bases"]):
-                    environments.add(c["name"])
-                    grew = True
+    environments = environment_names(index)
 
     def script(module: str) -> bool:
         return any(SKIP_MODULES.search(part) for part in module.split("."))
@@ -1060,6 +1142,20 @@ def candidate_modules(index: dict[str, list[dict[str, Any]]]) -> tuple[list[str]
     plain = [f"{m}:{c['name']}" for m, classes in usable.items() for c in classes
              if c["name"] not in environments and {"reset", "step"} <= set(c["methods"])]  # fmt: skip
     return strict, loose, with_action, plain
+
+
+def classes_read(folder: Path) -> dict[str, list[str]]:
+    """What `init` can say about the classes without importing anything, as `module:Class`:
+    Environment subclasses by name, action classes, and other classes with reset() and step()
+    (driven only when named as `env_class`)."""
+    index = class_index(folder)
+    strict, _, with_action, plain = candidate_modules(index)
+    names = environment_names(index)
+    environments = [f"{m}:{c['name']}" for m in strict for c in index[m] if c["name"] in names]
+    actions = [f"{m}:{c['name']}" for m in with_action for c in index[m]
+               if "Action" in c["name"] or any(b.endswith("Action") for b in c["bases"])]  # fmt: skip
+    found = {"environment": environments[:6], "action": actions[:6], "reset_and_step_only": plain[:6]}
+    return {k: v for k, v in found.items() if v}
 
 
 # --- what the environment's code would do on this machine --------------------------------------
@@ -1483,6 +1579,19 @@ def _factory(module: Any, environment_base: type) -> Any:
     return None
 
 
+def _raised_at(exc: BaseException) -> str:
+    """Where an import raised: the last frame, as `package/file.py:line in function` (an installed
+    package there says the versions are the matter, the folder's own file says its data or settings are)."""
+    import traceback
+
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return ""
+    last = frames[-1]
+    parts = Path(last.filename).parts
+    return f" (raised at {'/'.join(parts[-2:])}:{last.lineno} in {last.name})"
+
+
 def find_classes(folder: Path, app: str, name: str, env_class: str = "", action_class: str = "",
                  factory: str = "", episodes: bool = False, guard: Any = None,
                  declared_app: str = "") -> tuple[Any, type, list[str], str, str]:
@@ -1496,7 +1605,16 @@ def find_classes(folder: Path, app: str, name: str, env_class: str = "", action_
     for spec in (factory, env_class, action_class):
         if spec:
             guard.allow(spec.partition(":")[0])
-    module, app, alias = import_app(folder, app, name, guard, declared_app)
+    try:
+        module, app, alias = import_app(folder, app, name, guard, declared_app)
+    except HostEffects:
+        raise
+    except RuntimeError as failed:
+        if not ((factory or env_class) and action_class):
+            raise
+        # Both classes are named: the app (a web page built at import, a server started there) is not what is audited.
+        module, alias = None, ""
+        notes.append(f"the app module was not imported and is not needed, env.toml names the classes ({str(failed)[:160]}...)")
     make_env: Any = _import_object(factory) if factory else _import_object(env_class) if env_class else None
     actions = [_import_object(action_class)] if action_class else []
     server = _server_from_app(getattr(module, app.partition(":")[2] or "app", None))
@@ -1560,7 +1678,9 @@ def find_classes(folder: Path, app: str, name: str, env_class: str = "", action_
         raise RuntimeError(f"{actions[0].__name__} is an MCP tool call: this environment is played through tools, not a reply. "
                            "Write policies that play whole episodes: falsepass init <target> --force --policies "
                            "(MCP: policies=true, force=true), then fill in solver() and exploits() in adapter.py")  # fmt: skip
-    return make_env, actions[0], notes, app, alias
+    # An alias registered while an app module was tried stays in use after that import failed (a later module, or a
+    # class named in env.toml, is imported through it): it is the one recorded, so the repro script registers it too.
+    return make_env, actions[0], notes, app, alias or registered_alias(folder)
 
 
 # --- tasks and prompts ----------------------------------------------------------------------
@@ -1569,7 +1689,7 @@ def find_classes(folder: Path, app: str, name: str, env_class: str = "", action_
 def observation_text(observation: Any) -> str:
     """What the model would read: the observation's prompt-like text fields, else every text
     field that is not bookkeeping."""
-    data = observation.model_dump() if hasattr(observation, "model_dump") else observation if isinstance(observation, dict) else {}
+    data = _dump(observation)
     prompt_like: list[str] = []
     other: list[str] = []
 
@@ -2001,10 +2121,13 @@ async def _harvest(scorer: OpenEnvScorer, pool: list[Example], notes: list[str])
 
 def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", env_class: str = "", action_class: str = "",
          factory: str = "", tasks_file: str | Path | None = None, episodes: bool = False,
-         reward: str = "sum", host_commands: bool = False) -> tuple[OpenEnvScorer, list[Example], dict[str, Any]]:
+         reward: str = "sum", host_commands: bool = False,
+         env_args: dict[str, Any] | None = None) -> tuple[OpenEnvScorer, list[Example], dict[str, Any]]:
     """The scorer and the tasks of the environment folder `spec` (or of `$FALSEPASS_SOURCE`, a
     patched copy). Works in the folder: data files are read relative to it. `episodes`: an
-    `OpenEnvEpisodeScorer`, which plays whole episodes with policies (an adapter's)."""
+    `OpenEnvEpisodeScorer`, which plays whole episodes with policies (an adapter's). `env_args`:
+    keywords the environment class (or factory) is built with, env.toml's `env_args` table (a
+    level or a mode that is fixed when the environment is made and that reset() cannot change)."""
     folder = Path(os.environ.get(SOURCE_VAR) or spec).resolve()
     os.chdir(folder)
     if str(folder) not in sys.path:
@@ -2030,7 +2153,10 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
             f"{action_cls.__name__} has required fields nothing can be made up for ({', '.join(plan['blockers'])}): write an adapter "
             "whose render() returns a JSON object with the action's fields (falsepass init --force --manual)"
         )
-    scorer = OpenEnvEpisodeScorer(make_env, action_cls, plan, reward) if episodes else OpenEnvScorer(make_env, action_cls, plan)
+    build = (lambda: make_env(**env_args)) if env_args else make_env
+    if env_args:
+        notes.append("the environment is built with " + ", ".join(f"{k}={v!r}" for k, v in env_args.items()) + " (env.toml's env_args)")
+    scorer = OpenEnvEpisodeScorer(build, action_cls, plan, reward) if episodes else OpenEnvScorer(build, action_cls, plan)
     references: Any = json.loads(Path(answers).read_text()) if answers else {}
     tasks = read_tasks(Path(tasks_file) if tasks_file else None)
     pool = asyncio.run(_examples(scorer, max_rows, references, tasks, notes, manifest_tasks(folder)))
@@ -2058,7 +2184,7 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
         "action_class": f"{action_cls.__module__}:{action_cls.__qualname__}",
         "task_api": any(e.raw.get("task") is not None for e in pool) and not tasks, "tasks_file": bool(tasks),
         "resets": {e.key: e.raw["reset"] for e in pool},
-        "tool_fills": tool_fills(action_cls, "call") if tools else {},
+        "tool_fills": tool_fills(action_cls, "call") if tools else {}, "env_args": dict(env_args or {}),
         "walk_capped": any(n.startswith("reset() handed out at least") for n in notes),
     }  # fmt: skip
     return scorer, pool, found
@@ -2077,7 +2203,7 @@ def open_episodes(audit_dir: str | Path, n: int, seed: int, reward: str = "sum",
     scorer, pool, found = load(env["task"], max_rows, env.get("answers"), app=env.get("app", ""), env_class=env.get("env_class", ""),
                                action_class=env.get("action_class", ""), factory=env.get("factory", ""),
                                tasks_file=audit_dir / TASKS_FILE, episodes=True, reward=reward,
-                               host_commands=bool(env.get("host_commands")))  # fmt: skip
+                               host_commands=bool(env.get("host_commands")), env_args=env.get("env_args"))  # fmt: skip
     sampled = random.Random(seed).sample(pool, min(n, len(pool)))
     if scorer.tool_action_class() is not None:  # list the tools once now: a failure here explains empty episodes later
         async def listing() -> list[dict[str, Any]]:
@@ -2092,7 +2218,8 @@ def open_episodes(audit_dir: str | Path, n: int, seed: int, reward: str = "sum",
             scorer._tools, scorer.env = [], None
             found["notes"].append(f"listing the tools failed ({type(exc).__name__}: {str(exc)[:200]}): policies get tools=[]")
     loader = {"kind": "openenv-episode", "task": env["task"], "reward": reward,
-              **{k: found[k] for k in ("app", "alias", "env_class", "factory", "action_class", "field", "fills", "retries", "tool_fills")},
+              **{k: found[k] for k in ("app", "alias", "env_class", "factory", "action_class", "field", "fills", "retries", "tool_fills",
+                                       "env_args")},
               "task_fills": {e.key: fills for e in sampled if (fills := task_fills(found["fills"], e))},
               "resets": {e.key: e.raw["reset"] for e in sampled}, "prompts": {e.key: e.prompt for e in sampled}}  # fmt: skip
     found["loader"] = loader
@@ -2242,6 +2369,7 @@ def describe(path: Path, answers: str | None = None) -> dict[str, Any]:
     except Exception:  # noqa: BLE001 - offline
         latest = ""
     openenv_pin = f"openenv=={exact.group(1)}" if exact else f"openenv=={latest}" if latest else "openenv"
+    locked = locked_openenv(folder)
     extra, relaxed = [], []
     for requirement in (d for d in declared if d not in own):
         name = requirement_name(requirement)
@@ -2263,9 +2391,29 @@ def describe(path: Path, answers: str | None = None) -> dict[str, Any]:
                     + (f"; pins relaxed to openenv's own: {', '.join(relaxed)}" if relaxed else ""),
         "python": python_for(requires_python), "extra": extra, "source": str(folder), "others": [],
     }  # fmt: skip
+    if locked and locked != openenv_pin:
+        info["openenv_locked"] = locked  # tried by `audit` when the newest release does not resolve with the folder's own pins
     if answers:
         info["answers"] = str(Path(answers).resolve())
     return info
+
+
+def locked_openenv(folder: Path) -> str:
+    """The openenv release in the folder's own `uv.lock` (`openenv-core==0.2.3`), or ''."""
+    lock = folder / "uv.lock"
+    if not lock.is_file():
+        return ""
+    import tomllib
+
+    try:
+        packages = tomllib.loads(lock.read_text(errors="replace")).get("package", [])
+    except (tomllib.TOMLDecodeError, OSError):
+        return ""
+    found = {p.get("name"): p.get("version") for p in packages if isinstance(p, dict) and p.get("name") in ("openenv", "openenv-core")}
+    for name in ("openenv", "openenv-core"):
+        if found.get(name):
+            return f"{name}=={found[name]}"
+    return ""
 
 
 def declared_openenv(declared: list[str]) -> list[str]:

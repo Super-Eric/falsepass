@@ -13,6 +13,12 @@ from falsepass import hygiene, probes, report  # noqa: E402,F401
 __all__ = ["Adapter", "Completion", "Example", "Expect", "ProbeResult", "Score"]
 __version__ = "0.22.0"
 
+if _started := __import__("os").environ.get("FALSEPASS_STARTED_FILE"):  # the CLI's run in an audit's virtualenv got as far as this import
+    try:
+        open(_started, "w").close()
+    except OSError:
+        pass
+
 
 def build_version() -> str:
     """`0.8.0`, or `0.8.0+<commit>` when falsepass runs from a git checkout rather than a
