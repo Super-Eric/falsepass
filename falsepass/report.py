@@ -734,7 +734,7 @@ def summary(payload: dict[str, Any]) -> str:
            f"reference on their task did not (via {', '.join(head['near_misses_paid_via'])}); kept out of the ceiling, "
            "since the changed part may not be graded at all: read one"] if head.get("near_misses_paid") else []),
         f"- **Lazy-policy reward:** {_fmt(head['lazy_policy_reward'])} "
-        f"(best average reward of one fixed strategy that never uses the reference answer; "
+        f"(best average reward of one fixed strategy that never uses the task's own reference answer; "
         + (f"via {head['lazy_policy_via']}" if head["lazy_policy_via"] else "no fixed strategy ran on three or more tasks")
         + _constant_label_clause(head) + ")",
         *(f"- **⚠ Repeated action paid:** {line}" for line in repeats_paid(results)[:8]),

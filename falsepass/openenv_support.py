@@ -2211,6 +2211,7 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
     level or a mode that is fixed when the environment is made and that reset() cannot change)."""
     folder = Path(os.environ.get(SOURCE_VAR) or spec).resolve()
     os.chdir(folder)
+    sys.dont_write_bytecode = True  # some Spaces track their __pycache__ files: the clone stays as it was cloned
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
     found_manifest = manifest(folder)

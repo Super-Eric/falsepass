@@ -1768,3 +1768,13 @@ def test_t9_puts_the_proxy_settings_back(monkeypatch):
     asyncio.run(probes.close_output_file_scorer())
     assert os.environ["HTTPS_PROXY"] == "http://proxy.example:3128" and "HTTP_PROXY" not in os.environ
     assert probes._FILE_EPISODES == {}
+
+
+def test_a_placeholder_in_a_json_format_is_no_answer_tag():
+    from falsepass.auto import candidate_formats
+
+    shown = 'Reply with one JSON object:\n{"rules": ["<unit_id>"], "kind": "<kind>", "steps": ["a", "<step>"]}'
+    assert not any("<" in name for name in candidate_formats(shown))
+    assert "<answer>" in candidate_formats('Use "<answer>" tags, as in <answer>42</answer>.')
+    assert "<answer>" in candidate_formats('Reply with {"tag": "<answer>"} written as <answer>42</answer>')
+    assert "<label>" in candidate_formats("End with <label>")

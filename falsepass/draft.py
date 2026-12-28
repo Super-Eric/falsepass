@@ -194,7 +194,8 @@ def draft(audit_dir: Path) -> Path:
                     some = [r for r in rows if r["variant"] == variant]
                     lines.append(f"| {probe} {name} ({variant}) | {len(some)} | {_stats(some)} |")
                 continue
-            lines.append(f"| {probe} {name} | {len(rows)} | {_stats(rows)} |")
+            fixed = " (fixed strategies: judged by their mean, see the lazy-policy reward)" if probe == "A1" else ""
+            lines.append(f"| {probe} {name}{fixed} | {len(rows)} | {_stats(rows)} |")
     lines += [
         "",
         "## Limitations of this audit",

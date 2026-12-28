@@ -51,7 +51,7 @@ def candidate_formats(prompt_text: str, parser: Any = None) -> dict[str, Format]
     think_tag = "think" if wants_think else next((t for t in ("reasoning", "thinking") if f"<{t}>" in prompt_text), "")
     wants_think = bool(think_tag)
     tags = [t for t in dict.fromkeys(re.findall(r"<([A-Za-z_][\w-]*)>", prompt_text))
-            if t != think_tag and not wraps_input(prompt_text, t)]
+            if t != think_tag and not wraps_input(prompt_text, t) and not placeholder(prompt_text, t)]
     answer_field = getattr(parser, "answer_field", None)
     if isinstance(answer_field, str) and answer_field not in tags:
         tags.insert(0, answer_field)
@@ -94,6 +94,14 @@ def wraps_input(prompt_text: str, tag: str) -> bool:
     as opposed to one it shows as the place for the answer."""
     enclosed = re.search(rf"<{re.escape(tag)}>(.*?)</{re.escape(tag)}>", prompt_text, re.S)
     return bool(enclosed) and len(enclosed.group(1)) > INPUT_WRAPPER_MIN
+
+
+def placeholder(prompt_text: str, tag: str) -> bool:
+    """`<name>` that stands for a value in a JSON format the prompt shows (`"rules": ["<unit_id>"]`) wherever it occurs:
+    no tag to put the answer in."""
+    name = re.escape(tag)
+    values = re.findall(rf"[:\[,]\s*\"<{name}>\"", prompt_text)
+    return bool(values) and len(values) == len(re.findall(rf"</?{name}>", prompt_text))
 
 
 def own_markup(answer: str) -> bool:

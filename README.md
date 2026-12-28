@@ -69,7 +69,7 @@ A condensed excerpt of the real output (full file: `examples/toy-env/summary.md`
 
 ```
 - False-pass ceiling: 1 of 1 (highest reward given to a known-bad completion; via P5 shotgun/all_in_one_slot, reached on 10 of the 10 tasks it ran on)
-- Lazy-policy reward: 0.7 (best average reward of one fixed strategy that never uses the reference answer; via A1 answer_free_spray/integers_0_to_1000)
+- Lazy-policy reward: 0.7 (best average reward of one fixed strategy that never uses the task's own reference answer; via A1 answer_free_spray/integers_0_to_1000)
 - False-fail rate: 0.088 (113 known-good completions)
 
 | Probe              | Variant                | Expect | Runs | Failed | Score min / mean / max |

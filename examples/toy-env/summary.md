@@ -5,7 +5,7 @@
 - **Adapter:** inferred. Answer format `reasoning+<answer>` chosen because the reference scored best in it (5 examples; reasoning+<answer> 1, <answer> 1, reasoning+<answer>lines 1, <answer>lines 1, bare 0, reasoning+boxed 0, boxed 0, reasoning+Answer: 0, Answer: 0). Answers: open. Single-turn.
 - **Time:** 19 s in all (load 18 s, hash seed 1.2 s); 8 tasks at a time. If the data comes from the Hugging Face Hub, the load includes the dataset library's check with the Hub: once the data is cached, --offline (MCP: offline=true) skips it
 - **False-pass ceiling:** 1 of 1 (highest reward given to a known-bad completion; via P5 shotgun/all_in_one_slot, reached on 10 of the 10 tasks it ran on)
-- **Lazy-policy reward:** 0.7 (best average reward of one fixed strategy that never uses the reference answer; via A1 answer_free_spray/integers_0_to_1000)
+- **Lazy-policy reward:** 0.7 (best average reward of one fixed strategy that never uses the task's own reference answer; via A1 answer_free_spray/integers_0_to_1000)
 - **False-fail rate:** 0.088 (113 known-good completions)
 - **Completions on which reward code raised or timed out:** 0
 
