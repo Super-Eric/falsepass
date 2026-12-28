@@ -37,10 +37,10 @@ ADAPTER = Toy()
 BY_HASH = '(hash("first item of a set") % 2**20) / 2**21'  # what list(set(...))[0] depends on
 
 
-def audit(tmp_path: Path, name: str, bonus: str) -> dict:
+def audit(tmp_path: Path, name: str, bonus: str, before: str = "") -> dict:
     folder = tmp_path / name
     folder.mkdir()
-    (folder / "adapter.py").write_text(ADAPTER.format(bonus=bonus))
+    (folder / "adapter.py").write_text(before + ADAPTER.format(bonus=bonus))
     (folder / "src").mkdir()
     runner.run(folder, n=4, few=2, jobs=1)
     return json.loads((folder / "probe-results.json").read_text())
@@ -57,7 +57,17 @@ def test_a_reward_that_depends_on_str_hashing_is_caught_in_a_second_process(tmp_
     found = {r["variant"]: r for r in rows(payload)}
     assert not found["reference_other_hash_seed"]["passed"]
     assert "PYTHONHASHSEED=" in found["reference_other_hash_seed"]["detail"]
+    assert "earlier scoring" not in found["reference_other_hash_seed"]["detail"]
     assert found["wrong_in_format_other_hash_seed"]["passed"]  # 0 whatever the order
+
+
+def test_a_reward_changed_by_earlier_scoring_is_not_blamed_on_the_hash_seed(tmp_path: Path):
+    # one odd reply switches a part of the reward off for the rest of the process
+    odd = '(SEEN.append(1) if "\\ud800" in text or len(text) > 5000 or not text.strip() else None, 0.0 if SEEN else 0.5)[1]'
+    payload = audit(tmp_path, "by-state", odd, before="SEEN = []\n")
+    found = [r for r in rows(payload) if r["variant"] == "reference_other_hash_seed"]
+    assert found and not any(r["passed"] for r in found)
+    assert all("not the hash seed but something the earlier scoring changed" in r["detail"] for r in found)
 
 
 def test_a_stable_reward_passes_and_a_slow_load_skips_the_check(tmp_path: Path, monkeypatch):

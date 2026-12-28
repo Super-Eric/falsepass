@@ -320,27 +320,24 @@ def hash_seed_rows(audit_dir: Path, n: int, seed: int, adapter: Adapter, example
     the order of a set of strings, never change. A reward that depends on that order (the
     first five items of `list(set(...))`) is stable there and different in the next run. So
     the reference and the wrong reply P11 scored are scored once more in a second process
-    with another PYTHONHASHSEED. Returns the rows and, when it did not run, why."""
+    with another PYTHONHASHSEED. When a reward differs there, two more processes with other
+    seeds tell the causes apart: fresh processes that agree with each other point to something
+    the earlier scoring changed in this process, not to the hash seed. Returns the rows and,
+    when it did not run, why."""
     first = {(r.example, r.variant): r for r in results if r.probe == "P11" and r.variant in HASH_SEED_VARIANTS}
     if not first:
         return [], ""
     if load_s > HASH_SEED_LOAD_LIMIT:
         return [], f"not run: loading took {load_s:.0f} s, and the check loads the environment again"
-    other = "1" if os.environ.get("PYTHONHASHSEED") == "0" else "0"
+    other, *more = [s for s in "0123" if s != os.environ.get("PYTHONHASHSEED")][:3]
     keys = sorted({key for key, _ in first})
-    with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / "scores.json"
-        command = [sys.executable, "-P", "-m", "falsepass.runner", str(audit_dir), "-n", str(n), "--seed", str(seed),
-                   "--rescore", ",".join(keys), "--rescore-out", str(out)]  # fmt: skip
-        try:
-            done = subprocess.run(command, env={**os.environ, "PYTHONHASHSEED": other}, capture_output=True, text=True,
-                                  timeout=max(120.0, 4 * load_s + 60))  # fmt: skip
-        except subprocess.TimeoutExpired:
-            return [], "not run: the second process timed out"
-        if done.returncode or not out.is_file():
-            last = (done.stderr.strip().splitlines() or ["no output"])[-1][:200]
-            return [], f"not run: the second process failed ({last})"
-        there = json.loads(out.read_text())
+
+    def rescore(hash_seed: str) -> tuple[dict, str]:
+        return _rescore(audit_dir, n, seed, keys, hash_seed, max(120.0, 4 * load_s + 60))
+
+    there, why = rescore(other)
+    if why:
+        return [], why
     by_key = {ex.key: ex for ex in examples}
     rows: list[ProbeResult] = []
     for (key, variant), row in first.items():
@@ -357,7 +354,34 @@ def hash_seed_rows(audit_dir: Path, n: int, seed: int, adapter: Adapter, example
             + ("identical" if same else f"{other_run['reward']!r} there, {row.score!r} here"),
             row.completion,
         ))  # fmt: skip
+    differ = {(r.example, r.variant.removesuffix("_other_hash_seed")): r for r in rows if not r.passed}
+    for hash_seed in more:  # one after the other: each may load a model, and a stop ends subprocess.run at once
+        if not differ:
+            break
+        scores, _ = rescore(hash_seed)
+        differ = {(key, variant): r for (key, variant), r in differ.items()
+                  if (run := (scores.get(key) or {}).get(variant)) and repr(run["reward"]) == repr(r.score)}  # fmt: skip
+    for r in differ.values():
+        r.detail += (f"; {len(more)} more processes with other hash seeds agree with the second one, so the likely cause "
+                     "is not the hash seed but something the earlier scoring changed in this process")  # fmt: skip
     return rows, ""
+
+
+def _rescore(audit_dir: Path, n: int, seed: int, keys: list[str], hash_seed: str, limit: float) -> tuple[dict, str]:
+    """The P11 replies of the tasks `keys`, scored in a process of its own; and, when that failed, why."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "scores.json"
+        command = [sys.executable, "-P", "-m", "falsepass.runner", str(audit_dir), "-n", str(n), "--seed", str(seed),
+                   "--rescore", ",".join(keys), "--rescore-out", str(out)]  # fmt: skip
+        try:
+            done = subprocess.run(command, env={**os.environ, "PYTHONHASHSEED": hash_seed}, capture_output=True,
+                                  text=True, timeout=limit)  # fmt: skip
+        except subprocess.TimeoutExpired:
+            return {}, "not run: the second process timed out"
+        if done.returncode or not out.is_file():
+            last = (done.stderr.strip().splitlines() or ["no output"])[-1][:200]
+            return {}, f"not run: the second process failed ({last})"
+        return json.loads(out.read_text()), ""
 
 
 def run(

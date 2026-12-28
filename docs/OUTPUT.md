@@ -62,7 +62,9 @@ Everything an audit writes lives in `audits/<env>/` (or the folder given with `-
   episode took no step or did not finish (counted as 0).
 - P11 rows `reference_other_hash_seed` and `wrong_in_format_other_hash_seed`: the same replies
   scored once more in a second process with another `PYTHONHASHSEED` (set order of strings
-  differs between processes, never within one). `meta.hash_seed_check` says why the check did
+  differs between processes, never within one). A row that fails says so in `detail` when two more
+  processes agree with the second one: then the cause is more likely something the earlier scoring
+  changed in the process (a fallback switched on, a cache). `meta.hash_seed_check` says why the check did
   not run, when it did not (loading took over a minute; the second process failed).
 - `meta.binary_references` (only when there were some): how many tasks' reference is a binary
   file sent as text (an EXR, PNG or MP4 a repair task asks for). The probes that write text

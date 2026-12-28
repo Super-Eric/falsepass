@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- P11 no longer points to the hash seed when a reward was changed by what was scored before it. When the second process gives another reward, two more with other hash seeds are asked; if all three agree with each other, the row says that the likely cause is something the earlier scoring changed in the process (one environment switches a part of its score off for good after one malformed reply).
+
 ## 0.23.1 — 2026-12-28
 
 - An audit that is stopped stops, and says what it kept. (1) With a grader that never awaits (most are plain Python), SIGTERM and `--time-limit` were noticed and then forgotten: asyncio kept the stop in the task it hit and went on scoring the others, to the end of the sample if each took a while. The run now ends at once, with `stopped.md`, in every phase that scores. `--time-limit` also survives a grader with a timeout of its own (math-verify's uses the same alarm and switched ours off), and such a timeout is not taken for the limit. (2) verifiers puts its own SIGTERM handler in place as an environment is made, and its exit left no note: that handler still runs, then the run stops with its note, also while the environment is being made. (3) Ctrl-C gave the run a quarter of a second and ended in a `KeyboardInterrupt` traceback; it now has ten seconds to write its note, and the command (`falsepass demo` too) exits 130; a second Ctrl-C ends it at once. A run that does not react is ended together with the Python that `uv` started, which used to go on alone. (4) `falsepass_cancel` waits for the whole process group, not only for the command that started it, before it reports `cancelled`.
