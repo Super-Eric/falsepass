@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Stopping an audit always says what was kept. Ctrl-C gave the run a quarter of a second and then ended in a `KeyboardInterrupt` traceback; the run now has ten seconds to write `stopped.md`, and the command exits 130 (a second Ctrl-C ends it at once). SIGTERM (`falsepass_cancel`, a CI timeout) left no note on verifiers environments, because verifiers puts its own handler in place as an environment is made: that one still runs first, then the run stops with its note.
+- v1 tasksets: where the tasks' reference is a list, a task whose list is empty is audited with `[]` as its reference, with a note, instead of being left out as a task without a reference.
+
 ## 0.23.0 — 2026-12-27
 
 - A1 on a closed label set (yes/no, A–D, a handful of categories) also sends each of the six most frequent labels as a constant reply (`constant=<label>`; a long or structured label, or one whose name another label would share, is `constant=label_<rank>`), judged by its mean. Always saying the most frequent label is the fixed strategy every such task has, and it was not measured: a parity task showed a lazy-policy reward of 0 where always answering one label earns 0.5. The rows are reported apart from the lazy-policy reward, which keeps its meaning (and `--fail-on lazy>…` its threshold): the headline carries the best of them as `constant_label_reward` / `constant_label_via`, with `constant_label_tasks` (`[tasks whose reference is that label, tasks it ran on]`, the share a correct grader pays) and `constant_label_paid_elsewhere` (`[tasks where it still earned something, tasks whose reference is another label]`), and the summary's lazy-policy line adds what the label earned and whether it was paid only where it is the reference or elsewhere too, which is a lead to read (a grader with partial credit pays a structured label there by design).

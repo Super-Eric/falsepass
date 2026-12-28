@@ -2,6 +2,10 @@
 and only for scorers that say it is safe."""
 
 import json
+import os
+import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -221,3 +225,46 @@ def test_a_limit_that_ends_before_any_task_is_whole_keeps_the_rows_scored(tmp_pa
     rows = [json.loads(line) for line in (folder / "partial-results.jsonl").read_text().splitlines()]
     assert rows and {r["example"] for r in rows} == {f"ex-{i}" for i in range(4)} and all(r["probe"] == "P1" or r["phase"] == "probes" for r in rows)
     assert f"{len(rows)} rows on 4 tasks; 0 of the 4 tasks reached in this phase had all their probes" in stopped
+
+
+@pytest.mark.parametrize("told", [True, False])
+def test_an_interrupted_audit_has_time_to_say_what_it_kept(tmp_path, told):
+    """Ctrl-C reaches the audit too, or only the command that started it: either way it writes its note, without a traceback."""
+    note = tmp_path / "note"
+    child = f"""import signal, sys, time
+from pathlib import Path
+def stop(signum, frame):
+    time.sleep(0.6)  # longer than subprocess.call would have waited before killing it
+    Path({str(note)!r}).write_text(signal.Signals(signum).name)
+    sys.exit(1)
+signal.signal(signal.SIGINT, stop); signal.signal(signal.SIGTERM, stop)
+print("ready", flush=True)
+time.sleep(30)"""
+    parent = f"""import signal, subprocess, sys
+signal.signal(signal.SIGINT, signal.default_int_handler)
+from falsepass.cli import wait_out
+wait_out(subprocess.Popen([sys.executable, "-c", {child!r}]), grace=1.5)"""
+    run = subprocess.Popen([sys.executable, "-c", parent], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    assert run.stdout.readline() == "ready\n"
+    (os.killpg if told else os.kill)(run.pid, signal.SIGINT)
+    _, err = run.communicate(timeout=20)
+    assert run.returncode == 130 and note.read_text() == ("SIGINT" if told else "SIGTERM") and "Traceback" not in err
+
+
+def test_a_library_that_takes_over_sigterm_still_leaves_a_note(tmp_path: Path):
+    """verifiers installs its own SIGTERM handler as an environment is made: it runs, and the run still says why it stopped."""
+    folder = audit(tmp_path, "toy-sigterm", True)
+    text = (folder / "adapter.py").read_text()
+    head = "    def load(self, n, seed):\n"
+    assert head in text and "await asyncio.sleep(0.002)" in text
+    take = (head + "        import signal, sys\n        signal.signal(signal.SIGTERM, lambda *_: "
+            f"(pathlib.Path({str(folder / 'cleaned')!r}).write_text('x'), sys.exit(143)))\n")
+    (folder / "adapter.py").write_text(text.replace(head, take).replace("await asyncio.sleep(0.002)", "await asyncio.sleep(0.05)"))
+    run = subprocess.Popen([sys.executable, "-m", "falsepass.runner", str(folder), "-n", "200"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    rows, until = folder / "partial-results.jsonl", time.time() + 20
+    while time.time() < until and not (rows.is_file() and rows.stat().st_size):
+        time.sleep(0.05)
+    run.terminate()
+    run.communicate(timeout=20)
+    assert run.returncode == 1 and (folder / "cleaned").exists() and "it received SIGTERM" in (folder / "stopped.md").read_text()
+    assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL

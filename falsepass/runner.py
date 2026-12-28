@@ -372,6 +372,8 @@ def run(
     probes.BINARY_REFERENCES.clear()
     with watch.phase("load"):
         scorer, examples = adapter.load(n, seed)
+        if (rearm := PARTIAL.get("rearm")) is not None:  # verifiers installs a SIGTERM handler of its own as an environment is made
+            rearm()
         write_inspect_sources(audit_dir, adapter, scorer)
     digests = scored_rows(adapter, examples)  # before any reward code runs: it may write into a row's nested fields
     watch.hub_checked = "datasets" in sys.modules and os.environ.get("HF_HUB_OFFLINE", "0").lower() not in ("1", "true", "yes", "on")
@@ -595,6 +597,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def restore() -> None:
         signal.alarm(0)
+        PARTIAL["rearm"] = None
         for sig, handler in before.items():
             signal.signal(sig, handler)
 
@@ -605,6 +608,24 @@ def main(argv: list[str] | None = None) -> int:
         raise Stopped(f"the time limit (--time-limit) was reached after {args.time_limit} seconds" if signum == signal.SIGALRM else f"it received {signal.Signals(signum).name}")
 
     before = {sig: signal.signal(sig, stop_now) for sig in (signal.SIGTERM, *([signal.SIGALRM] if args.time_limit > 0 else []))}
+    def rearm() -> None:
+        """Take the signals back from a library that replaced our handler: its own one runs first (it cleans up),
+        then the run stops with a note, where its exit would have ended the process without one."""
+        for sig in before:
+            theirs = signal.getsignal(sig)
+            if theirs is stop_now or not callable(theirs):
+                continue
+
+            def both(signum, frame, theirs=theirs):
+                try:
+                    theirs(signum, frame)
+                except (Exception, SystemExit):
+                    pass
+                stop_now(signum, frame)
+
+            signal.signal(sig, both)
+
+    PARTIAL["rearm"] = rearm
     signal.alarm(max(args.time_limit, 0))
     try:
         payload = run(args.audit_dir, args.n, args.seed, args.few, args.package, args.search, args.search_examples, args.out,

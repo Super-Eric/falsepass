@@ -149,6 +149,31 @@ def resolves(command: list[str]) -> bool:
     return not (probe.returncode and UNRESOLVED in probe.stderr)
 
 
+def wait_out(run: subprocess.Popen, grace: float = 10.0) -> int:
+    """The run's exit code. On Ctrl-C the run, which got the signal too, has `grace` seconds to
+    write what it scored so far and say so (`stopped.md`); a run that did not get it (only this
+    process was signalled) is then asked to stop, and a second Ctrl-C ends it at once."""
+    try:
+        return run.wait()
+    except KeyboardInterrupt:
+        pass
+    try:
+        for ask in (lambda: None, run.terminate):
+            ask()
+            try:
+                run.wait(grace)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if run.poll() is None:
+            run.kill()
+            run.wait()
+    raise SystemExit(130)  # as a shell reports an interrupted command
+
+
 def run_watched(command: list[str], audit_dir: Path, rebuild: Any = None) -> int:
     """Run the isolated command. When uv cannot resolve the requirements together it names
     packages, not what to change: this adds the env.toml lines that decide. An OpenEnv folder
@@ -166,7 +191,7 @@ def run_watched(command: list[str], audit_dir: Path, rebuild: Any = None) -> int
         with tempfile.TemporaryDirectory(prefix="falsepass-started-") as folder:
             marker = Path(folder) / "started"
             try:  # LAUNCHED_AT: the runner reports the set-up time
-                code = subprocess.call(words, env={**os.environ, LAUNCHED_AT: str(time.time()), STARTED: str(marker)})
+                code = wait_out(subprocess.Popen(words, env={**os.environ, LAUNCHED_AT: str(time.time()), STARTED: str(marker)}))
             finally:
                 began["last"] = marker.exists()
             return code, bool(code) and not began["last"] and not resolves(words)

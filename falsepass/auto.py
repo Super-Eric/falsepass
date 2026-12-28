@@ -324,6 +324,20 @@ def _fields_shown_as_json(data: Any, prompt: str, declared: list[str], must_name
     return "", "", False
 
 
+def v1_references(tasks: list[Any], extra: tuple[str, ...] = ()) -> tuple[list[tuple[str, str, bool]], int]:
+    """v1_reference for each task, and how many of them are the empty list: where most tasks' reference is a list
+    from one field, a task whose list there is empty has an answer too ("none of them"), not no reference."""
+    found = [v1_reference(t.data, extra) for t in tasks]
+    lists = [field for text, field, _ in found if text.startswith("[")]
+    empty = 0
+    if lists and len(lists) * 2 > sum(bool(text) for text, _, _ in found):
+        field = max(set(lists), key=lists.count)
+        for i, task in enumerate(tasks):
+            if not found[i][0] and getattr(task.data, field, None) == []:
+                found[i], empty = ("[]", field, True), empty + 1
+    return found, empty
+
+
 def field_words(field: str) -> str:
     """`answer` field, or `a`, `b` fields (as JSON) for a reference built from several (v1_reference)."""
     names = field.split(", ")
@@ -578,13 +592,17 @@ class AutoAdapter(Adapter):
         if episodic:
             return self._load_v1_episodes(tasks, episodic)
         extra = tuple(v1_reward_fields(tasks[0])) if tasks else ()
-        pool = [Example(f"task-{i}", t.data.prompt_text, v1_reference(t.data, extra)[0], t) for i, t in enumerate(tasks)]
-        self.reference_field = v1_reference(tasks[0].data, extra)[1] if tasks else ""
-        if tasks and (field := v1_reference(tasks[0].data, extra)[1]) not in ("answer", ""):
+        references, empty = v1_references(tasks, extra)
+        pool = [Example(f"task-{i}", t.data.prompt_text, references[i][0], t) for i, t in enumerate(tasks)]
+        self.reference_field = references[0][1] if tasks else ""
+        if empty:
+            self.load_notes.append(f"on {empty} of {len(tasks)} tasks the reference is the empty list, sent as `[]`. If the control "
+                                   "(P1) fails on those only, the grader wants another word for it (`none`): an adapter's render() can write it")
+        if tasks and (field := references[0][1]) not in ("answer", ""):
             self.load_notes.append(
                 f"the reference is the task data's {field_words(field)}"
                 + (" (the field the reward reads)" if field not in V1_REFERENCE_FIELDS else "")
-                + (" (a JSON document, since the field holds a structure)" if v1_reference(tasks[0].data, extra)[2] and ", " not in field else "")
+                + (" (a JSON document, since the field holds a structure)" if references[0][2] and ", " not in field else "")
                 + "; check that the control (P1) scores full before reading the rows (if it does not on most tasks the run is "
                 "inconclusive: the field holds targets, not the reply, and an adapter with a solver is needed)"
             )
@@ -715,7 +733,7 @@ class AutoAdapter(Adapter):
         from falsepass.v1_episodes import V1EpisodeScorer
 
         extra = tuple(v1_reward_fields(tasks[0])) if tasks else ()
-        references = [v1_reference(t.data, extra) for t in tasks]
+        references, _ = v1_references(tasks, extra)
         if not tasks or sum(bool(r[0].strip()) for r in references) * 2 <= len(tasks):
             return None
         scorer = V1EpisodeScorer(self.module, self.load_args, runtime, args, network)

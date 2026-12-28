@@ -397,6 +397,20 @@ def test_v1_reference_reads_expected_structures_as_json():
     assert v1_reference(SimpleNamespace(prompt_text="say hi")) == ("", "", False)
 
 
+def test_an_empty_list_is_an_answer_where_the_other_tasks_hold_lists():
+    from types import SimpleNamespace
+
+    from falsepass.auto import v1_references
+
+    def tasks(*answers):
+        return [SimpleNamespace(data=SimpleNamespace(answer=a)) for a in answers]
+
+    found, empty = v1_references(tasks(["n1"], [], ["n2", "n3"]))
+    assert [text for text, _, _ in found] == ['["n1"]', "[]", '["n2", "n3"]'] and empty == 1
+    assert v1_references(tasks("42", [], "7"))[1] == 0  # the others are no lists: nothing says what an empty one means
+    assert v1_references(tasks(["n1"], "", None))[1] == 0 and v1_references([]) == ([], 0)
+
+
 def test_v1_reference_reads_a_field_named_for_its_role_and_content():
     from types import SimpleNamespace
 
