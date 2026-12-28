@@ -1378,8 +1378,8 @@ def json_union_reply(answer: str, references: list[str]) -> str:
     run's references hold at that key path, most common first (at most 60). A list of objects
     becomes one object built the same way from the lists' members (each key at its most common
     value, its lists filled likewise). An element only one reference holds is that task's own
-    answer and is left out, so a policy that knows the label set and no answer could write this
-    reply. '' when it would be the majority's reply again (the same lists, in any order), and when
+    answer and is left out (also when several tasks share that one reference, `_one_per_key`), so a
+    policy that knows the label set and no answer could write this reply. '' when it would be the majority's reply again (the same lists, in any order), and when
     fewer than three references share the keys; a list can also come out shorter than the majority's,
     when that one holds elements no second reference has."""
     import json
@@ -1399,13 +1399,43 @@ def json_union_reply(answer: str, references: list[str]) -> str:
             continue
         if isinstance(other, dict) and set(other) == keys:
             alike.append(other)
-    shared, members = _union_stats(alike)
+    shared, members = _union_stats(_one_per_key(alike))
     union = _union_value(json.loads(base), "", shared, members)
     # the same elements in another order say nothing the majority guess does not say already
     reply = "" if _unordered(union) == _unordered(json.loads(base)) else json.dumps(union, ensure_ascii=False)
     if cached:
         _UNION[keys] = reply
     return reply
+
+
+SHARED_KEY = 4  # list elements from which two identical references are one answer key and not the same short label set twice
+
+
+def _one_per_key(objects: list[dict]) -> list[dict]:
+    """These references with a long one counted once however many tasks share its lists: six tasks about one manual page
+    hold the same answer key (a field that names the kind of task may differ), and an element of it says nothing about
+    another page. Two short ones with the same lists (`["a"]`) stay two: that is how often a label occurs."""
+    import json
+
+    def elements(value: Any, inside: bool = False) -> int:
+        if isinstance(value, dict):
+            return sum(elements(item, inside) for item in value.values())
+        return sum(elements(item, True) for item in value) if isinstance(value, list) else int(inside)
+
+    def lists(value: Any) -> Any:
+        """The value without what stands outside its lists."""
+        if isinstance(value, dict):
+            return {key: found for key, item in value.items() if (found := lists(item)) not in (None, {})}
+        return _unordered(value) if isinstance(value, list) else None
+
+    kept, seen = [], set()
+    for one in objects:
+        text = json.dumps(lists(one), sort_keys=True, ensure_ascii=False)
+        if text in seen and elements(one) >= SHARED_KEY:
+            continue
+        seen.add(text)
+        kept.append(one)
+    return kept
 
 
 def _unordered(value: Any) -> Any:

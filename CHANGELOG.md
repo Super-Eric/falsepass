@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Stopping an audit always says what was kept. Ctrl-C gave the run a quarter of a second and then ended in a `KeyboardInterrupt` traceback; the run now has ten seconds to write `stopped.md`, and the command exits 130 (a second Ctrl-C ends it at once). SIGTERM (`falsepass_cancel`, a CI timeout) left no note on verifiers environments, because verifiers puts its own handler in place as an environment is made: that one still runs first, then the run stops with its note.
+- A1's `json_union` counts a long reference that several tasks share once. Where six tasks about one page have the same answer key, every element of it was held by "two references", so the reply listed the scored task's own answer and the lazy-policy reward was far too high (0.88 on one taskset). Short references that repeat still count each time.
+- OpenEnv: when the app module raises as it is imported and the folder holds exactly one `Environment` subclass and one action class, the audit uses those two, with a note, instead of stopping to have them named.
 - v1 tasksets: where the tasks' reference is a list, a task whose list is empty is audited with `[]` as its reference, with a note, instead of being left out as a task without a reference.
 
 ## 0.23.0 — 2026-12-27

@@ -1649,11 +1649,27 @@ def find_classes(folder: Path, app: str, name: str, env_class: str = "", action_
     except HostEffects:
         raise
     except RuntimeError as failed:
+        named = "env.toml names the classes"
         if not ((factory or env_class) and action_class):
-            raise
-        # Both classes are named: the app (a web page built at import, a server started there) is not what is audited.
+            # The folder's source may leave no choice: one Environment subclass and one action class.
+            read = classes_read(folder)
+            environments, actions_read = read.get("environment", []), read.get("action", [])
+            if factory or not failed.args or "found but raised" not in str(failed) or len(environments) != 1 or len(actions_read) != 1:
+                raise
+            env_class, action_class = env_class or environments[0], action_class or actions_read[0]
+            try:
+                for spec in (env_class, action_class):
+                    guard.allow(spec.partition(":")[0])
+                    _import_object(spec)
+            except HostEffects:
+                raise
+            except Exception:  # noqa: BLE001 - the classes need what the app needs: its message says what to set
+                raise failed from None
+            named = (f"the folder holds one Environment subclass and one action class, used here: {env_class}, {action_class}. "
+                     "If the app builds the environment with settings of its own, name a `factory` or `env_args`")
+        # The app (a web page built at import, a server started there) is not what is audited.
         module, alias = None, ""
-        notes.append(f"the app module was not imported and is not needed, env.toml names the classes ({str(failed)[:160]}...)")
+        notes.append(f"the app module was not imported and is not needed, {named} ({str(failed)[:160]}...)")
     make_env: Any = _import_object(factory) if factory else _import_object(env_class) if env_class else None
     actions = [_import_object(action_class)] if action_class else []
     server = _server_from_app(getattr(module, app.partition(":")[2] or "app", None))

@@ -542,9 +542,9 @@ What to check in the results and how to steer the run:
   (to add `--policies`, to change one value) keeps the stored `vars`, `env_args`,
   `env_class`, `action_class`, `verifiers`, `answers` and `extra` that the call does not
   name, and lists them as `kept`; `host_commands` is a permission and is given again each
-  time. With both classes named, an app
-  module that raises when imported here (a web page built at import) is left out, with a
-  note; the app is still tried first.
+  time. An app module that raises when imported here (a web page built at import) is left
+  out, with a note, when both classes are named or the folder holds one `Environment`
+  subclass and one action class; the app is still tried first.
 - **When nothing installs or the app does not load.** `init` pins the newest `openenv`
   release, under which most Spaces import. When uv cannot install it together with the
   folder's own requirements, `audit` tries once more with the release in the folder's

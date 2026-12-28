@@ -932,8 +932,14 @@ def test_a1_sends_every_shared_label_for_a_json_reference_that_holds_lists():
     # a key that holds a dot is not the nested key of the same spelling
     dotted = ['{"a.b": ["x", "y"], "a": {"b": ["p", "q"]}}', '{"a.b": ["x"], "a": {"b": ["q", "p", "r"]}}', '{"a.b": ["y", "x"], "a": {"b": ["r", "p"]}}']
     assert json.loads(probes.json_union_reply(dotted[0], dotted)) == {"a.b": ["x", "y"], "a": {"b": ["p", "q", "r"]}}
-    many = [json.dumps({"tags": [f"t{i}" for i in range(100)]})] * 3
-    assert len(json.loads(probes.json_union_reply(many[0], many[:2] + ['{"tags": ["t1"]}']))["tags"]) == probes.MAX_UNION
+    many = [json.dumps({"tags": [f"t{i}" for i in range(100 + extra)]}) for extra in (0, 1)]
+    assert len(json.loads(probes.json_union_reply(many[0], [*many, '{"tags": ["t1"]}']))["tags"]) == probes.MAX_UNION
+    # tasks that share one long answer key are one reference: its elements are that key's own, not labels of the set
+    unit = [{"steps": [f"u{u}-{i}" for i in range(4)] + ["stop"]} for u in range(3)]
+    shared = [json.dumps({**u, "kind": kind}) for u in unit for kind in ("check", "plan")]  # a field outside the lists may differ
+    assert json.loads(probes.json_union_reply(shared[0], shared))["steps"] == ["stop"]
+    short = ['{"tags": ["a"]}', '{"tags": ["b"]}'] * 2  # short ones that repeat are how often a label occurs
+    assert json.loads(probes.json_union_reply(short[0], short))["tags"] == ["a", "b"]
     probes.set_references(refs)
     try:
         paid = FakeScorer(lambda text, answer: float(all(label in text for label in json.loads(answer)["labels"])))

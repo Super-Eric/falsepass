@@ -371,6 +371,42 @@ def test_a_space_laid_out_as_its_own_package_imports_under_an_alias(tmp_path: Pa
     assert alias == "aliased_env" and make_env.__name__ == "EchoEnvironment" and action.__name__ == "EchoAction"
 
 
+def test_an_app_that_raises_is_left_out_when_the_folder_leaves_no_choice_of_classes(tmp_path: Path, monkeypatch):
+    pytest.importorskip("openenv")
+    folder = tmp_path / "guess"
+    folder.mkdir()
+    (folder / "game.py").write_text(textwrap.dedent('''
+        from openenv.core.env_server.interfaces import Environment
+        from openenv.core.env_server.types import Action, Observation, State
+
+        class GuessAction(Action):
+            answer: str
+
+        class GuessEnvironment(Environment):
+            def reset(self, seed=None, episode_id=None, **kwargs):
+                return Observation(done=False)
+
+            def step(self, action, timeout_s=None, **kwargs):
+                return Observation(done=True, reward=1.0)
+
+            @property
+            def state(self):
+                return State(episode_id="e", step_count=0)
+    '''))
+    (folder / "web.py").write_text("raise RuntimeError('page build failed')\n")
+    _fresh_imports(monkeypatch, folder)
+    monkeypatch.syspath_prepend(str(folder))
+    make_env, action, notes, _, _ = openenv_support.find_classes(folder, "web:app", "guess")
+    assert make_env.__name__ == "GuessEnvironment" and action.__name__ == "GuessAction"
+    assert any("one Environment subclass and one action class" in n and "game:GuessEnvironment" in n for n in notes)
+    # two to choose from: still asked, with the app's own message
+    (folder / "game.py").write_text((folder / "game.py").read_text() + "\n\nclass HardEnvironment(GuessEnvironment):\n    pass\n")
+    for name in ("game", "web"):
+        sys.modules.pop(name, None)
+    with pytest.raises(RuntimeError, match="page build failed"):
+        openenv_support.find_classes(folder, "web:app", "guess")
+
+
 def test_init_names_the_classes_and_drops_requirements(tmp_path: Path, monkeypatch):
     from falsepass import hub
 
