@@ -20,6 +20,7 @@ from typing import Any
 import falsepass
 from falsepass import hygiene, probes, report, rewardlint_bridge, scale
 from falsepass.adapter import Adapter
+from falsepass.loops import to_end
 from falsepass.model import Expect, ProbeResult
 
 DEFAULT_JOBS = min(8, os.cpu_count() or 1)
@@ -76,8 +77,10 @@ def concurrent_ok(adapter: Adapter, scorer: Any) -> bool:
 PARTIAL: dict[str, Any] = {"path": None, "rows": 0, "whole": 0, "phase": ""}  # where a run in progress writes each probe's rows as they are scored
 
 
-class Stopped(BaseException):  # not Exception: a reward's own `except Exception` must not swallow it
-    """The run was told to stop (SIGTERM, Ctrl-C or --time-limit)."""
+class Stopped(KeyboardInterrupt):
+    """The run was told to stop (SIGTERM or --time-limit). Not an Exception: a reward's own `except Exception` must not
+    swallow it. A KeyboardInterrupt: asyncio lets that one out of the loop at once, where it keeps any other one in the
+    task it was raised in and goes on with the next (a grader that never awaits then scored every task first)."""
 
 
 def _keep(rows: list[ProbeResult]) -> None:
@@ -105,6 +108,8 @@ def score_examples(adapter: Adapter, scorer: Any, loop: asyncio.AbstractEventLoo
         for probe in probe_list:
             rows = await probe(adapter, scorer, example)
             _keep(rows)
+            if (rearm := PARTIAL.get("rearm")) is not None:
+                rearm()
             out_.extend(rows)
         PARTIAL["whole"] += 1
         done += 1
@@ -113,7 +118,7 @@ def score_examples(adapter: Adapter, scorer: Any, loop: asyncio.AbstractEventLoo
         return out_
 
     if jobs <= 1:
-        return [r for example in subset for r in loop.run_until_complete(one(example))]
+        return [r for example in subset for r in to_end(loop, one(example))]
     gate = asyncio.Semaphore(jobs)
 
     async def gated(example) -> list[ProbeResult]:
@@ -123,7 +128,7 @@ def score_examples(adapter: Adapter, scorer: Any, loop: asyncio.AbstractEventLoo
     async def everything() -> list[list[ProbeResult]]:
         return await asyncio.gather(*(gated(example) for example in subset))
 
-    return [r for part in loop.run_until_complete(everything()) for r in part]
+    return [r for part in to_end(loop, everything()) for r in part]
 
 
 def write_inspect_sources(audit_dir: Path, adapter: Adapter, scorer: Any) -> None:
@@ -393,7 +398,7 @@ def run(
     try:
         with watch.phase("prepare"):
             if hasattr(adapter, "prepare"):
-                loop.run_until_complete(adapter.prepare(scorer, examples))
+                to_end(loop, adapter.prepare(scorer, examples))
             scorer, examples, scaled = scale.apply(adapter, scorer, examples, loop, jobs if parallel else 1)
         probes.set_references([str(ex.answer or "") for ex in examples])  # A1's majority-guess reply is built from these
         if getattr(adapter, "tool_mode", False):  # episodes run at once where the scorer builds each afresh (v1 episodes)
@@ -595,45 +600,90 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     import signal
 
+    install, limit = signal.signal, max(args.time_limit, 0)
+    state = {"loading": True, "stopped": float("-inf"), "why": "", "busy": False, "until": time.monotonic() + limit}
+
     def restore() -> None:
+        state["loading"] = False
+        signal.signal = install
         signal.alarm(0)
         PARTIAL["rearm"] = None
         for sig, handler in before.items():
-            signal.signal(sig, handler)
+            install(sig, handler)
+
+    def early(signum) -> bool:
+        """An alarm before the time limit is a library's own timeout, not ours."""
+        return signum == signal.SIGALRM and time.monotonic() < state["until"] - 0.5
 
     def stop_now(signum, frame):
+        if early(signum) or state["busy"] or time.monotonic() - state["stopped"] < 1:  # uv hands on a signal the run got already
+            return
+        state["stopped"] = time.monotonic()
+        state["why"] = f"the time limit (--time-limit) was reached after {limit} seconds" if signum == signal.SIGALRM else f"it received {signal.Signals(signum).name}"
         from falsepass import v1_faults
 
         PARTIAL["waiting"] = v1_faults.waiting()  # read now: unwinding the run clears it
-        raise Stopped(f"the time limit (--time-limit) was reached after {args.time_limit} seconds" if signum == signal.SIGALRM else f"it received {signal.Signals(signum).name}")
+        raise Stopped(state["why"])
 
-    before = {sig: signal.signal(sig, stop_now) for sig in (signal.SIGTERM, *([signal.SIGALRM] if args.time_limit > 0 else []))}
+    before = {sig: install(sig, stop_now) for sig in (signal.SIGTERM, *([signal.SIGALRM] if limit else []))}
+    ours = [stop_now]
+
+    def chained(theirs: Any) -> Any:
+        """A library's handler for our signals, ours after it: its own one runs first (it cleans up), then the run
+        stops with a note, where its exit (or the system's default) would have ended the process without one."""
+        if theirs == signal.SIG_DFL:
+            return stop_now
+        if not callable(theirs) or theirs in ours:
+            return theirs
+
+        def both(signum, frame):
+            if early(signum):
+                return theirs(signum, frame)
+            if state["busy"]:  # the second of two signals: raising here could end in a bare `except:` of the first one's handler
+                return
+            state["busy"] = True
+            try:
+                theirs(signum, frame)
+            except (Exception, SystemExit):
+                pass
+            finally:
+                state["busy"] = False
+            stop_now(signum, frame)
+
+        ours.append(both)
+        return both
+
     def rearm() -> None:
-        """Take the signals back from a library that replaced our handler: its own one runs first (it cleans up),
-        then the run stops with a note, where its exit would have ended the process without one."""
+        """Our signals are ours again: once the environment is made, and after each probe (a grader with a timeout of
+        its own, math-verify's for one, uses the same alarm and switches it off when it is done). A stop that a bare
+        `except:` in the environment's code swallowed takes effect here."""
+        state["loading"] = False
+        signal.signal = install
+        if state["why"]:
+            raise Stopped(state["why"])
         for sig in before:
-            theirs = signal.getsignal(sig)
-            if theirs is stop_now or not callable(theirs):
-                continue
+            install(sig, chained(signal.getsignal(sig)))
+        if limit and time.monotonic() >= state["until"]:
+            stop_now(signal.SIGALRM, None)
+        if limit and not signal.getitimer(signal.ITIMER_REAL)[0]:
+            signal.setitimer(signal.ITIMER_REAL, max(state["until"] - time.monotonic(), 0.01))
 
-            def both(signum, frame, theirs=theirs):
-                try:
-                    theirs(signum, frame)
-                except (Exception, SystemExit):
-                    pass
-                stop_now(signum, frame)
+    def taking(signalnum, handler):
+        """signal.signal while the environment is made: a library's own handler is chained as it is installed. A module
+        that imported the name keeps this one, which then does what the real one does."""
+        return install(signalnum, chained(handler) if state["loading"] and signalnum in before else handler)
 
-            signal.signal(sig, both)
-
+    signal.signal = taking
     PARTIAL["rearm"] = rearm
-    signal.alarm(max(args.time_limit, 0))
+    signal.alarm(limit)
     try:
         payload = run(args.audit_dir, args.n, args.seed, args.few, args.package, args.search, args.search_examples, args.out,
                       max(1, args.jobs), hash_seed=not args.no_hash_seed_check)
     except (Stopped, KeyboardInterrupt) as stop:
         why = str(stop) if isinstance(stop, Stopped) else "it was interrupted (Ctrl-C)"
+        for sig in before:  # the note is written before a second signal can end the process
+            install(sig, signal.SIG_IGN)
         note = partial_note(why)
-        restore()
         print(f"falsepass: {note}", file=sys.stderr)
         (args.out or args.audit_dir).mkdir(parents=True, exist_ok=True)
         ((args.out or args.audit_dir) / "stopped.md").write_text(f"# Audit stopped\n\n{date.today()} · falsepass "

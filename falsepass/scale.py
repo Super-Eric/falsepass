@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from falsepass.loops import to_end
 from falsepass.model import Example, Score
 
 EPS = 1e-9
@@ -76,7 +77,7 @@ def apply(adapter: Any, scorer: Any, examples: list[Example], loop: asyncio.Abst
     Unchanged when the adapter defines no scale points."""
     if not examples or getattr(adapter, "scale_points", None) is None or adapter.scale_points(examples[0]) is None:
         return scorer, examples, None
-    points, excluded = loop.run_until_complete(measure(adapter, scorer, examples, jobs))
+    points, excluded = to_end(loop, measure(adapter, scorer, examples, jobs))
     if not points:
         first = next(iter(excluded.values()), "no tasks")
         raise RuntimeError(f"no task could be put on the reference-relative scale: {first}. Check scale_points(): "

@@ -268,3 +268,143 @@ def test_a_library_that_takes_over_sigterm_still_leaves_a_note(tmp_path: Path):
     run.communicate(timeout=20)
     assert run.returncode == 1 and (folder / "cleaned").exists() and "it received SIGTERM" in (folder / "stopped.md").read_text()
     assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+
+
+@pytest.mark.parametrize("how", ["SIGTERM", "SIGINT", "--time-limit"])
+def test_a_grader_that_never_awaits_is_stopped_too(tmp_path: Path, how):
+    """A blocking reward function gives the loop no turn: the tasks already queued must not be scored before the run stops."""
+    folder = audit(tmp_path, "toy-blocking", True)
+    text = (folder / "adapter.py").read_text()
+    assert "await asyncio.sleep(0.002)" in text
+    (folder / "adapter.py").write_text(text.replace("await asyncio.sleep(0.002)", "__import__('time').sleep(0.05)"))
+    limit = ["--time-limit", "3"] if how == "--time-limit" else []
+    command = [sys.executable, "-c", "import signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler); "
+               "from falsepass import runner; sys.exit(runner.main(sys.argv[1:]))", str(folder), "-n", "200", *limit]  # fmt: skip
+    began = time.time()
+    run = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    rows, until = folder / "partial-results.jsonl", time.time() + 20
+    while time.time() < until and not (rows.is_file() and rows.stat().st_size):
+        time.sleep(0.05)
+    if not limit:
+        began = time.time()
+        run.send_signal(getattr(signal, how))
+    try:
+        _, err = run.communicate(timeout=20)
+    finally:
+        run.kill()
+    assert b"Traceback" not in err
+    said = {"SIGTERM": "it received SIGTERM", "SIGINT": "interrupted (Ctrl-C)", "--time-limit": "after 3 seconds"}[how]
+    assert run.returncode == 1 and said in (folder / "stopped.md").read_text() and time.time() - began < 8
+
+
+def test_a_library_that_takes_over_sigterm_is_followed_by_a_note_while_it_loads(tmp_path: Path):
+    folder = audit(tmp_path, "toy-loading", True)
+    text = (folder / "adapter.py").read_text()
+    head = "    def load(self, n, seed):\n"
+    take = (head + "        import signal, sys, time\n        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n"
+            f"        pathlib.Path({str(folder / 'loading')!r}).write_text('x')\n        time.sleep(20)\n")
+    (folder / "adapter.py").write_text(text.replace(head, take))
+    run = subprocess.Popen([sys.executable, "-m", "falsepass.runner", str(folder), "-n", "2"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    until = time.time() + 15
+    while time.time() < until and not (folder / "loading").exists():
+        time.sleep(0.05)
+    run.terminate()
+    run.communicate(timeout=10)
+    assert run.returncode == 1 and "it received SIGTERM" in (folder / "stopped.md").read_text()
+
+
+def test_a_run_that_does_not_react_is_ended_with_what_it_started(tmp_path: Path):
+    """`uv run` leaves its Python behind when it is killed."""
+    inner = f"import os, pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path({str(tmp_path / 'pid')!r}).write_text(str(os.getpid())); print('ready', flush=True); time.sleep(60)"  # noqa: E501
+    outer = f"import signal, subprocess, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); subprocess.run([sys.executable, '-c', {inner!r}])"
+    parent = (f"import signal, subprocess, sys\nsignal.signal(signal.SIGINT, signal.default_int_handler)\nfrom falsepass.cli import wait_out\n"
+              f"wait_out(subprocess.Popen([sys.executable, '-c', {outer!r}]), grace=0.5)")
+    run = subprocess.Popen([sys.executable, "-c", parent], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    assert run.stdout.readline() == "ready\n"
+    os.kill(run.pid, signal.SIGINT)
+    assert run.wait(20) == 130
+    pid, until = int((tmp_path / "pid").read_text()), time.time() + 5
+    while time.time() < until:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)
+    raise AssertionError("the process it started is still running")
+
+
+TIMEOUT = """
+import signal, time
+from signal import signal as put
+
+def timed(seconds, work):  # the usual timeout of a grader, as in math-verify
+    def ring(*_):
+        raise TimeoutError
+    old = put(signal.SIGALRM, ring)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        time.sleep(work)
+    except TimeoutError:
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        put(signal.SIGALRM, old)
+"""
+
+
+@pytest.mark.parametrize("limit,tasks,code", [("60", "2", 0), ("3", "200", 1)])
+def test_a_graders_own_timeout_is_not_the_time_limit_and_does_not_end_it(tmp_path: Path, limit, tasks, code):
+    folder = audit(tmp_path, "toy-timeouts", True)
+    text = (folder / "adapter.py").read_text()
+    head = "    def load(self, n, seed):\n"
+    text = TIMEOUT + text.replace(head, head + "        timed(0.05, 1)\n").replace("await asyncio.sleep(0.002)", "timed(0.02, 0.05)")
+    (folder / "adapter.py").write_text(text)
+    began = time.time()
+    run = subprocess.run([sys.executable, "-m", "falsepass.runner", str(folder), "-n", tasks, "--time-limit", limit], capture_output=True, text=True, timeout=60)
+    assert run.returncode == code, run.stderr[-2000:]
+    if code:
+        assert "after 3 seconds" in (folder / "stopped.md").read_text() and time.time() - began < 10
+
+
+@pytest.mark.parametrize("gap", [0.0005, 0.004, 0.05])
+def test_a_second_signal_right_after_the_first_does_not_lose_the_note(tmp_path: Path, gap):
+    """uv hands on the SIGTERM its process group got already; here in the phase that measures the scale, with a blocking grader."""
+    folder = audit(tmp_path, "toy-twice", True)
+    text = (folder / "adapter.py").read_text().replace("await asyncio.sleep(0.002)", f"pathlib.Path({str(folder / 'scoring')!r}).write_text('x'); __import__('time').sleep(0.05)")
+    head = "    def load(self, n, seed):\n"
+    # verifiers' handler ends in exit(), whose own bare `except:` can swallow what a second signal raises
+    take = ("        import signal, time\n        def theirs(*_):\n            try:\n                time.sleep(0.02)\n            except:\n"
+            "                pass\n            raise SystemExit(143)\n        signal.signal(signal.SIGTERM, theirs)\n")
+    (folder / "adapter.py").write_text(text.replace(head, "    def scale_points(self, example):\n        return '', example.answer\n\n" + head + take))
+    run = subprocess.Popen([sys.executable, "-m", "falsepass.runner", str(folder), "-n", "200"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    until = time.time() + 15
+    while time.time() < until and not (folder / "scoring").exists():
+        time.sleep(0.01)
+    time.sleep(0.2)
+    began = time.time()
+    run.terminate()
+    time.sleep(gap)
+    run.terminate()
+    try:
+        run.communicate(timeout=15)
+    finally:
+        run.kill()
+    assert run.returncode == 1 and "it received SIGTERM" in (folder / "stopped.md").read_text() and time.time() - began < 4
+
+
+def test_a_stop_the_environment_swallows_takes_effect_after_the_probe(tmp_path: Path):
+    folder = audit(tmp_path, "toy-swallows", True)
+    text = (folder / "adapter.py").read_text()
+    swallow = "exec('try:\\n import time; time.sleep(0.05)\\nexcept:\\n pass')"
+    (folder / "adapter.py").write_text(text.replace("await asyncio.sleep(0.002)", swallow))
+    run = subprocess.Popen([sys.executable, "-m", "falsepass.runner", str(folder), "-n", "200"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    rows, until = folder / "partial-results.jsonl", time.time() + 20
+    while time.time() < until and not (rows.is_file() and rows.stat().st_size):
+        time.sleep(0.02)
+    run.terminate()
+    try:
+        run.communicate(timeout=15)
+    finally:
+        run.kill()
+    assert run.returncode == 1 and "it received SIGTERM" in (folder / "stopped.md").read_text()

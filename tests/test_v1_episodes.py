@@ -409,6 +409,13 @@ def test_an_empty_list_is_an_answer_where_the_other_tasks_hold_lists():
     assert [text for text, _, _ in found] == ['["n1"]', "[]", '["n2", "n3"]'] and empty == 1
     assert v1_references(tasks("42", [], "7"))[1] == 0  # the others are no lists: nothing says what an empty one means
     assert v1_references(tasks(["n1"], "", None))[1] == 0 and v1_references([]) == ([], 0)
+    # an empty list is the answer, not a reason to read the next field the reward reads
+    both = [SimpleNamespace(data=SimpleNamespace(prompt_text="q", wanted=w, allowed=["c", "d"])) for w in (["a"], [], ["b"])]
+    found, empty = v1_references(both, ("wanted", "allowed"))
+    assert [(text, field) for text, field, _ in found] == [('["a"]', "wanted"), ("[]", "wanted"), ('["b"]', "wanted")] and empty == 1
+    kinds = [SimpleNamespace(data=SimpleNamespace(prompt_text="q", gold_labels=g, unit="kg")) for g in (["a"], ["b"], [])]
+    found, empty = v1_references(kinds, ("unit", "gold_labels"))
+    assert found[2][:2] == ("[]", "gold_labels") and empty == 1
 
 
 def test_v1_reference_reads_a_field_named_for_its_role_and_content():

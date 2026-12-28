@@ -200,13 +200,27 @@ def _cancel(env: str, workdir: str) -> dict[str, Any]:
     pid, key = job["pid"], str(_audit_dir(workdir, env) / "job.json")
     proc = _jobs.get(key)
 
+    try:
+        group = os.getpgid(pid)
+    except (AttributeError, OSError):  # no process groups (Windows), or the CLI has just ended
+        group = 0
+
     def gone() -> bool:  # our own child must be reaped to be seen as gone
-        return proc.poll() is not None if proc is not None else not _alive(pid)
+        if not (proc.poll() is not None if proc is not None else not _alive(pid)):
+            return False
+        try:  # the CLI ends at once; uv and the run it started may still be scoring
+            if group:
+                os.killpg(group, 0)
+            return not group
+        except OSError:
+            return True
 
     for sig, patience in ((signal.SIGTERM, 5.0), (getattr(signal, "SIGKILL", signal.SIGTERM), 2.0)):
         try:
-            os.killpg(os.getpgid(pid), sig)
-        except (AttributeError, OSError):  # no process groups (Windows), or the group is already gone
+            if not group:
+                raise OSError
+            os.killpg(group, sig)
+        except OSError:  # no group, or it is already gone
             with contextlib.suppress(OSError):
                 os.kill(pid, sig)
         deadline = time.time() + patience

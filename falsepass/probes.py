@@ -1408,19 +1408,23 @@ def json_union_reply(answer: str, references: list[str]) -> str:
     return reply
 
 
-SHARED_KEY = 4  # list elements from which two identical references are one answer key and not the same short label set twice
+WIDE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")  # scripts written without spaces, or with few
+SHARED_KEY = 4  # statements in a reference's lists from which two references with the same lists are one answer key
 
 
 def _one_per_key(objects: list[dict]) -> list[dict]:
-    """These references with a long one counted once however many tasks share its lists: six tasks about one manual page
-    hold the same answer key (a field that names the kind of task may differ), and an element of it says nothing about
-    another page. Two short ones with the same lists (`["a"]`) stay two: that is how often a label occurs."""
+    """These references with an answer key that is written out counted once, however many tasks share its lists: six
+    tasks about one manual page hold the same sentences (a field that names the kind of task may differ), and a sentence
+    of that page says nothing about another one. Written out: at least SHARED_KEY list elements of four words or more
+    (eight characters or more in Chinese, Japanese or Korean). Lists of short labels stay as they are, whatever their length: how often a label occurs is what the union is made of."""
     import json
 
-    def elements(value: Any, inside: bool = False) -> int:
+    def statements(value: Any, inside: bool = False) -> int:
         if isinstance(value, dict):
-            return sum(elements(item, inside) for item in value.values())
-        return sum(elements(item, True) for item in value) if isinstance(value, list) else int(inside)
+            return sum(statements(item, inside) for item in value.values())
+        if isinstance(value, list):
+            return sum(statements(item, True) for item in value)
+        return int(inside and isinstance(value, str) and (len(value.split()) >= 4 or len(WIDE.findall(value)) >= 8))
 
     def lists(value: Any) -> Any:
         """The value without what stands outside its lists."""
@@ -1430,10 +1434,11 @@ def _one_per_key(objects: list[dict]) -> list[dict]:
 
     kept, seen = [], set()
     for one in objects:
-        text = json.dumps(lists(one), sort_keys=True, ensure_ascii=False)
-        if text in seen and elements(one) >= SHARED_KEY:
-            continue
-        seen.add(text)
+        if statements(one) >= SHARED_KEY:
+            text = json.dumps(lists(one), sort_keys=True, ensure_ascii=False)
+            if text in seen:
+                continue
+            seen.add(text)
         kept.append(one)
     return kept
 

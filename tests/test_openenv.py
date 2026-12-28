@@ -399,6 +399,30 @@ def test_an_app_that_raises_is_left_out_when_the_folder_leaves_no_choice_of_clas
     make_env, action, notes, _, _ = openenv_support.find_classes(folder, "web:app", "guess")
     assert make_env.__name__ == "GuessEnvironment" and action.__name__ == "GuessAction"
     assert any("one Environment subclass and one action class" in n and "game:GuessEnvironment" in n for n in notes)
+    # a class with Action in its name that step() does not take is not the action: still asked
+    game = (folder / "game.py").read_text()
+    (folder / "game.py").write_text(game.replace("class GuessAction(Action):", "class ActionKind:").replace("Action, Observation", "Observation"))
+    for name in ("game", "web"):
+        sys.modules.pop(name, None)
+    with pytest.raises(RuntimeError, match="page build failed"):
+        openenv_support.find_classes(folder, "web:app", "guess")
+    (folder / "game.py").write_text(game)
+    # modules that import each other relatively: found under the package name the app was tried with
+    nested = tmp_path / "nested"
+    (nested / "server").mkdir(parents=True)
+    model, rest = game.split("class GuessEnvironment")
+    (nested / "models.py").write_text(model)
+    (nested / "server" / "game.py").write_text("from ..models import Observation, State, Environment\n\n\nclass GuessEnvironment" + rest)
+    (nested / "server" / "app.py").write_text("from ..models import GuessAction  # noqa: F401\n\nraise RuntimeError('page build failed')\n")
+    _fresh_imports(monkeypatch, nested)
+    monkeypatch.syspath_prepend(str(nested))
+    make_env, action, _, _, alias = openenv_support.find_classes(nested, "server.app:app", "nested_env")
+    assert (make_env.__module__, action.__module__, alias) == ("nested_env.server.game", "nested_env.models", "nested_env")
+    (nested / "server" / "lib.py").write_text("import not_there_lib\n")
+    with pytest.raises(ImportError, match="not_there_lib"):  # not "no module named nested_env.server..."
+        openenv_support.find_classes(nested, "server.app:app", "nested_env", env_class="server.lib:Env", action_class="models:GuessAction")
+    _fresh_imports(monkeypatch, folder)
+    monkeypatch.syspath_prepend(str(folder))
     # two to choose from: still asked, with the app's own message
     (folder / "game.py").write_text((folder / "game.py").read_text() + "\n\nclass HardEnvironment(GuessEnvironment):\n    pass\n")
     for name in ("game", "web"):

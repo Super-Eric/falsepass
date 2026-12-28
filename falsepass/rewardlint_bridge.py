@@ -17,6 +17,7 @@ import asyncio
 from typing import Any
 
 from falsepass.adapter import Adapter
+from falsepass.loops import to_end
 from falsepass.model import Example
 from falsepass.scorers import Scorer
 
@@ -83,5 +84,5 @@ def _score_ahead(adapter: Adapter, scorer: Scorer, example: Example, loop: async
     async def everything() -> None:
         await asyncio.gather(*(one(*pair) for pair in pairs if isinstance(pair[0], str) and isinstance(pair[1], str)))
 
-    loop.run_until_complete(everything())
+    to_end(loop, everything())
     return out

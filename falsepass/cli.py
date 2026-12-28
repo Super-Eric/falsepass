@@ -8,9 +8,11 @@ versions, so each audit runs in its own throw-away virtualenv. The pins live in
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tomllib
@@ -149,6 +151,19 @@ def resolves(command: list[str]) -> bool:
     return not (probe.returncode and UNRESOLVED in probe.stderr)
 
 
+def descendants(pid: int) -> list[int]:
+    """The processes started by `pid`, directly or not; [] where `ps` cannot say."""
+    try:
+        table = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, check=False, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    pairs = [(int(a), int(b)) for a, b in (line.split() for line in table.splitlines() if len(line.split()) == 2)]
+    found = [pid]
+    for one in found:  # grows while it is read
+        found += [child for child, parent in pairs if parent == one and child not in found]
+    return found[1:]
+
+
 def wait_out(run: subprocess.Popen, grace: float = 10.0) -> int:
     """The run's exit code. On Ctrl-C the run, which got the signal too, has `grace` seconds to
     write what it scored so far and say so (`stopped.md`); a run that did not get it (only this
@@ -169,7 +184,11 @@ def wait_out(run: subprocess.Popen, grace: float = 10.0) -> int:
         pass
     finally:
         if run.poll() is None:
+            started = descendants(run.pid)  # `uv run` does not take its Python with it when it is killed
             run.kill()
+            for pid in started:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
             run.wait()
     raise SystemExit(130)  # as a shell reports an interrupted command
 
@@ -1091,7 +1110,7 @@ def demo(target: Path) -> int:
         if code:
             return code
     print(f"auditing the toy environment in {target} (its grader pays `answer in reply`: expect several probes to fail, all from that one line)", flush=True)
-    return subprocess.call(uv_command(audit_dir, ["-n", "10"]))
+    return wait_out(subprocess.Popen(uv_command(audit_dir, ["-n", "10"])))
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -934,12 +934,16 @@ def test_a1_sends_every_shared_label_for_a_json_reference_that_holds_lists():
     assert json.loads(probes.json_union_reply(dotted[0], dotted)) == {"a.b": ["x", "y"], "a": {"b": ["p", "q", "r"]}}
     many = [json.dumps({"tags": [f"t{i}" for i in range(100 + extra)]}) for extra in (0, 1)]
     assert len(json.loads(probes.json_union_reply(many[0], [*many, '{"tags": ["t1"]}']))["tags"]) == probes.MAX_UNION
-    # tasks that share one long answer key are one reference: its elements are that key's own, not labels of the set
-    unit = [{"steps": [f"u{u}-{i}" for i in range(4)] + ["stop"]} for u in range(3)]
+    # tasks that share one written-out answer key are one reference: its sentences are that key's own, not labels of the set
+    unit = [{"steps": [f"open the valve {u}-{i}" for i in range(4)] + ["stop"]} for u in range(3)]
     shared = [json.dumps({**u, "kind": kind}) for u in unit for kind in ("check", "plan")]  # a field outside the lists may differ
     assert json.loads(probes.json_union_reply(shared[0], shared))["steps"] == ["stop"]
     short = ['{"tags": ["a"]}', '{"tags": ["b"]}'] * 2  # short ones that repeat are how often a label occurs
     assert json.loads(probes.json_union_reply(short[0], short))["tags"] == ["a", "b"]
+    sets = ['{"tags": ["a", "b", "c", "d"]}', '{"tags": ["e", "f", "g", "h"]}'] * 5  # and so are label sets of any length
+    assert json.loads(probes.json_union_reply(sets[0], sets))["tags"] == list("abcdefgh")
+    wide = [json.dumps({"steps": [f"先关闭第{u}{i}号阀门再继续" for i in range(4)] + ["停"]}) for u in range(3) for _ in range(2)]
+    assert json.loads(probes.json_union_reply(wide[0], wide))["steps"] == ["停"]  # sentences without spaces
     probes.set_references(refs)
     try:
         paid = FakeScorer(lambda text, answer: float(all(label in text for label in json.loads(answer)["labels"])))

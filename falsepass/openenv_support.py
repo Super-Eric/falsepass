@@ -980,6 +980,30 @@ def _import_object(spec: str) -> Any:
     return getattr(importlib.import_module(module), name)
 
 
+def _import_in(folder: Path, *specs: str) -> list[Any]:
+    """Each `module:Class` of the folder ('' gives None), also where its modules import each other relatively (`from
+    ..models import ...`): then all of them under the package alias the app was tried with. Never some with it and some
+    without: the action class would be another one than the class the environment's own module knows."""
+    try:
+        return [_import_object(spec) if spec else None for spec in specs]
+    except ImportError as failed:
+        alias = registered_alias(folder)
+        # a library the class needs and this machine lacks is the message to show, not a second failure under the alias
+        own = "relative import" in str(failed) or any(spec and f"{spec.partition(':')[0]}.".startswith(f"{failed.name}.") for spec in specs)
+        if not own or not alias or all(not spec or spec.startswith(f"{alias}.") for spec in specs):
+            raise
+        return [_import_object(spec if spec.startswith(f"{alias}.") else f"{alias}.{spec}") if spec else None for spec in specs]
+
+
+def _takes(step: Any, action: Any) -> bool:
+    """Whether `step()` has a parameter typed as this class."""
+    try:
+        notes = [p.annotation for p in inspect.signature(step).parameters.values()]
+    except (TypeError, ValueError):
+        return False
+    return any(note is action or (isinstance(note, str) and note.rpartition(".")[2] == action.__name__) for note in notes)
+
+
 def alias_package(name: str, folder: Path) -> str:
     """Make `folder` importable as the package `name` (a Space laid out as its own package:
     `server/app.py` imports `<name>.models`), without copying or symlinking anything."""
@@ -1660,18 +1684,20 @@ def find_classes(folder: Path, app: str, name: str, env_class: str = "", action_
             try:
                 for spec in (env_class, action_class):
                     guard.allow(spec.partition(":")[0])
-                    _import_object(spec)
+                built, action = _import_in(folder, env_class, action_class)
             except HostEffects:
                 raise
             except Exception:  # noqa: BLE001 - the classes need what the app needs: its message says what to set
                 raise failed from None
+            if not (issubclass(action, action_base) or _takes(built.step, action)):  # `ActionKind`, `ActionResult`: a name alone
+                raise
             named = (f"the folder holds one Environment subclass and one action class, used here: {env_class}, {action_class}. "
                      "If the app builds the environment with settings of its own, name a `factory` or `env_args`")
         # The app (a web page built at import, a server started there) is not what is audited.
         module, alias = None, ""
         notes.append(f"the app module was not imported and is not needed, {named} ({str(failed)[:160]}...)")
-    make_env: Any = _import_object(factory) if factory else _import_object(env_class) if env_class else None
-    actions = [_import_object(action_class)] if action_class else []
+    make_env, named_action = _import_in(folder, factory or env_class, action_class)
+    actions = [named_action] if action_class else []
     server = _server_from_app(getattr(module, app.partition(":")[2] or "app", None))
     if server is not None:  # what create_app() was given: the surest source
         make_env = make_env or server._env_factory

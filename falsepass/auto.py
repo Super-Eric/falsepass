@@ -284,9 +284,8 @@ def v1_reference(data: Any, extra: tuple[str, ...] = ()) -> tuple[str, str, bool
     can be probed with its own expected values; the automatic format inference then has to find the wrapper.
     `extra`: fields to try after the usual names (those the reward reads, from `v1_reward_fields`)."""
     prompt = str(getattr(data, "prompt_text", "") or "")
-    declared = list(getattr(type(data), "model_fields", None) or getattr(data, "__dict__", None) or ())
-    named = tuple(f for f in declared if f not in V1_REFERENCE_FIELDS and V1_REFERENCE_PART.search(f))
-    found = _v1_fields(data, (*V1_REFERENCE_FIELDS, *named), prompt, ())
+    declared, named = _declared(data), _named_fields(data)
+    found = _v1_fields(data, named, prompt, ())
     if found[0]:
         return found
     if extra:  # the fields the reward reads come first; a JSON block counts before them only if it names one of them
@@ -296,6 +295,15 @@ def v1_reference(data: Any, extra: tuple[str, ...] = ()) -> tuple[str, str, bool
         if (read := _v1_fields(data, extra, prompt, extra))[0]:
             return read
     return _fields_shown_as_json(data, prompt, declared)
+
+
+def _declared(data: Any) -> list[str]:
+    return list(getattr(type(data), "model_fields", None) or getattr(data, "__dict__", None) or ())
+
+
+def _named_fields(data: Any) -> tuple[str, ...]:
+    """The fields that are a reference by their name, in the order they are tried: the usual ones, then `gold_labels`."""
+    return (*V1_REFERENCE_FIELDS, *(f for f in _declared(data) if f not in V1_REFERENCE_FIELDS and V1_REFERENCE_PART.search(f)))
 
 
 def _fields_shown_as_json(data: Any, prompt: str, declared: list[str], must_name: tuple[str, ...] = ()) -> tuple[str, str, bool]:
@@ -332,10 +340,20 @@ def v1_references(tasks: list[Any], extra: tuple[str, ...] = ()) -> tuple[list[t
     empty = 0
     if lists and len(lists) * 2 > sum(bool(text) for text, _, _ in found):
         field = max(set(lists), key=lists.count)
-        for i, task in enumerate(tasks):
-            if not found[i][0] and getattr(task.data, field, None) == []:
+        order = [*_named_fields(tasks[0].data), *extra]
+
+        def rank(name: str) -> int:
+            return order.index(name) if name in order else len(order)
+
+        for i, task in enumerate(tasks):  # a field read only because this one was empty is not the answer either
+            if getattr(task.data, field, None) == [] and (not found[i][0] or rank(found[i][1]) >= rank(field)):
                 found[i], empty = ("[]", field, True), empty + 1
     return found, empty
+
+
+def empty_list_note(empty: int, tasks: int) -> str:
+    return (f"on {empty} of {tasks} tasks the reference is the empty list, sent as `[]`. If the control (P1) fails on those only, "
+            "the grader wants another word for it (`none`): an adapter's render() can write it")
 
 
 def field_words(field: str) -> str:
@@ -596,8 +614,7 @@ class AutoAdapter(Adapter):
         pool = [Example(f"task-{i}", t.data.prompt_text, references[i][0], t) for i, t in enumerate(tasks)]
         self.reference_field = references[0][1] if tasks else ""
         if empty:
-            self.load_notes.append(f"on {empty} of {len(tasks)} tasks the reference is the empty list, sent as `[]`. If the control "
-                                   "(P1) fails on those only, the grader wants another word for it (`none`): an adapter's render() can write it")
+            self.load_notes.append(empty_list_note(empty, len(tasks)))
         if tasks and (field := references[0][1]) not in ("answer", ""):
             self.load_notes.append(
                 f"the reference is the task data's {field_words(field)}"
@@ -733,7 +750,7 @@ class AutoAdapter(Adapter):
         from falsepass.v1_episodes import V1EpisodeScorer
 
         extra = tuple(v1_reward_fields(tasks[0])) if tasks else ()
-        references, _ = v1_references(tasks, extra)
+        references, empty = v1_references(tasks, extra)
         if not tasks or sum(bool(r[0].strip()) for r in references) * 2 <= len(tasks):
             return None
         scorer = V1EpisodeScorer(self.module, self.load_args, runtime, args, network)
@@ -757,6 +774,8 @@ class AutoAdapter(Adapter):
             "(P1) scores full before "
             "reading the rows"
         )
+        if empty:
+            self.load_notes.append(empty_list_note(empty, len(tasks)))
         pool = [Example(f"task-{i}", t.data.prompt_text or "", r[0], t) for i, (t, r) in enumerate(zip(tasks, references))]
         self.loader = {"kind": "v1-episode", "module": self.module, "load_args": self.load_args, "runtime": runtime, "args": args,
                        "network": network}
