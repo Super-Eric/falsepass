@@ -547,7 +547,9 @@ What to check in the results and how to steer the run:
   object's number being its `value`, `reward` or `score`) is read like Gym's tuple. When a level or mode is fixed as the
   class is made (`GridEnv(level="hard")`) and `reset()` cannot change it, give it
   with `--env-arg level=hard` (MCP `env_args`; `env_args = {...}` in env.toml; a value is
-  text, a number, true/false or a list of them), one
+  text, a number, true/false or a list of them; without it, literal arguments the served app
+  hands `create_app()`, as in `lambda: GridEnv(level="hard")`, are used, and a load note says so
+  or names what the audit could not take over), one
   audit per value under its own `--name`; to add it to an audit that exists, pass
   `--force` (without either, `init` refuses and says so). A `--force` on the same target
   (to add `--policies`, to change one value) keeps the stored `vars`, `env_args`,

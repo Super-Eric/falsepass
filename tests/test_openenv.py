@@ -2186,3 +2186,102 @@ def test_versions_the_folders_own_files_name_and_the_audit_does_not_use_are_said
     here.update({"openenv-core": "0.2.3", "torch": "2.4.0", "rouge-score": "0.1.2"})
     del here["openenv"]
     assert openenv_support.other_versions(tmp_path, lambda p: here.get(p, "")) == ""
+
+
+SERVED_ENV = '''
+from openenv.core.env_server.interfaces import Environment
+from openenv.core.env_server.types import Action, Observation, State
+
+
+class LevelAction(Action):
+    answer: str
+
+
+class LevelObservation(Observation):
+    question: str = ""
+
+
+class LevelEnvironment(Environment):
+    def __init__(self, level="easy", size=1):
+        super().__init__()
+        self.level, self.size = level, size
+
+    def reset(self, seed=None, episode_id=None, **kwargs):
+        return LevelObservation(question=f"Level {self.level}, size {self.size}?", done=False)
+
+    def step(self, action, timeout_s=None, **kwargs):
+        return LevelObservation(done=True, reward=1.0 if action.answer == self.level else 0.0)
+
+    @property
+    def state(self):
+        return State(episode_id="e", step_count=0)
+
+
+def make_level():
+    return LevelEnvironment(level="hard")
+'''
+SERVED_APP = """
+import os
+from functools import partial
+
+from openenv.core.env_server.http_server import create_app
+
+from {core} import LevelAction, LevelEnvironment, LevelObservation, make_level
+
+LEVEL = os.getenv("LEVEL_OF_THIS_TEST", "hard")
+built = partial(LevelEnvironment, level="hard", size=3)
+app = create_app({builder}, LevelAction, LevelObservation, env_name="served")
+"""
+
+
+@pytest.mark.parametrize("case, builder, prompt, said", [
+    ("lambda", 'lambda: LevelEnvironment(level="hard")', "Level hard, size 1?", "level='hard'"),
+    ("partial", "built", "Level hard, size 3?", "level='hard', size=3"),
+    ("unread", "lambda: LevelEnvironment(level=LEVEL)", "Level easy, size 1?", "lambda: LevelEnvironment(level=LEVEL)"),
+    ("factory", "make_level", "Level easy, size 1?", 'factory = "served_factory_core:make_level"'),
+    ("plain", "LevelEnvironment", "Level easy, size 1?", ""),
+])  # fmt: skip
+def test_the_environment_is_built_as_the_served_app_builds_it(tmp_path: Path, monkeypatch, case, builder, prompt, said):
+    """The app passes create_app a class with arguments: the audit that finds the app uses its builder, but an audit whose
+    env.toml names the class built it with its defaults, and so did the repro script of either."""
+    pytest.importorskip("openenv")
+    core = f"served_{case}_core"
+    folder = _write_env(tmp_path / f"served_{case}", f"served_{case}_app", SERVED_APP.format(core=core, builder=builder))
+    (folder / f"{core}.py").write_text(SERVED_ENV)
+    _fresh_imports(monkeypatch, folder)
+    scorer, pool, found = openenv_support.load(str(folder), 5, None, env_class=f"{core}:LevelEnvironment", action_class=f"{core}:LevelAction")
+    asyncio.run(scorer.close())
+    assert pool[0].prompt == prompt
+    notes = [n for n in found["notes"] if "the served app" in n]
+    assert (len(notes) == 1 and said in notes[0]) if said else notes == []
+    if case in ("unread", "factory", "plain"):
+        assert found["env_args"] == {}
+    # given arguments decide, also an empty table
+    scorer, pool, found = openenv_support.load(str(folder), 5, None, env_class=f"{core}:LevelEnvironment", action_class=f"{core}:LevelAction", env_args={})
+    asyncio.run(scorer.close())
+    assert pool[0].prompt == "Level easy, size 1?"
+    # found through the app: its own builder, and the repro script builds the same environment
+    scorer, pool, found = openenv_support.load(str(folder), 5, None)
+    asyncio.run(scorer.close())
+    assert pool[0].prompt == (prompt if case in ("lambda", "partial", "plain") else "Level hard, size 1?")
+    if case == "unread":
+        assert any("the repro script" in n and "env_args" in n for n in found["notes"])
+    else:
+        level = "easy" if case == "plain" else "hard"
+        assert _replayed(tmp_path / "audits" / case, f"local/{case}", folder, found, pool, {pool[0].key: level}) == ["1.000000"]
+
+
+def test_an_app_that_raises_still_says_how_it_builds_the_environment(tmp_path: Path, monkeypatch):
+    pytest.importorskip("openenv")
+    folder = _write_env(tmp_path / "served_raises", "served_raises_app",
+                        'from served_raises_core import LevelEnvironment\n\nraise RuntimeError("page build failed")\nenv = LevelEnvironment(level="hard")\n')
+    (folder / "served_raises_core.py").write_text(SERVED_ENV)
+    _fresh_imports(monkeypatch, folder)
+    scorer, pool, found = openenv_support.load(str(folder), 5, None)
+    asyncio.run(scorer.close())
+    assert pool[0].prompt == "Level easy, size 1?"  # a hand-written app: said, not assumed
+    assert any("env_args = {level = \"hard\"}" in n for n in found["notes"])
+    (tmp_path / "server").mkdir()
+    (tmp_path / "server" / "app.py").write_text("from core import make\n\ndef own():\n    return 1\n")
+    names = [openenv_support._defined_in(tmp_path, tmp_path / "server" / "app.py", n) for n in ("make", "own")]
+    assert names == ["core", "server.app"]

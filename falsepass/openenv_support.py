@@ -1133,6 +1133,107 @@ def _takes(step: Any, action: Any) -> bool:
     return any(note is action or (isinstance(note, str) and note.rpartition(".")[2] == action.__name__) for note in notes)
 
 
+APP_BUILDERS = ("create_app", "create_fastapi_app", "create_web_interface_app", "HTTPEnvServer")  # openenv's own; the first argument builds the environment
+
+
+def served_build(file: Path | None, class_name: str) -> dict[str, Any]:
+    """How the app's source builds its environment: {"name": the class or function, "args": the literal
+    keyword arguments, or None when they are not all literals, "factory": it is a function, "openenv":
+    openenv's create_app() is given it, "text"}. Read, not run: the class itself, a `lambda: Env(level="hard")`,
+    `partial(Env, level="hard")`, or an instance, each also through one variable. A hand-written app has no
+    create_app(): then the one way it constructs `class_name`. {} when the source shows neither."""
+    import ast
+
+    try:
+        tree = _parse(file.read_text(errors="replace")) if file is not None else None
+    except (OSError, SyntaxError, ValueError):
+        tree = None
+    if tree is None:
+        return {}
+    nodes = list(ast.walk(tree))
+
+    def tail(node: Any) -> str:
+        return node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+
+    def literals(call: Any, positional: int = 0) -> dict[str, Any] | None:
+        if len(call.args) > positional or any(k.arg is None for k in call.keywords):
+            return None
+        try:
+            values = {k.arg: ast.literal_eval(k.value) for k in call.keywords}
+            return values if json.loads(json.dumps(values)) == values else None
+        except (ValueError, TypeError):
+            return None
+
+    app_call = next((n for n in nodes if isinstance(n, ast.Call) and tail(n.func) in APP_BUILDERS), None)
+    if app_call is None:
+        built = {ast.unparse(n): n for n in nodes if isinstance(n, ast.Call) and class_name and tail(n.func) == class_name}
+        if len(built) != 1:
+            return {}
+        (text, call), = built.items()
+        return {"name": class_name, "args": literals(call), "factory": False, "openenv": False, "text": text}
+    builder = app_call.args[0] if app_call.args else next((k.value for k in app_call.keywords if k.arg in ("env", "environment", "env_factory")), None)
+    if isinstance(builder, ast.Name):
+        values = [n.value for n in nodes if isinstance(n, ast.Assign) and any(tail(t) == builder.id for t in n.targets)]
+        builder = values[0] if len(values) == 1 else builder
+    found = {"args": {}, "factory": False, "openenv": True, "text": ast.unparse(builder) if builder is not None else ""}
+    call = builder.body if isinstance(builder, ast.Lambda) else builder
+    if isinstance(call, ast.Call):
+        partial = tail(call.func) == "partial" and bool(call.args)
+        return {**found, "name": tail(call.args[0] if partial else call.func), "args": literals(call, int(partial))}
+    name = tail(call)
+    return {**found, "name": name, "factory": name != class_name and not name[:1].isupper()} if name else {}
+
+
+def as_served(folder: Path, app: str, make_env: Any, notes: list[str]) -> dict[str, Any]:
+    """The keyword arguments the served app builds the environment with, for an audit that was given
+    none: used when the app hands openenv's create_app() the class with literal arguments, said in a
+    note when they cannot be read or the app builds it another way. For a `make_env` the app itself
+    supplied, they are what the repro script needs: it cannot import a lambda or a partial."""
+    file = next((f for a in dict.fromkeys([app, served_app(folder), *DEFAULT_APPS]) if a and (f := module_file(folder, a.partition(":")[0]))), None)
+    is_class = inspect.isclass(make_env)
+    served = served_build(file, make_env.__name__ if is_class else "")
+    if not served or (is_class and not served["factory"] and served["name"] != make_env.__name__):
+        return {}
+    where, args = file.relative_to(folder).as_posix(), served["args"]
+    shown = ", ".join(f"{k}={v!r}" for k, v in (args or {}).items())
+    if not is_class:
+        module = sys.modules.get(getattr(make_env, "__module__", None) or "")
+        if inspect.isfunction(make_env) and getattr(module, make_env.__name__, None) is make_env:
+            return {}  # a function with a name: the repro script calls it
+        if args is None or served["factory"]:
+            notes.append(f"the served app builds the environment with `{served['text'][:160]}` ({where}), and so does this audit; the repro "
+                         "script cannot, and builds the class with its defaults: give the arguments as `env_args` in env.toml, or "
+                         "name a `factory`")  # fmt: skip
+            return {}
+        if args:
+            notes.append(f"built as the served app builds it: {shown} ({where})")
+        return args
+    if served["factory"]:
+        notes.append(f"the served app builds the environment with {served['name']}() ({where}); this audit builds "
+                     f"{make_env.__name__} with its defaults. To audit it as served: "
+                     f"factory = \"{_defined_in(folder, file, served['name'])}:{served['name']}\" in env.toml, without env_class")  # fmt: skip
+        return {}
+    if args == {}:
+        return {}
+    if args is None or not served["openenv"]:
+        written = "" if args is None else " (`env_args = {" + ", ".join(f"{k} = {json.dumps(v)}" for k, v in args.items()) + "}`)"
+        notes.append(f"the served app builds the environment with `{served['text'][:160]}` ({where}); this audit builds "
+                     f"{make_env.__name__} with its defaults. To audit it as served, give the arguments as env_args in env.toml{written}")  # fmt: skip
+        return {}
+    notes.append(f"built as the served app builds it: {shown} ({where}); env_args in env.toml sets others (`env_args = {{}}`: the defaults)")
+    return args
+
+
+def _defined_in(folder: Path, file: Path, name: str) -> str:
+    """The module a name used in `file` is imported from, else the file's own."""
+    import ast
+
+    for node in ast.walk(_parse(file.read_text(errors="replace"))):
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level and any((a.asname or a.name) == name for a in node.names):
+            return node.module
+    return ".".join(file.relative_to(folder).with_suffix("").parts)
+
+
 def alias_package(name: str, folder: Path) -> str:
     """Make `folder` importable as the package `name` (a Space laid out as its own package:
     `server/app.py` imports `<name>.models`), without copying or symlinking anything."""
@@ -2385,12 +2486,15 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
             f"{action_cls.__name__} has required fields nothing can be made up for ({', '.join(plan['blockers'])}): write an adapter "
             "whose render() returns a JSON object with the action's fields (falsepass init --force --manual)"
         )
-    build = (lambda: make_env(**env_args)) if env_args else make_env
+    given = env_args is not None
+    if not given:
+        env_args = as_served(folder, app, make_env, notes)
+    build = (lambda: make_env(**env_args)) if env_args and (given or inspect.isclass(make_env)) else make_env
     taken = step_fields(getattr(make_env, "step", None), action_cls, bound=False) if inspect.isclass(make_env) else []
     if taken:
         notes.append(f"step() takes the action's fields as its own parameters ({', '.join(taken)}): each step passes them in that "
                      f"order, not the {action_cls.__name__} object")  # fmt: skip
-    if env_args:
+    if given and env_args:
         notes.append("the environment is built with " + ", ".join(f"{k}={v!r}" for k, v in env_args.items()) + " (env.toml's env_args)")
     scorer = OpenEnvEpisodeScorer(build, action_cls, plan, reward) if episodes else OpenEnvScorer(build, action_cls, plan)
     references: Any = json.loads(Path(answers).read_text()) if answers else {}
@@ -2416,7 +2520,7 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
     found = {
         "notes": notes, "app": app, "alias": alias, "field": plan["field"], "fills": plan["fills"], "retries": scorer.retries,
         "env_class": f"{type(environment).__module__}:{type(environment).__qualname__}",
-        "factory": f"{make_env.__module__}:{make_env.__name__}" if inspect.isfunction(make_env) else "",
+        "factory": f"{make_env.__module__}:{make_env.__name__}" if inspect.isfunction(make_env) and getattr(sys.modules.get(make_env.__module__), make_env.__name__, None) is make_env else "",
         "action_class": f"{action_cls.__module__}:{action_cls.__qualname__}",
         "task_api": any(e.raw.get("task") is not None for e in pool) and not tasks, "tasks_file": bool(tasks),
         "resets": {e.key: e.raw["reset"] for e in pool},
