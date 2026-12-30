@@ -475,6 +475,8 @@ def _names_fields(data):
     """Whether a reply's JSON object is the action itself: its own fields only, or at least one where the class takes other keys."""
     if not isinstance(data, dict) or (not data and FIELD):
         return False
+    if ACTION_CLASS is dict:
+        return True
     fields = set(getattr(ACTION_CLASS, "model_fields", {}))
     if getattr(ACTION_CLASS, "model_config", {}).get("extra") == "allow":
         return not FIELD or bool(set(data) & fields)
@@ -533,6 +535,11 @@ class _Stepped:
 
 
 def _one(name, result):
+    if name == "step" and isinstance(result, dict) and "reward" in result:  # one dictionary, in the order of Gym's tuple
+        own = {k: v for k, v in result.items() if k not in ("observation", "reward", "done", "terminated", "truncated", "info", "metadata")}
+        seen = result.get("observation")
+        return _Stepped((own if seen is None else seen, result["reward"], *(result.get(k) for k in ("done", "terminated", "truncated")),
+                         result.get("info") or result.get("metadata") or {}))
     if type(result) is not tuple:  # a NamedTuple is the environment's own observation, read by its fields
         return result
     if name == "step" and len(result) in (4, 5):
@@ -665,7 +672,7 @@ async def score(key, completion):
     fields = {**fills, **data} if named else {**fills, FIELD: reply}
     observation = await _call("step", ACTION_CLASS(**fields))
     reward = observation.reward
-    reward = reward.get("value", reward.get("reward")) if isinstance(reward, dict) else reward
+    reward = reward.get("value", reward.get("reward", reward.get("score"))) if isinstance(reward, dict) else reward
     number = _number(reward)
     return float(reward) if number is None and reward is not None else number
 '''
@@ -677,7 +684,7 @@ SCORE_OPENENV_EPISODE = '''
 # says done. A text reply ends the turn in an environment played only through tools.
 def _reward(observation):
     reward = getattr(observation, "reward", None)
-    reward = reward.get("value", reward.get("reward")) if isinstance(reward, dict) else reward
+    reward = reward.get("value", reward.get("reward", reward.get("score"))) if isinstance(reward, dict) else reward
     return _number(reward)
 
 
@@ -689,7 +696,7 @@ async def score(key, completion):
             break
     else:
         raise RuntimeError(f"reset() did not bring back task {key} in {RETRIES} tries")
-    tools_only = {"tool_name", "arguments"} <= set(ACTION_CLASS.model_fields)
+    tools_only = {"tool_name", "arguments"} <= set(getattr(ACTION_CLASS, "model_fields", {}))
     if tools_only:
         tool_class = ACTION_CLASS
     else:

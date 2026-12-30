@@ -35,6 +35,7 @@ imported lazily, inside the throw-away virtualenv of an audit.
 from __future__ import annotations
 
 import asyncio
+import copy
 import enum
 import importlib
 import inspect
@@ -176,9 +177,20 @@ class SteppedTuple:
         return getattr(observation, name)
 
 
+def _dict_parts(result: dict[str, Any]) -> tuple[Any, ...]:
+    """A step() result written as one dictionary (`{"observation": ..., "reward": ..., "done": ..., "info": ...}`, or the
+    observation's own fields next to the reward) in the order of Gym's tuple."""
+    own = {k: v for k, v in result.items() if k not in ("observation", "reward", "done", "terminated", "truncated", "info", "metadata")}
+    seen = result.get("observation")
+    return (own if seen is None else seen, result["reward"], *(result.get(k) for k in ("done", "terminated", "truncated")),
+            result.get("info") or result.get("metadata") or {})  # fmt: skip
+
+
 def _from_tuple(name: str, result: Any) -> Any:
-    """What reset() or step() returned, as one observation: Gym's tuples are not openenv's form, but a
-    class with reset() and step() that is driven when named in env.toml often returns them."""
+    """What reset() or step() returned, as one observation: Gym's tuples and plain dictionaries are not
+    openenv's form, but a class with reset() and step() that is driven when named in env.toml often returns them."""
+    if name == "step" and isinstance(result, dict) and "reward" in result:
+        return SteppedTuple(_dict_parts(result))
     if type(result) is not tuple:  # a NamedTuple is the environment's own observation, read by its fields
         return result
     if name == "step" and len(result) in (4, 5):
@@ -378,6 +390,8 @@ def names_fields(action_cls: type, data: dict[str, Any] | None, field: str | Non
     is a reply like any other. The script `repro` writes has the same code."""
     if data is None or (not data and field is not None):
         return False
+    if action_cls is dict:  # a step() that takes a plain dictionary declares no names
+        return True
     fields = set(getattr(action_cls, "model_fields", {}))
     if getattr(action_cls, "model_config", {}).get("extra") == "allow":
         return field is None or bool(set(data) & fields)
@@ -447,6 +461,10 @@ def action_plan(action_cls: type, inner: bool = False) -> dict[str, Any]:
 
 def describe_plan(action_cls: type, plan: dict[str, Any]) -> str:
     """One line for the notes: where a plain reply goes and what the other fields get."""
+    if action_cls is dict:
+        return ("step() takes a plain dict: a reply must be a JSON object, handed over as it is (any other reply is not sent, "
+                "`not_an_action`). The dict declares no fields, so no decision is played by O1: score constant actions with "
+                "`falsepass reach --template`, or give answers that are JSON objects")  # fmt: skip
     fields = getattr(action_cls, "model_fields", {})
     parts = [f"a plain reply goes into `{plan['field']}`" if plan["field"] else
              "no free-text field: replies must be JSON actions, and a reply that is not one is refused as the action schema would "
@@ -593,7 +611,7 @@ class OpenEnvScorer:
                     stop["why"] = "rejected"
                     return
                 for _ in range(REPEAT_CAP):
-                    observation = await _call(self.environment(), "step", action.model_copy(deep=True))
+                    observation = await _call(self.environment(), "step", copy.deepcopy(action))
                     reward = _reward_value(getattr(observation, "reward", None))
                     rewards.append(reward or 0.0)
                     if getattr(observation, "done", False):
@@ -662,7 +680,7 @@ def _mcp_types() -> Any:
 
 def _reward_value(reward: Any) -> float | None:
     if isinstance(reward, dict):  # a hand-written environment: {"value": ..., "reason": ...}
-        reward = reward.get("value", reward.get("reward"))
+        reward = reward.get("value", reward.get("reward", reward.get("score")))
     return _number(reward)
 
 
@@ -1090,7 +1108,20 @@ def _import_in(folder: Path, *specs: str) -> list[Any]:
         own = "relative import" in str(failed) or any(spec and f"{spec.partition(':')[0]}.".startswith(f"{failed.name}.") for spec in specs)
         if not own or not alias or all(not spec or spec.startswith(f"{alias}.") for spec in specs):
             raise
-        return [_import_object(spec if spec.startswith(f"{alias}.") else f"{alias}.{spec}") if spec else None for spec in specs]
+        return [_import_object(spec if spec.startswith((f"{alias}.", "builtins:")) else f"{alias}.{spec}") if spec else None for spec in specs]
+
+
+DICT_ACTION = "builtins:dict"  # action_class of an environment whose step() takes a plain dictionary
+DICT_NOTE = re.compile(r"^[\"']?(typing\.)?(Dict|dict|Mapping|MutableMapping)\b")
+
+
+def _takes_dict(step: Any) -> bool:
+    """Whether the first parameter of `step(self, action: Dict[str, Any])` is annotated as a dictionary."""
+    try:
+        note = [p for p in inspect.signature(step).parameters.values() if p.name != "self"][0].annotation
+    except (TypeError, ValueError, IndexError):
+        return False
+    return note is dict or typing.get_origin(note) is dict or bool(DICT_NOTE.match(note if isinstance(note, str) else str(note)))
 
 
 def _takes(step: Any, action: Any) -> bool:
@@ -1253,8 +1284,10 @@ def class_index(folder: Path) -> dict[str, list[dict[str, Any]]]:
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 bases = [ast.unparse(b).split("[")[0].split(".")[-1] for b in node.bases]
-                classes.append({"name": node.name, "bases": [renamed.get(b, b) for b in bases],
-                                "methods": [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]})  # fmt: skip
+                methods = {n.name: n for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+                note = methods["step"].args.args[1].annotation if "step" in methods and len(methods["step"].args.args) > 1 else None
+                classes.append({"name": node.name, "bases": [renamed.get(b, b) for b in bases], "methods": list(methods),
+                                **({"dict_step": True} if note is not None and DICT_NOTE.match(ast.unparse(note)) else {})})  # fmt: skip
         if classes:
             index[module_name] = classes
     return index
@@ -1305,6 +1338,11 @@ def candidate_modules(index: dict[str, list[dict[str, Any]]]) -> tuple[list[str]
     return strict, loose, with_action, plain
 
 
+def dict_steps(index: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """The classes, as `module:Class`, whose step() is typed with a plain dictionary."""
+    return [f"{m}:{c['name']}" for m, classes in index.items() for c in classes if c.get("dict_step")]
+
+
 def classes_read(folder: Path) -> dict[str, list[str]]:
     """What `init` can say about the classes without importing anything, as `module:Class`:
     Environment subclasses by name, action classes, and other classes with reset() and step()
@@ -1315,6 +1353,8 @@ def classes_read(folder: Path) -> dict[str, list[str]]:
     environments = [f"{m}:{c['name']}" for m in strict for c in index[m] if c["name"] in names]
     actions = [f"{m}:{c['name']}" for m in with_action for c in index[m]
                if "Action" in c["name"] or any(b.endswith("Action") for b in c["bases"])]  # fmt: skip
+    if not environments and len(plain) == 1 and plain[0] in dict_steps(index):
+        actions = [DICT_ACTION]  # its step() is typed with a dictionary, whatever other class has Action in its name
     found = {"environment": environments[:6], "action": actions[:6], "reset_and_step_only": plain[:6]}
     return {k: v for k, v in found.items() if v}
 
@@ -1810,10 +1850,13 @@ def find_classes(folder: Path, app: str, name: str, env_class: str = "", action_
             notes.append(f"several Environment classes in the app module ({', '.join(c.__name__ for c in environments)}): "
                          f"{environments[0].__name__} used; env_class in env.toml picks another")  # fmt: skip
         make_env = environments[0] if environments else None
+    if not actions and env_class and inspect.isclass(make_env) and not issubclass(make_env, environment_base) and _takes_dict(getattr(make_env, "step", None)):
+        actions = [dict]
     actions = actions or _action_classes(module, action_base)
     plain: list[str] = []
     if make_env is None or not actions:
-        strict, loose, with_action, plain = candidate_modules(class_index(folder))
+        index = class_index(folder)
+        strict, loose, with_action, plain = candidate_modules(index)
         # Read first, and only these are imported: modules with an Environment subclass, then the action modules,
         # and a module that merely may hold the environment only when none of those gave it.
         for module_name in dict.fromkeys([*strict, *with_action, *loose]):
@@ -1839,15 +1882,19 @@ def find_classes(folder: Path, app: str, name: str, env_class: str = "", action_
         missing = "subclass of openenv's Environment" if make_env is None else "action class"
         raise guard.error(also=f"no {missing} found through {app}")
     if make_env is None:
+        by_dict = next((c for c in plain if c in dict_steps(index)), "")
         raise RuntimeError(f"no subclass of openenv's Environment found through {app} or the modules of {folder}: "
                            'name it in env.toml as env_class = "module:Class" (or factory = "module:function"); '
                            "`falsepass init <target> --force --env-class module:Class` writes it (MCP: falsepass_init with env_class and force)"
                            + (f". Classes here with reset() and step() that were not recognised as openenv Environments: "
                               f"{', '.join(plain[:5])}; one of them can be driven when named so, with --action-class for its "
-                              "action model" if plain else ""))  # fmt: skip
+                              "action model" if plain else "")
+                           + (f". step() of {by_dict} takes a plain dictionary: write env_class = \"{by_dict}\" and "
+                              f"action_class = \"{DICT_ACTION}\"" if by_dict else ""))  # fmt: skip
     if not actions:
         raise RuntimeError(f"no action class found through {app} or the modules of {folder}: "
-                           'name it in env.toml as action_class = "module:Class"')  # fmt: skip
+                           f'name it in env.toml as action_class = "module:Class" (action_class = "{DICT_ACTION}" when step() '
+                           "takes a plain dictionary)")  # fmt: skip
     if len(actions) > 1:
         with_text = [a for a in actions if action_plan(a)["field"]]
         actions = with_text or actions
@@ -2083,7 +2130,7 @@ def manifest_tasks_plain(text: str) -> list[Any]:
     return list(dict.fromkeys(i for i in found if isinstance(i, (str, int)) and str(i).strip()))
 
 
-def reset_failed(env: Any, exc: BaseException) -> str:
+def reset_failed(env: Any, exc: BaseException, hints: list[str] | None = None, unused: str = "") -> str:
     """The stop message for a first reset() that raised: the error, the line of the environment's own
     code it came from (not Python's library, installed packages or falsepass), and, for a missing file,
     that a Space often reads files its Docker image fetches or builds."""
@@ -2106,7 +2153,9 @@ def reset_failed(env: Any, exc: BaseException) -> str:
             "so nothing was audited. "
             + ("A Space often reads files its Docker image fetches or builds (a `RUN` line in its Dockerfile: a dataset "
                "download, a generated file): do that step in the folder, then audit again. " if missing else "")
-            + "If reset() needs keywords to pick a task, list them in tasks.json next to env.toml.")
+            + "If reset() needs keywords to pick a task, list them in tasks.json next to env.toml"
+            + (f" (it takes {', '.join(hints)}: [{json.dumps({name: '...' for name in hints})}, ...])" if hints else "")
+            + "." + (f" The folder's {unused}." if unused else ""))
 
 
 def reset_hints(env: Any) -> list[str]:
@@ -2215,7 +2264,7 @@ async def _examples(scorer: OpenEnvScorer, max_rows: int, references: Any, tasks
                      + f"; to audit other tasks or give answers, list them in {TASKS_FILE} next to env.toml")  # fmt: skip
         return listed
     if unused:
-        notes.append(f"openenv.yaml lists {len(manifest_ids)} task ids under `tasks:` ({shown}), not used: passed as `{picker}`, {unused}")
+        notes.append(unused := f"openenv.yaml lists {len(manifest_ids)} task ids under `tasks:` ({shown}), not used: passed as `{picker}`, {unused}")
     scorer.default_reset = hints  # every row below runs reset() without the keywords that pick a task
     if hints:
         notes.append(f"reset() also takes {', '.join(hints)}: list the tasks to audit in {TASKS_FILE} next to env.toml "
@@ -2232,7 +2281,7 @@ async def _examples(scorer: OpenEnvScorer, max_rows: int, references: Any, tasks
         except Exception as exc:
             if position:
                 raise
-            raise RuntimeError(reset_failed(env, exc)) from exc
+            raise RuntimeError(reset_failed(env, exc, hints, unused)) from exc
         prompt = observation_text(observation)
         if _normal(prompt) in seen:
             repeats += 1

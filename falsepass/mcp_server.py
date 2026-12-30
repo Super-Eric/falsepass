@@ -411,7 +411,7 @@ def build():
         env_class: Annotated[str | None, _arg('OpenEnv: "module:Class", the environment class or factory, when detection picks the wrong one')] = None,
         env_args: Annotated[dict[str, Any] | None, _arg('OpenEnv: keywords the environment class is built with, for a level or mode fixed when it is '
                                                         'made, e.g. {"level": "hard"} (with force=true on an audit that exists, or one audit per value with name)')] = None,
-        action_class: Annotated[str | None, _arg('OpenEnv: "module:Class", the action class')] = None,
+        action_class: Annotated[str | None, _arg('OpenEnv: "module:Class", the action class ("builtins:dict" when step() takes a plain dictionary)')] = None,
         host_commands: Annotated[bool, _arg("OpenEnv: run an environment whose own code starts processes, removes directories or executes text as code "
                                             "(an audit stops at such code and names the lines; it would act on this machine)")] = False,
         dataset: Annotated[str | None, _arg("reward functions: a .jsonl/.json/.csv/.parquet file, hf:owner/name, or call:function in the file")] = None,

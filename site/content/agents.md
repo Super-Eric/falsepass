@@ -540,7 +540,11 @@ What to check in the results and how to steer the run:
   values) is read as one observation, `info` standing where openenv keeps `metadata`, and a
   dataclass observation is read like a pydantic one; a `step(self, move: str, steps: int)`
   whose parameters are the action class's fields gets those fields in its own order and not
-  the action object (a load note says so). When a level or mode is fixed as the
+  the action object (a load note says so). Where `step(self, action: Dict[str, Any])` takes a
+  plain dictionary there is no action class: `action_class = "builtins:dict"` (`init` writes it
+  when the class is the only one) hands over each reply that is a JSON object as it is, and a
+  step result written as one dictionary (`{"observation", "reward", "done", "info"}`, a reward
+  object's number being its `value`, `reward` or `score`) is read like Gym's tuple. When a level or mode is fixed as the
   class is made (`GridEnv(level="hard")`) and `reset()` cannot change it, give it
   with `--env-arg level=hard` (MCP `env_args`; `env_args = {...}` in env.toml; a value is
   text, a number, true/false or a list of them), one

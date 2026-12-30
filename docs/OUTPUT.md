@@ -296,7 +296,8 @@ it, as `module:Class` (an empty object when nothing was recognised): `environmen
 Environment subclasses by name: one whose base comes from an installed package is still
 tried, the others are driven only when named as `env_class`). `classes_named` is there when
 `init` set `env_class` and `action_class` itself (no Environment subclass, one class of
-each kind), and `kept` lists the settings a `--force` on the same target carried over from
+each kind; the action class is `builtins:dict` where the class's `step()` is typed with a plain
+dictionary), and `kept` lists the settings a `--force` on the same target carried over from
 the existing env.toml because the call did not name them. An OpenEnv `env` may carry
 `openenv_locked`, the openenv release in the folder's own `uv.lock` when it is not the one
 pinned: `audit` falls back to it when the pinned one cannot be installed with the folder's

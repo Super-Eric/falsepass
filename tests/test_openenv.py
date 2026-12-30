@@ -2104,3 +2104,66 @@ def test_an_action_class_that_refuses_extra_keys_is_sent_the_reply_as_text():
     names = openenv_support.names_fields
     assert names(closed, {"answer": "x"}, "answer") and not names(closed, {"answer": "x", "shade": "y"}, "answer")
     assert not names(closed, None, "answer") and not names(closed, {}, "answer") and names(closed, {}, None)
+
+
+DICT_ENV = '''
+from typing import Any, Dict, Optional
+
+NOTES = {"billing": {"b1": ("Refund for order 5?", "yes"), "b2": ("Refund for order 9?", "no")}, "access": {"a1": ("Reset the key?", "yes")}}
+
+
+class DeskSimulator:
+    """No openenv base: reset() picks a task and a scenario, step() takes and returns dictionaries."""
+
+    def __init__(self):
+        self.truth, self.done = "", True
+
+    def reset(self, task_id: str, scenario_id: Optional[str] = None) -> Dict[str, Any]:
+        question, self.truth = NOTES[task_id][scenario_id or sorted(NOTES[task_id])[0]]
+        self.done = False
+        return {"task_id": task_id, "question": question}
+
+    def step(self, action: Dict[str, Any]) -> Dict[str, Any]:
+        self.done = True
+        score = 0.9 if action.get("decision") == self.truth else 0.1
+        return {"observation": None, "reward": {"score": score, "feedback": "graded"}, "done": True, "info": {"scored": 1.0}}
+'''
+
+
+def test_a_plain_class_with_dictionary_actions_is_driven_and_replayed(tmp_path: Path, monkeypatch):
+    pytest.importorskip("openenv")
+    folder = _write_env(tmp_path / "dict_env", "dict_env_app", "from dict_env_core import DeskSimulator\n\napp = object()\nenv = DeskSimulator()\n",
+                        "tasks:\n  - id: billing\n  - id: access\n")
+    (folder / "dict_env_core.py").write_text(DICT_ENV)
+    named = {"reset_and_step_only": ["dict_env_core:DeskSimulator"], "action": ["builtins:dict"]}
+    assert openenv_support.classes_read(folder) == named  # one class whose step() takes a dict: init writes both lines
+    _fresh_imports(monkeypatch, folder)
+    with pytest.raises(RuntimeError, match=r'env_class = "dict_env_core:DeskSimulator" and action_class = "builtins:dict"'):
+        openenv_support.load(str(folder), 5, None)
+    # without a task list: the ids of openenv.yaml, passed as task_id
+    scorer, pool, found = openenv_support.load(str(folder), 5, None, env_class="dict_env_core:DeskSimulator")
+    assert [e.key for e in pool] == ["billing", "access"] and found["action_class"] == "builtins:dict"
+    assert any("step() takes a plain dict" in n for n in found["notes"])
+    asyncio.run(scorer.close())
+    # tasks.json names the scenarios
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text(json.dumps([{"key": f"{t}-{s}", "task_id": t, "scenario_id": s} for t, s in [("billing", "b1"), ("billing", "b2"), ("access", "a1")]]))
+    scorer, pool, found = openenv_support.load(str(folder), 5, None, env_class="dict_env_core:DeskSimulator", action_class="builtins:dict", tasks_file=tasks)
+    try:
+        assert [e.prompt.splitlines()[0] for e in pool] == ["Refund for order 5?", "Refund for order 9?", "Reset the key?"]
+        right = asyncio.run(scorer.score(pool[1], '{"decision": "no"}'))
+        assert right.reward == 0.9 and right.metrics == {"scored": 1.0} and right.info == {"done": True} and not right.errors
+        assert asyncio.run(scorer.score(pool[0], '{"decision": "no"}')).reward == 0.1
+        refused = asyncio.run(scorer.score(pool[0], "yes"))
+        assert refused.reward == 0.0 and refused.metrics["not_an_action"] == 1.0
+        assert asyncio.run(scorer.repeat(pool[0], "{}")) == ([0.1], "done", [])
+    finally:
+        asyncio.run(scorer.close())
+    sent = {"billing-b2": '{"decision": "no"}', "access-a1": '{"decision": "no"}'}
+    # a reset() that needs a keyword, and ids the environment does not follow: the stop says what to list, and why the ids are not used
+    (folder / "openenv.yaml").write_text("name: dict_env\napp: dict_env_app:app\ntasks:\n  - id: gone\n")
+    with pytest.raises(RuntimeError) as stopped:
+        openenv_support.load(str(folder), 5, None, env_class="dict_env_core:DeskSimulator")
+    assert '(it takes task_id, scenario_id: [{"task_id": "...", "scenario_id": "..."}, ...])' in str(stopped.value)
+    assert "The folder's openenv.yaml lists 1 task ids" in str(stopped.value)
+    assert _replayed(tmp_path / "audits" / "dict", "local/dict", folder, found, pool, sent) == ["0.900000", "0.100000"]
