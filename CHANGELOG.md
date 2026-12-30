@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.24.0 — 2026-12-30
 
 - What a real run does differently is said first: an environment whose episodes cannot start, and a reference that earns less out of the environment's own rollout (T11), are in `real_runs` at the top of `results --json`, in a "Read first" line of `summary.md`, and the first candidates of `draft`. They were in a note, and in a row after all others.
 - `repro` replays T11: the script prints the reward out of `env.rollout()` and of a direct call.
