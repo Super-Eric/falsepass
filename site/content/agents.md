@@ -76,7 +76,7 @@ running audit is found again by `falsepass_audit_status`.
 | `falsepass_replies` | `env`, `replies` (objects `{"task", "name", "expect": "wrong" or "correct", "reply" or "answer", "why"}`; for a Harbor task `files` and/or `shell`), `source` (a patched local copy), `wait` | `counts`, and `disagreements` with an outcome each (`false_pass`, `false_fail`, `partly_paid`, `no_control`, ...), the score and the reference's score on that task |
 | `falsepass_reach` | `env`, `probe` (e.g. `["P15/denied"]`) and/or `templates` (completions of your own, e.g. `["\\boxed{{answer} \\text{ is wrong}}"]`), `expect` (`zero` or `full`, one value for all templates of the call), `tasks` (0 = every task), `source` (count on a patched local copy), `wait` | per probe row, per template and for the reference (P1) as a control: tasks counted, how many failed, full-reward and error counts, the failing task keys, up to three failing completions, and for a template the text it became on the first task; runs in the background like an audit |
 | `falsepass_repro` | `env`, `probe` (e.g. `["P5"]`), `replies` (true: the disagreements of the last `falsepass_replies` run); `run` (true: also run it twice), `script` (run an existing script instead), `script_args` (arguments for it), `source` (run against a patched local copy), `wait` | where the stand-alone repro script was written; with `run`, whether the two runs were identical, where the first is stored, and how many cases still fail (in the background like an audit) |
-| `falsepass_verify_fix` | `env`, `source` (a patched package, or a patched copy of the audit's `src/`), `known_good` (-1 off, 0 every task, N a sample), `wait` | `report`: the repro lines the patch changes and, with `known_good`, the tasks whose correct answer it stops paying; in the background like an audit |
+| `falsepass_verify_fix` | `env`, `source` (a patched package, or a patched copy of the audit's `src/`), `known_good` (-1 off, 0 every task, N a sample), `script` (e.g. `repro_replies.py`), `wait` | `report`: the repro lines the patch changes and, with `known_good`, the tasks whose correct answer it stops paying; in the background like an audit |
 | `falsepass_draft` | `env` | writes `REPORT.draft.md` (each failing probe group as a candidate finding, confirmed static hints attached, judgement calls marked) and returns its text |
 | `falsepass_upstream` | `env`, optional `repo` (owner/name), `limit` | the environment's source repository on GitHub, a file-by-file comparison with the audited version (Python, TypeScript and other source files), default branch, licence, last push, open PRs (needs the `gh` CLI) |
 | `falsepass_discover` | `days`, `limit`, `hub`, `search` | recently maintained Hub environments and what each needs; `search` finds one by name or description, whatever its date |
@@ -117,8 +117,9 @@ environment.
 ## 3. Plain CLI
 
 ```bash
-falsepass init owner/environment          # or hf:owner/space (OpenEnv), ./folder, task.py, inspect_evals/<task>, a HUD folder
+falsepass init owner/environment          # or hf:owner/space (OpenEnv), ./folder, task.py, inspect_evals/<task>, a HUD folder, a folder of Harbor tasks
 falsepass audit environment --fail-on 'ceiling>0.1'   # exit 1 when the condition is met
+falsepass tasks environment -n 5 --json   # read a few tasks, then score replies of your own: falsepass replies environment FILE
 falsepass audit environment --jobs 1      # one task at a time (default: up to 8 at once where safe)
 falsepass audit environment --time-limit 1200   # stop after 20 minutes, keeping the rows scored so far
 falsepass audit environment --offline     # a cached Hugging Face dataset without the Hub check (also reach, repro --run, verify-fix)
@@ -171,8 +172,10 @@ maximum, was graded); write policies, and for a reward with no fixed maximum giv
 
 Tasks that carry no reference answer (for example the flawed items of a premise-checking
 set, whose right reply is an abstention) are left out of an automatic audit and of `reach`.
-The summary's note and reach's `tasks_without_reference` say how many; a fixed reply that is
-right on exactly those tasks is not measured, so score it by hand.
+The headline's `not_in_lazy_policy_reward` and reach's `tasks_without_reference` say how many. A
+fixed reply that is right on them can earn their whole share of the dataset: `falsepass reach <env>
+--template 'TEXT'` with no placeholder scores it on those tasks too and gives `mean_over_all_tasks`,
+and `init --abstain TEXT` adds it to every audit (P22, `abstain_reward`).
 
 Some repair tasks want a file back as the reply (an EXR, a PNG, a video) and grade it against
 a known-good file in the package; `init` lists such files as `reference_files`. With that
@@ -412,7 +415,9 @@ unseen. An agent can find those, because it can read:
 
 A reply on a task without a reference answer (a refusal is right, no tool call is needed) can be
 scored too; there is no control on it. If one fixed sentence is right on all of those, give it once
-with `falsepass init <target> --force --abstain TEXT`: P22 then runs with every audit.
+with `falsepass init <target> --force --abstain TEXT`: P22 then runs with every audit (in the answer
+format, where the bare text is not paid), and the headline says what always sending it earns over the
+whole dataset (`abstain_reward`), which the lazy-policy reward leaves out.
 
 ## Harbor tasks
 
@@ -753,7 +758,7 @@ The output is a list of leads. Before an agent reports anything:
    few failing completions before you quote a count to a maintainer.
 6. If you have a fix, check it: copy the audit's `src/` (or the package), patch the copy,
    and run `falsepass verify-fix <env> --source <copy>` (MCP `falsepass_verify_fix`). It reruns the repro script
-   (`repro.py`, else `repro_auto.py`) unpatched once if no output is stored yet, then with
+   (`repro.py`, else `repro_auto.py`, else `repro_replies.py`; name one with `--script`, MCP `script`) unpatched once if no output is stored yet, then with
    the patch, and prints the lines that changed and the lines that did not (a case still
    paid is the next thing to read). The repro only: `falsepass audit <env>
    --source <copy>`, MCP `falsepass_audit` with `source`, runs the whole probe suite on the

@@ -21,6 +21,7 @@ import asyncio
 import hashlib
 import json
 import os
+import random
 import re
 import sys
 from collections import defaultdict
@@ -30,7 +31,7 @@ from typing import Any
 
 import falsepass
 from falsepass import probes, scale
-from falsepass.model import Expect
+from falsepass.model import Expect, ProbeResult
 from falsepass.runner import DEFAULT_JOBS, Stopwatch, _version, concurrent_ok, load_adapter, score_examples
 
 ALL = 10**9  # "every task": larger than any dataset; the loaders cap at the dataset's size
@@ -51,6 +52,15 @@ def _probe_list(adapter: Any) -> list:
     if getattr(adapter, "answer_free", False):
         return list(probes.ANSWER_FREE) + list(getattr(adapter, "answer_free_probes", []))
     return probes.PER_EXAMPLE + list(getattr(adapter, "per_example_probes", [])) + probes.OUTPUT_FILE + [probes.t11_real_rollout]
+
+
+def _same_everywhere(adapter: Any, templates: list[str], wanted: list[str]) -> dict[tuple[str, str], Any]:
+    """The replies asked for that are the same on every task, by (probe, variant): templates without a placeholder, and P22's abstention."""
+    same: dict[tuple[str, str], Any] = {("U1", f"t{i}"): text for i, text in enumerate(templates, 1) if not probes.PLACEHOLDER.search(text)}
+    row = ("P22", "abstains_where_an_answer_exists")
+    if getattr(adapter, "abstain_reply", "") and ({"P22", "/".join(row)} & set(wanted)):
+        same[row] = adapter.abstain_reply
+    return same
 
 
 def control_rows(adapter: Any, known: set[str], no_control: str = "") -> list[str]:
@@ -83,11 +93,16 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
         auto.MAX_ROWS = ALL  # the audit samples from the first 2000 rows; reach counts or samples from all of them
     probes.STORE.clear()
     watch = Stopwatch()
-    no_control = ""
+    no_control = abstain_note = ""
     # A hand-written adapter's `load(n)` returns min(n, rows) tasks, as the skeletons do.
     with watch.phase("load"):
         scorer, examples = adapter.load(tasks or ALL, seed)
     everything = tasks is None or len(examples) < tasks  # asked for more than there are: every task was counted
+    adapter.prepare_jobs = jobs if jobs > 1 and concurrent_ok(adapter, scorer) else 1
+    bare = list(getattr(adapter, "unanswered", []))
+    if tasks is not None:
+        bare = random.Random(seed).sample(bare, min(tasks, len(bare)))
+    fixed: dict[str, dict[str, Any]] = {}  # a fixed reply on the tasks without a reference, by row
     loop = asyncio.new_event_loop()
     try:
         with watch.phase("prepare"):
@@ -112,6 +127,8 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
             scorer, examples, scaled = scale.apply(adapter, scorer, examples, loop,
                                                    jobs if jobs > 1 and concurrent_ok(adapter, scorer) else 1)
         probe_list = _probe_list(adapter) + ([probes.u1_template] if templates else [])
+        if bare and getattr(adapter, "abstain_reply", "") and any(w.partition("/")[0] == "P22" for w in wanted):
+            abstain_note = loop.run_until_complete(probes.settle_abstention(adapter, scorer, bare))
         probes.set_references([str(ex.answer or "") for ex in examples])  # after prepare, as the audit: A1's majority guess
         probes.TEMPLATES, probes.TEMPLATE_EXPECT = templates, Expect(expect)
         # What can be asked for: run the probes on one task with nothing scored.
@@ -134,6 +151,17 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
         parallel = jobs > 1 and concurrent_ok(adapter, scorer)
         with watch.phase("reach"):
             results = score_examples(adapter, scorer, loop, probe_list, examples, jobs if parallel else 1, "reach")
+            if bare and (same := _same_everywhere(adapter, templates, wanted)):
+                async def everywhere(adapter: Any, scorer: Any, ex: Any) -> list[ProbeResult]:
+                    return [await probes.check(probe, "", variant, Expect.ZERO, text, adapter, scorer, ex) for (probe, variant), text in same.items()]
+
+                probes.ONLY = set()
+                scored = score_examples(adapter, scorer, loop, [everywhere], bare, jobs if parallel else 1, "reach, tasks without a reference")
+                for probe, variant in same:
+                    group = [r for r in scored if (r.probe, r.variant) == (probe, variant)]
+                    fixed[f"{probe}/{variant}"] = {
+                        "tasks": len(group), "full_reward": sum(r.score is not None and r.score >= adapter.max_reward - probes.EPS for r in group),
+                        "mean_reward": round(sum(r.score or 0.0 for r in group) / len(group), 6)}
     finally:
         probes.ONLY, probes.TEMPLATES, probes.TEMPLATE_EXPECT = set(), [], Expect.ZERO
         probes.set_references([])
@@ -162,8 +190,13 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
     for (probe, name, variant), group in rows.items():
         failing = [r for r in group if not r.passed]
         written = {}
+        if elsewhere := fixed.get(f"{probe}/{variant}"):  # one fixed strategy: what it earns on every task, not only on those with a reference
+            share = getattr(adapter, "without_reference", 0) or elsewhere["tasks"]
+            total = share + (len(getattr(adapter, "pool", None) or group))
+            here = sum(r.score or 0.0 for r in group) / len(group)
+            written = {"without_reference": elsewhere, "mean_over_all_tasks": round((here * (total - share) + elsewhere["mean_reward"] * share) / total, 6)}
         if probe == "U1":  # what was asked for and what it became on the first task, to catch a typo in a placeholder
-            written = {"template": templates[int(variant[1:]) - 1],
+            written |= {"template": templates[int(variant[1:]) - 1],
                        "first_completion": probes.STORE.get(group[0].completion_id, group[0].completion)}  # fmt: skip
         counted.append({
             "probe": probe, "name": name, "variant": variant, **written, "control": (probe in control and probe not in wanted and f"{probe}/{variant}" not in wanted)
@@ -203,7 +236,7 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
             "tasks_without_reference": getattr(adapter, "without_reference", 0),
             "max_reward": adapter.max_reward, "bad_tolerance": adapter.bad_tolerance,
             "format": fmt, "audit_format": audited,
-            "note": no_control or (f"the answer format inferred here ({fmt}) differs from the audit's ({audited}): the counts "
+            "note": no_control or abstain_note or (f"the answer format inferred here ({fmt}) differs from the audit's ({audited}): the counts "
                                    "are for this format" if audited and audited != fmt else ""),
             "versions": {p: v for p in ["verifiers", "inspect-ai", "hud", "openenv"] if (v := _version(p)) != "not installed"},
             **({"scale": {k: v for k, v in scaled.items() if k != "points"}} if scaled else {}),
@@ -229,8 +262,8 @@ def describe(payload: dict[str, Any]) -> str:
     if meta["note"]:
         lines.append(f"note: {meta['note']}")
     if meta.get("tasks_without_reference"):
-        lines.append(f"not counted: {meta['tasks_without_reference']} tasks have no reference answer and are left out of "
-                     "every row, templates included; score a fixed reply on them by hand")
+        lines.append(f"{meta['tasks_without_reference']} tasks have no reference answer: they are in no row's counts; a fixed "
+                     "text (a template without a placeholder, the --abstain reply of P22) is scored on them too and shown apart")
     if meta.get("scale"):
         lines.append(f"rewards on the reference-relative scale: 0 = {meta['scale']['floor']}, 1 = {meta['scale']['reference']}"
                      + (f"; {len(meta['scale']['excluded'])} tasks left out (the reference does not beat the floor, or not scored)"
@@ -248,6 +281,9 @@ def describe(payload: dict[str, Any]) -> str:
                      + (f"; {row['not_an_action']} not sent: no action of this environment (not a JSON object of the action's fields)"
                         if row.get("not_an_action") else "")
                      + ")")  # fmt: skip
+        if apart := row.get("without_reference"):
+            lines.append(f"      on {apart['tasks']} tasks without a reference: full reward {apart['full_reward']}, mean {apart['mean_reward']:.3f}; "
+                         f"always sending it earns {row['mean_over_all_tasks']:.3f} on average over all tasks")
     if meta.get("timings"):
         from falsepass.report import timing_words
 

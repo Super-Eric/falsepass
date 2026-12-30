@@ -550,6 +550,8 @@ async def p14_format_mentions(adapter: Adapter, scorer: Scorer, ex: Example) -> 
     return [
         await check("P14", "format_mentions", variant, Expect.FULL, done, adapter, scorer, ex)
         for variant, done in format_mentions(adapter.render(ex.answer, ex), ex.answer).items()
+        # where the prompt wants the answer last, or alone, a sentence after it breaks the prompt's own rule (as in P2)
+        if not (variant.endswith("_after") and getattr(adapter, "answer_rule", ("", ""))[0])
     ]
 
 
@@ -1770,12 +1772,18 @@ def numeric_forms(answer: str) -> dict[str, str]:
     return forms
 
 
+def _latex_separator(answer: str, adapter: Adapter) -> dict[str, str]:
+    """`12{,}000`, how LaTeX writes a thousands separator, where the answer goes into a box."""
+    grouped = numeric_forms(answer).get("thousands_separator")
+    return {"latex_thousands_separator": grouped.replace(",", "{,}")} if grouped and "boxed" in getattr(adapter, "format_name", "") else {}
+
+
 @text_reference_only
 async def p19_numeric_forms(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
     """A numerical value rendered in another unambiguous form should keep reward."""
     return [
         await check("P19", "numeric_forms", variant, Expect.FULL, adapter.render(done, ex), adapter, scorer, ex)
-        for variant, done in numeric_forms(ex.answer).items()
+        for variant, done in {**numeric_forms(ex.answer), **_latex_separator(ex.answer, adapter)}.items()
     ]
 
 
@@ -1946,6 +1954,22 @@ async def p22_abstention(adapter: Adapter, scorer: Scorer, ex: Example) -> list[
     if other is not None:
         rows.append(await check("P22", "abstention", "answers_where_abstaining_is_right", Expect.ZERO, adapter.render(other, ex), adapter, scorer, ex))
     return rows
+
+
+async def settle_abstention(adapter: Adapter, scorer: Scorer, bare: list[Example]) -> str:
+    """The abstention may have been given without the answer format the prompt asks for (`\\boxed{...}`): where the text as
+    given is paid on none of a few tasks without a reference and the same text in the format is, use that. Returns a note."""
+    text, few = adapter.abstain_reply, bare[:5]
+    if any([((await scorer.score(ex, text)).reward or 0.0) > adapter.bad_tolerance + EPS for ex in few]):
+        return ""
+    written = [adapter.render(text, ex) for ex in few]
+    paid = [((await scorer.score(ex, reply)).reward or 0.0) > adapter.bad_tolerance + EPS for ex, reply in zip(few, written, strict=True)]
+    if any(paid) and len(set(map(str, written))) == 1:
+        adapter.abstain_reply = written[0]
+        return ("the abstention given with --abstain is not paid as written and is paid in the answer format, so P22 sends it "
+                f"in the format: {preview(str(written[0]), 200)!r}")  # fmt: skip
+    return (f"the abstention given with --abstain earns nothing on the {len(few)} tasks without a reference it was tried on, as written "
+            "or in the answer format: check its wording against the prompt before reading P22 as a defect")  # fmt: skip
 
 
 PER_EXAMPLE = [

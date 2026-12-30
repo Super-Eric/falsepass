@@ -263,4 +263,30 @@ def test_a_declared_abstention_is_checked_on_the_tasks_without_a_reference(tmp_p
     assert found == {"abstains_where_an_answer_exists": [(0.0, True)] * 10, "abstains_where_right": [(0.0, False)] * 6,
                      "answers_where_abstaining_is_right": [(1.0, False)] * 6}  # fmt: skip
     found, summary = run("")
-    assert not found and "--abstain TEXT" in summary
+    assert not found and "--abstain TEXT" in summary and "6 of 24 tasks have no reference and were not measured" in summary
+
+
+def test_an_abstention_is_sent_in_the_answer_format_and_counted_over_all_tasks(tmp_path: Path):
+    """Given without the box the prompt asks for, it is not a defect of the grader; and always sending it earns its share."""
+    from falsepass import reach, replies, report, runner
+
+    (tmp_path / "r.py").write_text('''import re
+def boxed_reward(completions, answer, **kwargs):
+    slots = [re.findall(r"\\\\boxed\\{([^{}]*)\\}", c) for c in completions]
+    return [float(bool(s) and s[-1] == (a or "UNKNOWN")) for s, a in zip(slots, answer)]
+''')
+    rows = [{"prompt": f"What is {i} + 1? Answer in \\\\boxed{{}}.", "answer": str(i + 1) if i % 4 else ""} for i in range(24)]
+    (tmp_path / "d.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    (tmp_path / "env.toml").write_text(f'[env]\nid = "r"\nframework = "reward"\ntask = "{tmp_path}/r.py"\ndataset = "{tmp_path}/d.jsonl"\n'
+                                       'functions = ["boxed_reward"]\nweights = [1.0]\nabstain = "UNKNOWN"\n')  # fmt: skip
+    payload = runner.run(tmp_path, n=10, hash_seed=False)
+    assert all(r["passed"] for r in payload["results"] if r["probe"] == "P22")
+    assert "is paid in the answer format" in payload["meta"]["abstention"]["note"]
+    head = report.digest(payload)["headline"]
+    assert (head["abstain_reward"], head["abstain_tasks"], head["lazy_policy_reward"]) == (0.25, [6, 24], 0.0)
+    assert "earns 0.25 on average over all 24 tasks" in (tmp_path / "summary.md").read_text()
+    fixed, filled = reach.run(tmp_path, [], templates=["\\\\boxed{UNKNOWN}", "{answer}"])["rows"][1:]
+    assert fixed["mean_reward"] == 0 and fixed["without_reference"] == {"tasks": 6, "full_reward": 6, "mean_reward": 1.0}
+    assert fixed["mean_over_all_tasks"] == 0.25 and "without_reference" not in filled
+    shown = replies.show(tmp_path, 4)["tasks"]
+    assert [bool(t["reference"]) for t in shown] == [True, True, True, False]

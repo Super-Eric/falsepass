@@ -152,3 +152,12 @@ def test_arguments_after_a_double_dash_go_to_the_script(tmp_path, monkeypatch, c
     with pytest.raises(SystemExit):
         cli.main(["repro", "x", "--", "--tasks", "50"])
     assert "--run --script" in capsys.readouterr().err
+
+
+def test_the_default_script_falls_back_to_the_callers_replies(tmp_path: Path):
+    from falsepass import verify
+
+    (tmp_path / "repro_replies.py").write_text("")
+    assert verify.default_script(tmp_path) == "repro_replies.py"
+    (tmp_path / "repro_auto.py").write_text("")
+    assert verify.default_script(tmp_path) == "repro_auto.py"

@@ -101,6 +101,14 @@ def test_p19_numeric_forms_only_produces_value_identical_spelling(reference, exp
     assert probes.numeric_forms(reference) == expected
 
 
+def test_p19_writes_the_latex_separator_in_a_box_only():
+    from types import SimpleNamespace
+
+    boxed, tagged = SimpleNamespace(format_name="reasoning+boxed"), SimpleNamespace(format_name="<answer>")
+    assert probes._latex_separator("12000", boxed) == {"latex_thousands_separator": "12{,}000"}
+    assert not probes._latex_separator("12000", tagged) and not probes._latex_separator("2024", boxed)
+
+
 def test_p19_long_integer_grouping_does_not_hit_python_digit_limit():
     # Under Python >=3.11, int-to-str conversion of 4301 digits raises by
     # default. P19 must not crash or change its numeric reference.
@@ -631,7 +639,7 @@ def test_json_only_drops_the_trailing_period_form_as_it_drops_the_sentence_after
     assert "trailing_period_inside_slot" not in adapter.equivalent_forms(document)  # `{...}.` is not JSON only
     assert "trailing_period_inside_slot" in adapter.equivalent_forms(Example("w", "Answer with only the word.", "Paris"))
     adapter.answer_rule = ("", "")
-    assert "trailing_period_inside_slot" in adapter.equivalent_forms(document)  # no rule stated: a strictness row, as before
+    assert "trailing_period_inside_slot" not in adapter.equivalent_forms(document)  # nor is it JSON where no rule is stated
 
 
 def test_the_wrong_value_has_the_shape_of_the_right_one_where_a_set_mixes_kinds_of_task():

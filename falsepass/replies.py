@@ -51,7 +51,8 @@ OUTCOMES = {
     "partly_paid": "said to be wrong, and paid something",
     "same_as_reference": "said to be wrong, but identical to the reference reply",
     "no_control": "said to be correct and not paid in full, but neither is the reference on this task",
-    "error": "the reward code gave no score",
+    "error": "the reward code gave no score (it raised, or a container's tests wrote none): nothing was paid, and nothing was judged",
+    "not_run": "this task cannot be run here (see errors)",
     "agrees": "the grader agrees with the caller",
 }
 
@@ -171,7 +172,7 @@ def show(audit_dir: Path, tasks: int = 5, keys: list[str] | None = None, seed: i
     """What a caller needs to write replies: per task the prompt, the reference, the reference as a
     reply that the audit's format gives, what it earns, and the task's own row."""
     adapter, scorer, examples = _load(audit_dir, seed, keys or [], tasks)
-    chosen = _pick(examples, keys) if keys else examples[:tasks]
+    chosen = _pick(examples, keys) if keys else _some(examples, tasks)
     loop = asyncio.new_event_loop()
     try:
         note = _prepare(audit_dir, adapter, scorer, examples, loop, chosen, seed)
@@ -197,6 +198,15 @@ def show(audit_dir: Path, tasks: int = 5, keys: list[str] | None = None, seed: i
         "tasks": shown,
     }  # fmt: skip
     return _store(payload, (out or audit_dir / FOLDER), "tasks.json")
+
+
+def _some(examples: list[Example], n: int) -> list[Example]:
+    """`n` tasks, those without a reference answer in their share of the dataset (at least one, when two are asked for)."""
+    answered = [ex for ex in examples if ex.answer.strip()]
+    bare = [ex for ex in examples if not ex.answer.strip()]
+    few = min(len(bare), max(1, round(n * len(bare) / len(examples)))) if bare and answered and n > 1 else 0
+    few = min(few, n - 1) if answered else n
+    return (answered[: n - few] + bare[:few]) if few else examples[:n]
 
 
 def _format(adapter: Any) -> str:

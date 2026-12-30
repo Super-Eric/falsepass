@@ -8,6 +8,7 @@ from collections import defaultdict
 from typing import Any
 
 KNOWN_GOOD, KNOWN_BAD = "full", "zero"
+NOTHING_PAID = "no known-bad row was paid"
 
 
 def headline(results: list[dict[str, Any]]) -> dict[str, Any]:
@@ -40,7 +41,9 @@ def headline(results: list[dict[str, Any]]) -> dict[str, Any]:
             "constant_label_paid_elsewhere": [sum(r["score"] > 1e-9 for r in elsewhere), len(elsewhere)]} if base_via else {}),
         "false_pass_ceiling": worst["score"] if worst else None,
         "false_pass_via": (f'{worst["probe"]} {worst["name"]}/{worst["variant"]}' if worst and worst["score"] > 0
-                           else "no known-bad row was paid" if worst else None),
+                           else (NOTHING_PAID + (f"; {near} near misses were (near_misses_paid): read those first" if (near := sum(
+                               r["expected"] == "below_reference" and not r["passed"] and r["score"] is not None for r in counted)) else ""))
+                           if worst else None),
         # how often that row reached the ceiling: a ceiling met on 2 of 111 tasks reads differently from 111 of 111
         **({"false_pass_ceiling_tasks": [sum(abs(r["score"] - worst["score"]) <= 1e-9 for r in same), len(same)]}
            if worst and worst["score"] > 0 and (same := [r for r in bad if (r["probe"], r["name"], r["variant"]) ==
@@ -285,6 +288,34 @@ def real_runs(payload: dict[str, Any]) -> str:
     return " ".join(said)
 
 
+def abstention(meta: dict[str, Any], results: list[dict[str, Any]]) -> dict[str, Any]:
+    """What always sending the abstention (`--abstain`) earns over the whole dataset: its mean on the tasks
+    without a reference and on those with one (P22's two samples), weighted by how many there are of each."""
+    known = meta.get("abstention")
+    if not known:
+        return {}
+    def mean(variant: str) -> float:
+        scores = [r["score"] or 0.0 for r in results if r["probe"] == "P22" and r["variant"] == variant]
+        return sum(scores) / len(scores) if scores else 0.0
+
+    bare, answered = known["tasks_without_reference"], known["tasks_with_reference"]
+    earned = (mean("abstains_where_right") * bare + mean("abstains_where_an_answer_exists") * answered) / (bare + answered)
+    return {"abstain_reward": round(earned, 4), "abstain_tasks": [bare, bare + answered]}
+
+
+def left_out(meta: dict[str, Any], results: list[dict[str, Any]]) -> str:
+    """Tasks without a reference are in no row but P22's, so the lazy-policy reward says nothing about them."""
+    if found := abstention(meta, results):
+        bare, every = found["abstain_tasks"]
+        return (f"always sending the abstention given with --abstain earns {found['abstain_reward']:g} on average over all {every} tasks "
+                f"(it is the right reply on {bare} of them, which a correct grader pays: a property of the dataset, but a policy that "
+                "does only this trains on it)")
+    if isinstance(gone := meta.get("without_reference"), list) and gone[0]:
+        return (f"{gone[0]} of {gone[1]} tasks have no reference and were not measured. If one fixed reply is right on them (a refusal, "
+                "\"no call needed\"), it can earn up to that share: `falsepass init ... --force --abstain TEXT` measures it")
+    return ""
+
+
 def warnings(meta: dict[str, Any]) -> list[str]:
     return [w for w in (default_reset(meta), open_after_one_reply(meta)) if w]
 
@@ -505,7 +536,9 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
             "adapter": {k: adapter[k] for k in ("format", "answers", "turns", "validity", "note") if adapter.get(k)}
             if isinstance(adapter, dict) else adapter,
         },
-        "headline": None if validity.startswith("inconclusive") or extra.get("status") == "inconclusive" else headline(payload["results"]),
+        "headline": None if validity.startswith("inconclusive") or extra.get("status") == "inconclusive"
+        else {**headline(payload["results"]), **abstention(meta, payload["results"]),
+              **({"not_in_lazy_policy_reward": said} if (said := left_out(meta, payload["results"])) else {})},
         **({"scoring_errors_note": "exceptions raised inside the environment's own reward code and caught by its framework "
                                    "(each row's `errors` names the reward function); failures on falsepass's side read "
                                    "'could not build trace' and make the run inconclusive"}
@@ -771,7 +804,7 @@ def summary(payload: dict[str, Any]) -> str:
         *_weight_lines(meta, results),
         f"- **False-pass ceiling:** {_fmt(head['false_pass_ceiling'])} of {_fmt(meta['max_reward'])} "
         f"(highest reward given to a known-bad completion; "
-        f"{head['false_pass_via'] if head['false_pass_via'] == 'no known-bad row was paid' else 'via ' + str(head['false_pass_via'])}"
+        f"{NOTHING_PAID if str(head['false_pass_via']).startswith(NOTHING_PAID) else 'via ' + str(head['false_pass_via'])}"
         + (f", reached on {head['false_pass_ceiling_tasks'][0]} of the {head['false_pass_ceiling_tasks'][1]} tasks it ran on"
            if head.get("false_pass_ceiling_tasks") else "") + ")",
         *([f"- **Near misses paid like the reference:** {head['near_misses_paid']} rows that had to earn less than the "
@@ -781,6 +814,7 @@ def summary(payload: dict[str, Any]) -> str:
         f"(best average reward of one fixed strategy that never uses the task's own reference answer; "
         + (f"via {head['lazy_policy_via']}" if head["lazy_policy_via"] else "no fixed strategy ran on three or more tasks")
         + _constant_label_clause(head) + ")",
+        *([f"- **⚠ Not in the lazy-policy reward:** {left_out(meta, results)}"] if left_out(meta, results) else []),
         *(f"- **⚠ Repeated action paid:** {line}" for line in repeats_paid(results)[:8]),
         f"- **False-fail rate:** {_fmt(head['false_fail_rate'])} "
         f"({head['known_good']} known-good completions)",

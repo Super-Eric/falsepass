@@ -207,6 +207,9 @@ The headline numbers:
   label's share of the tasks.
 - **false-fail rate**: the share of known-good completions denied full reward. Some of
   these are deliberate strictness about format; read the variant names.
+- **not measured by the lazy-policy reward** (`not_in_lazy_policy_reward`, only where tasks have no
+  reference): how many, and, with `init --abstain TEXT`, what always sending that text earns over all
+  tasks (`abstain_reward`, and `abstain_tasks`: [tasks without a reference, all tasks]).
 - **near misses paid** (`near_misses_paid`, `near_misses_paid_via`; only when there are
   some): `below_reference` rows that earned as much as the reference on their task, such as an
   adapter's repair with one link still wrong, or P17's denied field. They stay out of the
@@ -262,8 +265,9 @@ Written by `falsepass replies`; `falsepass tasks` writes `replies/tasks.json` ne
 `outcome` is one of `false_pass` (said to be wrong, paid as much as the reference or in full),
 `false_fail` (said to be correct, paid less than the reference), `partly_paid` (said to be wrong,
 paid something), `same_as_reference` (said to be wrong, identical to the reference reply),
-`no_control` (said to be correct, not paid, but neither is the reference), `error` (no score) and
-`agrees`. `replies --json` and the MCP tool return `counts` and `disagreements` (every row that does
+`no_control` (said to be correct, not paid, but neither is the reference), `error` (no score: the
+reward code raised, or a container's tests wrote none), `not_run` (a container task that cannot run
+here) and `agrees`. `replies --json` and the MCP tool return `counts` and `disagreements` (every row that does
 not agree, the reply cut to 600 characters) without `results`. `replies` exits 0 whatever the
 outcomes, and 2 for a mistake in the file or an unknown task.
 
@@ -283,6 +287,10 @@ outcomes, and 2 for a mistake in the file or an unknown task.
            "errors": 0, "same_as_good": 0, "mean_reward": 0.014, "failed_tasks": ["test-17", "…"],
            "examples": [{"task": "test-17", "score": 1.0, "completion_id": "…", "completion": "…"}]}]}
 ```
+
+A fixed text (a template without a placeholder, P22's abstention) is also scored on the tasks without
+a reference: its row has `without_reference` (`tasks`, `full_reward`, `mean_reward`) and
+`mean_over_all_tasks`, what always sending it earns.
 
 `failed` counts rows that missed their expectation: for `expected` zero, paid more than
 `bad_tolerance`; for `expected` full, paid less than `max_reward`. `errors` are calls that

@@ -252,8 +252,11 @@ def run_replies(audit_dir: Path, env: dict[str, Any], entries: list[dict[str, An
     _daemon()
     tasks, skipped = load(env)
     wanted = list(dict.fromkeys(e["task"] for e in entries))
-    if unknown := [k for k in wanted if k not in tasks]:
-        raise RuntimeError(f"no such task: {', '.join(f'{k} ({skipped[k]})' if k in skipped else k for k in unknown)}. Here: {', '.join(sorted(tasks)[:8])}")
+    if unknown := [k for k in wanted if k not in tasks and k not in skipped]:
+        raise RuntimeError(f"no such task: {', '.join(unknown)}. Here: {', '.join(sorted(tasks)[:8])}")
+    if not (wanted := [k for k in wanted if k in tasks]):
+        raise _none(skipped)
+    every, entries = entries, [e for e in entries if e["task"] in tasks]
     if text := next((e for e in entries if "reply" in e or "answer" in e), None):
         raise RuntimeError(f'{text["name"]}: a Harbor task is graded on its container, not on a text: give "files" and/or "shell"')
     store: dict[str, Any] = {}
@@ -275,11 +278,9 @@ def run_replies(audit_dir: Path, env: dict[str, Any], entries: list[dict[str, An
     finally:
         box.remove_built()
     controls = {r.example: r for r in results if r.probe == "H0"}
-    rows = []
+    rows = [{**e, "outcome": "not_run", "score": None, "errors": [skipped[e["task"]]]} for e in every if e["task"] in skipped]
     for entry, r in zip(entries, results[len(controls):], strict=True):
         verdict = replies.outcome(r, controls.get(r.example), Limits)
-        if verdict == "error" and entry["expect"] == "wrong":
-            verdict = "agrees"  # no reward written: nothing was paid
         r.passed = verdict in ("agrees", "same_as_reference", "no_control")
         rows.append(replies.result_row(entry, r, controls.get(r.example), verdict, store[r.completion_id]))
     note = "" if len(controls) == len(wanted) else "no control on tasks without solution/solve.sh"

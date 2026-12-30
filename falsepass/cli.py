@@ -1369,7 +1369,7 @@ def main(argv: list[str] | None = None) -> int:
     fix.add_argument("--source", type=Path, required=True,
                      help="the patched environment: a package folder with pyproject.toml, or a folder of its modules "
                           "(e.g. a patched copy of the audit's src/), which is laid over the release via PYTHONPATH")
-    fix.add_argument("--script", help="repro script in the audit folder (default: repro.py, else repro_auto.py)")
+    fix.add_argument("--script", help="repro script in the audit folder (default: repro.py, else repro_auto.py, else repro_replies.py)")
     fix.add_argument("--print-command", action="store_true", help="show the uv command and exit")
     fix.add_argument("--known-good", nargs="?", const="all", metavar="TASKS",
                      help="also score every correct-answer row (P1, P2, P14) with and without the patch on every task "

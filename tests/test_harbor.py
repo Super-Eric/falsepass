@@ -110,3 +110,16 @@ def test_a_separate_verifier_sees_the_artifacts_and_nothing_else(tmp_path: Path)
         assert harbor_box.submit(task, {"files": {"secret.txt": "x"}})[0] == 0.0
     finally:
         harbor_box.remove_built()
+
+
+@pytest.mark.skipif(not _docker(), reason="needs a Docker daemon")
+def test_no_reward_is_not_agreement_and_one_unsupported_task_stops_nothing(tmp_path: Path):
+    copy(tmp_path / "set", "steps", toml='[[steps]]\nname = "a"')
+    crashing = copy(tmp_path / "set", "crashing", **{"tests/test.sh": "#!/bin/sh\necho went wrong\nexit 1\n"})
+    entries = [{"task": name, "name": "x", "expect": "wrong", "shell": "true"} for name in ("steps", "crashing")]
+    env = {"id": "set", "source": str(crashing.parent)}
+    rows = {r["task"]: r for r in harbor.run_replies(tmp_path, env, entries, 2)["rows"]}
+    assert rows["steps"]["outcome"] == "not_run" and "several steps" in rows["steps"]["errors"][0]
+    assert rows["crashing"]["outcome"] == "error" and "went wrong" in rows["crashing"]["errors"][0]
+    with pytest.raises(RuntimeError, match="no such task: typo"):
+        harbor.run_replies(tmp_path, env, [*entries, {"task": "typo", "name": "x", "expect": "wrong", "shell": "true"}], 2)

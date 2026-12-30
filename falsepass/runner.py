@@ -409,8 +409,10 @@ def run(
     watch.hub_checked = "datasets" in sys.modules and os.environ.get("HF_HUB_OFFLINE", "0").lower() not in ("1", "true", "yes", "on")
     loop = asyncio.new_event_loop()
     results: list[ProbeResult] = []
+    abstention: dict[str, Any] = {}
 
     parallel = jobs > 1 and concurrent_ok(adapter, scorer)
+    adapter.prepare_jobs = jobs if parallel else 1
 
     PARTIAL.update(path=out / "partial-results.jsonl", rows=0, whole=0, phase="load")
     PARTIAL["path"].write_text("")
@@ -435,9 +437,13 @@ def run(
             run_probes(probes.ANSWER_FREE + list(getattr(adapter, "answer_free_probes", [])), examples, together=True)
             run_probes(probes.ANSWER_FREE_FEW, examples[:few], "slower probes", together=True)
         else:
+            bare = getattr(adapter, "unanswered", []) if getattr(adapter, "abstain_reply", "") else []
+            if bare:
+                unanswered, bare = len(bare), random.Random(seed).sample(bare, min(n, len(bare)))
+                abstention = {"tasks_without_reference": unanswered, "tasks_with_reference": len(getattr(adapter, "pool", None) or examples),
+                              "note": to_end(loop, probes.settle_abstention(adapter, scorer, bare)), "reply": str(adapter.abstain_reply)}  # fmt: skip
             run_probes(probes.PER_EXAMPLE + list(adapter.per_example_probes), examples, together=True)
-            if getattr(adapter, "abstain_reply", "") and (bare := getattr(adapter, "unanswered", [])):
-                bare = random.Random(seed).sample(bare, min(n, len(bare)))
+            if bare:
                 if hasattr(adapter, "keep_rows"):
                     adapter.keep_rows(bare)
                 run_probes([probes.p22_abstention], bare, "abstention", together=True)
@@ -551,6 +557,9 @@ def run(
             # a local source folder under git (a cloned Space): the commit that was audited
             **({"commit": commit} if (commit := source_commit(os.environ.get("FALSEPASS_AUDIT_SOURCE") or settings.get("source"))) else {}),
             "loader": getattr(adapter, "loader", None),
+            **({"without_reference": [gone, gone + len(getattr(adapter, "pool", None) or examples)]}
+               if (gone := getattr(adapter, "without_reference", 0)) else {}),
+            **({"abstention": abstention} if abstention else {}),
             **({"scored_rows": digests} if digests else {}),
             **({"scale": scaled} if scaled else {}),
             **({"hash_seed_check": hash_seed_note} if hash_seed_note else {}),

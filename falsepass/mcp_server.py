@@ -730,8 +730,10 @@ def build():
                                                          "(laid over the release); relative to workdir")],
                              known_good: Annotated[int, _arg("-1: off; 0: also score every correct-answer row with and without "
                                                              "the patch; N: on a sample of N tasks")] = -1,
+                             script: Annotated[str, _arg("the repro to rerun, e.g. repro_replies.py for the replies of "
+                                                         "falsepass_replies (default: repro.py, else repro_auto.py, else repro_replies.py)")] = "",
                              wait: Wait = 45, workdir: Workdir = ".", offline: Offline = False) -> Any:  # fmt: skip
-        """Check a patch: rerun the stored repro (repro.py, else repro_auto.py) with the
+        """Check a patch: rerun a repro (`script`; default the stored one) with the
         environment taken from `source` and list the lines that change (no stored output:
         the unpatched script runs first and is stored as the baseline). `source` is a
         patched package folder, or a patched copy of the audit's src/ without pyproject.toml,
@@ -742,7 +744,7 @@ def build():
         path = Path(source).expanduser()
         path = path if path.is_absolute() else Path(workdir).expanduser() / path
         args = ["--source", str(path.resolve())] + (["--known-good", str(known_good) if known_good > 0 else "all"] if known_good >= 0 else [])
-        args += ["--offline"] * offline
+        args += (["--script", script] if script else []) + ["--offline"] * offline
         started = _start_audit(env, args, workdir, command="verify-fix")
         if started.get("status") == "error":
             raise RuntimeError(f"{started['error']}. {started['next']}")

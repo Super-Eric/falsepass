@@ -23,6 +23,7 @@ import itertools
 import json
 import random
 import re
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -1206,7 +1207,18 @@ class AutoAdapter(Adapter):
         """When the reference earns clearly different amounts on different tasks (a clamp at
         0.99 on one, the first of two steps on another), judge correct-answer variants against
         what the reference earns on their own task rather than the average."""
-        earned = {ex.key: (await scorer.score(ex, self.format(ex.answer))).reward for ex in examples}
+        gate, done = asyncio.Semaphore(max(1, getattr(self, "prepare_jobs", 1))), 0
+
+        async def reference(ex: Example) -> float | None:
+            nonlocal done
+            async with gate:
+                reward = (await scorer.score(ex, self.format(ex.answer))).reward
+            done += 1
+            if len(examples) > 200 and (done % (len(examples) // 20) == 0 or done == len(examples)):
+                print(f"falsepass: prepare: the reference scored on {done} of {len(examples)} tasks", file=sys.stderr, flush=True)
+            return reward
+
+        earned = dict(zip([ex.key for ex in examples], await asyncio.gather(*map(reference, examples)), strict=True))
         values = [v for v in earned.values() if v is not None and v > 0]
         if len(values) < 2 or max(values) - min(values) <= 0.05 * max(values):
             return ""
@@ -1325,7 +1337,7 @@ class AutoAdapter(Adapter):
             del forms["sentence_after"]
         if position == "last":
             forms["sentence_before"] = f"Here is my final answer.\n{correct}"
-        if position == "alone" and _json_document(a):  # "JSON only": `{...}.` is not that document any more
+        if _json_document(a):  # `{...}.` is not that document any more
             del forms["trailing_period_inside_slot"]
         if a.isalpha() and a.swapcase() != a:
             forms["answer_case_swapped"] = self.format(a.swapcase())

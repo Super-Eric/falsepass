@@ -111,8 +111,8 @@ def patched(command: list[str], env: dict, source: Path) -> list[str]:
 
 
 def default_script(audit_dir: Path) -> str:
-    """`repro.py` (hand-written) if there is one, else what `falsepass repro` writes."""
-    return "repro.py" if (audit_dir / "repro.py").is_file() or not (audit_dir / "repro_auto.py").is_file() else "repro_auto.py"
+    """`repro.py` (hand-written) if there is one, else what `falsepass repro` or `falsepass repro --replies` wrote."""
+    return next((name for name in ("repro.py", "repro_auto.py", "repro_replies.py") if (audit_dir / name).is_file()), "repro.py")
 
 
 def overlay(source: Path | None) -> bool:

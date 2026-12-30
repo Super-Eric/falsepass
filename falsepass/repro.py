@@ -963,7 +963,7 @@ def generate(audit_dir: Path, probes: list[str] | None = None, per_group: int = 
         )
     completions = json.loads((stored / "completions.json").read_text())
     points = (payload["meta"].get("scale") or {}).get("points") or {}  # reference-relative rewards: floor and reference per task
-    cases = select(payload["results"], completions, probes, per_group, points)
+    cases = select(payload["results"], completions, probes, 10**6 if replies else per_group, points)  # the caller's replies: all of them
     if not cases:
         raise RuntimeError(why_none(payload["results"], completions, probes))
     env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
