@@ -6,6 +6,7 @@ import re
 from collections import defaultdict
 
 from falsepass.model import Example, Expect, ProbeResult
+from falsepass.tool_calls import schema_conflicts
 
 
 def normalise(text: str) -> str:
@@ -28,6 +29,14 @@ def check_dataset(examples: list[Example]) -> list[ProbeResult]:
             findings.append(_finding("empty_prompt", [ex.key], "prompt is empty"))
         if not ex.answer.strip():
             findings.append(_finding("empty_answer", [ex.key], "reference answer is empty"))
+
+    conflicts: dict[str, list[tuple[str, str]]] = defaultdict(list)  # one finding per kind: a data set can have hundreds
+    for ex in examples:
+        for kind, what in dict(reversed(schema_conflicts(ex.answer, ex.raw))).items():  # the first of each kind
+            conflicts[kind].append((ex.key, what))
+    for kind, found in conflicts.items():
+        findings.append(_finding(kind, [k for k, _ in found],
+                                 f"{len(found)} tasks whose reference contradicts the row's own tool schema; the first: {found[0][1]}"))  # fmt: skip
 
     exact: dict[str, list[Example]] = defaultdict(list)
     near: dict[str, list[Example]] = defaultdict(list)

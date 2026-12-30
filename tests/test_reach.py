@@ -44,6 +44,26 @@ def test_reach_counts_what_a_full_run_finds_and_nothing_else(tmp_path: Path):
     assert probes.ONLY == set()  # the filter is reset for whatever runs next
 
 
+def test_reach_finds_a_row_that_the_first_tasks_do_not_have(tmp_path: Path):
+    folder = audit(tmp_path, "toy", safe=True)
+    with (folder / "adapter.py").open("a") as adapter:
+        adapter.write('''
+
+async def late(adapter, scorer, ex):
+    from falsepass.model import Expect
+    from falsepass.probes import targeted
+
+    return await targeted("X1", "late", {"late_row": (Expect.ZERO, f"not {ex.answer}")}, adapter, scorer, ex) if ex.key == LATE else []
+
+
+FIRST = [e.key for e in ADAPTER.load(6, 0)[1]]
+LATE = FIRST[-1]
+ADAPTER.per_example_probes = [late]
+''')
+    rows = {f"{r['probe']}/{r['variant']}": r for r in reach.run(folder, ["X1/late_row"], tasks=6, jobs=1, out=tmp_path / "x")["rows"]}
+    assert rows["X1/late_row"]["tasks"] == 1 and rows["X1/late_row"]["failed"] == 1
+
+
 def test_reach_says_what_can_be_asked_for(tmp_path: Path):
     folder = audit(tmp_path, "toy", safe=True)
     with pytest.raises(RuntimeError, match=r"P99.*this environment has: .*P15/"):

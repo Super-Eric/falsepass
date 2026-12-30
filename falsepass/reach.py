@@ -10,7 +10,7 @@ scores only what it was asked for, plus the reference (P1) as a control, and wri
 `{answer_in_format}` and `{wrong_in_format}` by the same written in the answer format the audit
 uses (`\\boxed{42}`, `#### 42`, ...). Every other brace stays as written.
 
-Per-example probes only (P1-P9, P13-P20, A1, X1, T9, T11; in tool mode T5, T6 and the adapter's own
+Per-example probes only (P1-P9, P13-P21, A1, X1, T9, T11; in tool mode T5, T6 and the adapter's own
 policy probes): the slower probes that repeat or replay an episode (P10, P11, T4, T7, T8) are
 not counted this way.
 """
@@ -34,6 +34,7 @@ from falsepass.model import Expect
 from falsepass.runner import DEFAULT_JOBS, Stopwatch, _version, concurrent_ok, load_adapter, score_examples
 
 ALL = 10**9  # "every task": larger than any dataset; the loaders cap at the dataset's size
+CATALOG_TASKS = 500  # tasks looked through for a row name the first task does not have (nothing is scored)
 EXAMPLES_KEPT = 3  # full completions kept per variant, for reading and for a repro
 
 
@@ -117,6 +118,9 @@ def run(audit_dir: Path, wanted: list[str], tasks: int | None = None, seed: int 
         probes.ONLY = {"(none)"}
         with watch.phase("catalog"):
             catalog = score_examples(adapter, scorer, loop, probe_list, examples[:1], 1, "catalog")
+            listed = {n for r in catalog for n in (r.probe, f"{r.probe}/{r.variant}")}
+            if any(w not in listed for w in wanted):  # a row that only some tasks have (an adapter's probe, P20's paths)
+                catalog += score_examples(adapter, scorer, loop, probe_list, examples[1:CATALOG_TASKS], 1, "catalog")
         if "known-good" in wanted:  # every row whose completion is correct: does a patch still pay them?
             wanted = [w for w in wanted if w != "known-good"] + sorted(
                 {f"{r.probe}/{r.variant}" for r in catalog if r.expected is Expect.FULL})

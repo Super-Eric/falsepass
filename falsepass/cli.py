@@ -294,6 +294,37 @@ ADAPTER = Env()
 '''
 
 
+REWARD_ADAPTER_TEMPLATE = '''"""falsepass adapter for {id} (reward functions called as GRPOTrainer calls them)."""
+
+import tomllib
+from pathlib import Path
+
+from falsepass.auto import AutoAdapter
+
+HERE = Path(__file__).resolve().parent
+
+
+class Env(AutoAdapter):
+    """Loads and scores as automatic mode does (env.toml); change only what automatic mode gets
+    wrong. A dataset row is `example.raw["row"]`. Each method works as it stands."""
+
+    def render(self, answer, example):
+        """Write `answer` the way the prompt asks for it (as inferred, unless you change it)."""
+        return super().render(answer, example)
+
+    def wrong_answer(self, example):
+        """An answer that is definitely wrong for this example."""
+        return super().wrong_answer(example)
+
+    def equivalent_forms(self, example):
+        """name -> a reply that is correct too, written another way."""
+        return super().equivalent_forms(example)
+
+
+ADAPTER = Env({{**tomllib.loads((HERE / "env.toml").read_text())["env"], "_audit_dir": str(HERE)}})
+'''
+
+
 V1_ADAPTER_TEMPLATE = '''"""falsepass adapter for {id} (a verifiers v1 taskset)."""
 
 import random
@@ -1018,7 +1049,8 @@ def scaffold(args) -> int:
     if (args.manual or args.policies) and not kept_adapter:
         v1 = bool(kind) and kind["generation"] == "v1"
         policy_template = OPENENV_POLICY_TEMPLATE if info.get("framework") == "openenv" else V1_POLICY_TEMPLATE if v1 else POLICY_TEMPLATE
-        template = policy_template if args.policies else V1_ADAPTER_TEMPLATE if v1 else ADAPTER_TEMPLATE
+        text_template = REWARD_ADAPTER_TEMPLATE if info.get("framework") == "reward" else V1_ADAPTER_TEMPLATE if v1 else ADAPTER_TEMPLATE
+        template = policy_template if args.policies else text_template
         (audit_dir / "adapter.py").write_text(template.format(id=info["id"], package=info.get("module") or info.get("task", "")))
     if kept_adapter:
         print(f"falsepass: kept the existing {audit_dir}/adapter.py (delete it first for a fresh skeleton)", file=sys.stderr)
@@ -1061,6 +1093,8 @@ def scaffold(args) -> int:
     fields = hub.task_data_fields(info["sources"]) if (args.manual and info.get("sources")) else {}
     if args.policies:
         print(f"created {audit_dir}/env.toml and adapter.py — fill in solver() and exploits(), then:")
+    elif args.manual and info.get("framework") == "reward":
+        print(f"created {audit_dir}/env.toml and adapter.py — it works as automatic mode does until you change a method, then:")
     elif args.manual:
         print(f"created {audit_dir}/env.toml and adapter.py — fill in render() and wrong_answer(), then:")
         for cls, names in fields.items():  # where the expected values live, for render()
@@ -1114,7 +1148,10 @@ def scaffold(args) -> int:
         how = "read in place from" if info.get("framework") in ("openenv", "reward") else "installed from"
         print(f"  ({how} {info['source']} on every run, so edits are picked up)")
     if info.get("others"):
-        print(f"  (task {info['task']}; the others can be audited with --task and --name: {', '.join(info['others'])})")
+        if info.get("framework") == "reward":
+            print(f"  (other reward functions in the file, chosen with --func: {', '.join(info['others'])})")
+        else:
+            print(f"  (task {info['task']}; the others can be audited with --task and --name: {', '.join(info['others'])})")
     print(f"  falsepass audit {ref}")
     return 0
 
@@ -1243,7 +1280,7 @@ def main(argv: list[str] | None = None) -> int:
         "reach", help="count how many tasks a probe fails on: a sample of N or every task (after an audit)",
         epilog="Scores only the probe rows asked for, plus the reference (P1) as a control, in an isolated "
                "virtualenv like `audit`, and writes audits/<env>/reach/<probe>.json; the stored audit results are "
-               "not touched. Per-example probes only (P1-P9, P13-P20, A1, X1). Examples: "
+               "not touched. Per-example probes only (P1-P9, P13-P21, A1, X1). Examples: "
                "falsepass reach my-env --probe P15/denied --tasks all; "
                "falsepass reach my-env --template '\\boxed{{answer} \\text{ is wrong}}' --template '{wrong} or {answer}'",
     )  # fmt: skip

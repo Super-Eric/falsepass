@@ -889,7 +889,8 @@ def select(results: list[dict[str, Any]], completions: dict[str, Any], probes: l
         # the digits the observed value is printed with, so a row paid exactly the reference compares as equal
         return f"<{reference[r['example']]:.6f}" if r["expected"] == "below_reference" and r["example"] in reference else "0"
 
-    for r in results:
+    # failing rows first: a row named with its variant is replayed when it passed too, but not in place of one that failed
+    for r in sorted(results, key=lambda r: bool(r["passed"])):
         group = (r["probe"], r["name"], r["variant"])
         stored = completions.get(r["completion_id"])
         if isinstance(stored, str) and stored.startswith("Policy("):

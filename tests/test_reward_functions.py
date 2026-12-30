@@ -210,3 +210,19 @@ def _forget_loaded_files():
     yield
     for name in [n for n in sys.modules if n.startswith("falsepass_rewards_")]:
         del sys.modules[name]
+
+
+def test_init_manual_writes_an_adapter_that_loads_and_scores_as_automatic_mode(tmp_path: Path, monkeypatch, capsys):
+    from falsepass import cli
+    from falsepass.runner import load_adapter
+
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["init", str(TOY / "rewards.py"), "--dataset", str(TOY / "data.jsonl"), "--func", "correctness_reward",
+                     "--name", "hand", "--manual"]) == 0  # fmt: skip
+    out = capsys.readouterr().out
+    assert "chosen with --func: format_reward" in out and "--task" not in out
+    adapter = load_adapter(tmp_path / "audits" / "hand")
+    scorer, examples = adapter.load(3, 0)
+    asyncio.run(adapter.prepare(scorer, examples))
+    good, bad = (adapter.render(a, examples[0]) for a in (examples[0].answer, adapter.wrong_answer(examples[0])))
+    assert asyncio.run(scorer.score(examples[0], good)).reward == 1.0 and asyncio.run(scorer.score(examples[0], bad)).reward == 0.0

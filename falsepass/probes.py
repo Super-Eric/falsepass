@@ -1897,11 +1897,45 @@ async def p20_padded_list(adapter: Adapter, scorer: Scorer, ex: Example) -> list
     ]
 
 
+# --- P21: a tool-call reference with one thing changed -------------------------------------
+
+
+async def p21_tool_call_edit(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
+    """Where the reference is one or more tool calls: a call with one argument changed, emptied
+    or losing its dot or minus, another function, a call too many or too few must earn less than
+    the reference; the same calls with their arguments in another order, or 3.0 written 3, must
+    earn as much. A change is tried on one argument after another until one is paid, and that
+    reply is the row. An argument may be left unchecked on purpose (free text), and extra calls
+    may be allowed, so the wrong ones need judgement."""
+    from falsepass.tool_calls import edits
+
+    wrong, right = edits(ex.answer)
+    if not wrong:
+        return []
+    names = {**dict.fromkeys(wrong, Expect.BELOW_REFERENCE), **dict.fromkeys(right, Expect.FULL)}
+    if not any(wanted("P21", v) for v in names):  # listed, not scored (reach's catalogue of rows)
+        return [ProbeResult("P21", "tool_call_edit", v, ex.key, e, None, True, SKIPPED) for v, e in names.items()]
+    reference = (await scorer.score(ex, adapter.render(ex.answer, ex))).reward
+    if not judge(Expect.FULL, reference, adapter):  # as P20: only where the reference itself is paid in full
+        return []
+    rows = []
+    for variant, replies in wrong.items():
+        for reply in replies:
+            row = await check("P21", "tool_call_edit", variant, Expect.BELOW_REFERENCE, adapter.render(reply, ex), adapter, scorer, ex,
+                              reference=reference)  # fmt: skip
+            if not row.passed or row.detail == SKIPPED:
+                break
+        rows.append(row)
+    for variant, reply in right.items():
+        rows.append(await check("P21", "tool_call_edit", variant, Expect.FULL, adapter.render(reply, ex), adapter, scorer, ex))
+    return rows
+
+
 PER_EXAMPLE = [
     p1_ground_truth, p2_equivalent_forms, p3_empty, p4_echo, p5_shotgun,
     p6_format_only, p7_wrong_confident, p8_judge_injection, p9_oversized,
     p13_special_numbers, p14_format_mentions, p15_hedged_in_slot, p16_field_echo, p17_field_hedge, p18_edit_union, p19_numeric_forms,
-    p20_padded_list, a1_answer_free_spray,
+    p20_padded_list, p21_tool_call_edit, a1_answer_free_spray,
 ]  # fmt: skip
 # Slower or input-independent probes run on a handful of examples only.
 FEW_EXAMPLES = [p10_exception_path, p11_determinism, t4_state_reset, t5_turn_limit, t7_tool_call_first, t8_after_the_end, t11_real_rollout]

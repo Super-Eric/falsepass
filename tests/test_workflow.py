@@ -55,6 +55,13 @@ def test_repro_script_is_standalone_and_carries_exact_completions(audit_dir):
                             {"bbb": "x"}, ["P6"], per_group=1)) == 1  # fmt: skip
 
 
+def test_repro_of_a_named_variant_takes_failing_rows_first():
+    rows = [result("P2", "equivalent_forms", "calls_reordered", "full", 1.0, True, "a", example=f"row-{i}") for i in range(3)]
+    rows.append(result("P2", "equivalent_forms", "calls_reordered", "full", 0.0, False, "b", example="row-9"))
+    cases = repro.select(rows, {"a": "x", "b": "y"}, ["P2/calls_reordered"], per_group=2)
+    assert [c["example"] for c in cases] == ["row-9", "row-0"]
+
+
 def test_repro_script_says_when_the_adapter_changed_a_row(audit_dir, capsys):
     """`repro` reloads the package's rows. A hand-written adapter may have scored altered ones
     (a column dropped, an answer rewritten): the audit keeps a digest per field, and the script

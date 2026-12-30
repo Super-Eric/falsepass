@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- New probe P21 (`tool_call_edit`), where the reference is one or more tool calls (`{"name": ..., "arguments": {...}}` with the arguments as an object or as JSON text, also inside `{"function": ...}`; a list of those; a list of `{"function_name": {...}}`; Python call text such as `[f(a=1), g(b='x')]`). One thing is changed at a time and must earn less than the reference: an argument at another value (`other_value`), emptied (`string_emptied`), without its dot (`dot_dropped`: `2.1.3` as `21.3`) or its minus (`minus_dropped`), another function (`other_function`), one call more (`extra_call`) or fewer (`call_dropped`). A change is tried on up to eight arguments until one is paid, and that reply is the row. The same calls with their arguments in another order, or with `3.0` written `3`, must be paid in full. Only on tasks where the reference itself is. Until now the probes treated such a reference as one string or one JSON document, so a grader that never read an argument could come out clean.
+- P12 compares a tool-call reference with the tool schemas in its own dataset row (a `tools`, `functions` or `function` column, also as JSON text or one level down): a function that is not offered, a parameter the schema does not have, a required one missing, a value outside the enum or of another type. One row per kind, with the number of tasks. No reply that follows the schema can equal such a reference.
+- `reach` accepts a row that the first task does not have (an adapter's own probe, one of P20's list paths): it looks through up to 500 tasks for the name before it says there is no such row.
+- `repro --probe PROBE/VARIANT` replays failing rows first; it took the first rows, passed or not, and could report that nothing misses.
+- `init --manual` for reward functions writes an adapter that runs (automatic mode with the methods to change); it wrote a skeleton for a verifiers environment. The note on other functions in the file names `--func`.
+
 ## 0.24.0 — 2026-12-30
 
 - What a real run does differently is said first: an environment whose episodes cannot start, and a reference that earns less out of the environment's own rollout (T11), are in `real_runs` at the top of `results --json`, in a "Read first" line of `summary.md`, and the first candidates of `draft`. They were in a note, and in a row after all others.
