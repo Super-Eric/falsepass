@@ -12,7 +12,7 @@ class FakeGitHub:
     def api(self, path, raw=False):
         if path.startswith("search/code") and "filename:pyproject.toml" in path:
             return {"items": [{"repository": {"full_name": "someone/envs"}}]}
-        if path.startswith("search/code") and "language:python" in path:
+        if path.startswith("search/code"):
             return {"items": [{"repository": {"full_name": "other/unrelated"}}]}
         repo = path.split("/")[1] + "/" + path.split("/")[2]
         if path == f"repos/{repo}":
@@ -89,7 +89,9 @@ def test_a_file_of_the_same_name_with_unrelated_content_does_not_name_the_source
     (audit / "env.toml").write_text('[env]\nid = "o/demo"\npackage = "demo"\nmodule = "demo"\nversion = "1"\n')
     (audit / "src" / "demo" / "grade.py").write_text("import json\n\n\ndef reward(completion, answer):\n    return float(completion == answer)\n")
     gh = FakeGitHub({"environments/demo/demo/grade.py": "class SchemaDrift:\n    def report(self):\n        return {}\n"})
-    [match] = upstream.locate(audit, gh)
+    assert upstream.locate(audit, gh) == []  # a search hit: not the answer, so not shown
+    assert upstream.describe([]).startswith("no repository found that holds the audited files")
+    [match] = upstream.locate(audit, gh, repo="someone/envs")
     assert match.same == [] and match.differ == [] and match.unrelated == ["demo/grade.py"]
     assert match.verdict == "no audited file found (a file of the same name is unrelated)"
     text = upstream.describe([match])
@@ -122,3 +124,62 @@ def test_an_openenv_audit_is_read_from_its_space_clone(tmp_path: Path):
     assert "the audited source declares no version" in told and "DIFFERENT" not in told
     match.facts["audited_version"] = "0.2.0"
     assert "audited release 0.2.0, DIFFERENT" in upstream.describe([match])
+
+
+CHECK_TS = "export function checkReply(reply: string, want: string) {\n  const got = reply.trim();\n  if (!got) {\n    return 0;\n  }\n  return got === want ? 1 : 0;\n}\n"
+
+
+def test_a_typescript_grader_behind_a_python_loader_is_found(tmp_path: Path):
+    audit = tmp_path / "demo"
+    (audit / "src" / "demo" / "bundled" / "scoring").mkdir(parents=True)
+    (audit / "env.toml").write_text('[env]\nid = "o/demo"\npackage = "demo"\nmodule = "demo"\nversion = "1"\n'
+                                    'project_urls = ["Source, https://github.com/someone/envs"]\n')
+    (audit / "src" / "demo" / "__init__.py").write_text("")  # empty: the same everywhere, so not compared
+    (audit / "src" / "demo" / "env.py").write_text("import subprocess\n")
+    (audit / "src" / "demo" / "bundled" / "scoring" / "check.ts").write_text(CHECK_TS)
+    (audit / "src" / "demo" / "bundled" / "scoring" / "seed.ts").write_text("export const startSeed = 4;\n")
+    files = upstream.audited_files(audit / "src")
+    assert list(files) == ["demo/bundled/scoring/check.ts", "demo/bundled/scoring/seed.ts", "demo/env.py"]
+    assert upstream.identifiers(files) == ["checkReply", "startSeed"]
+
+    class Counting(FakeGitHub):
+        asked: list = []
+
+        def api(self, path, raw=False):
+            self.asked.append(path)
+            answer = super().api(path, raw)
+            if "/git/trees/" in path:
+                answer["tree"] = [{**t, "sha": upstream.blob_sha(self.files.get(t["path"], ""))} for t in answer["tree"]]
+            return answer
+
+    gh = Counting({"scoring/check.ts": CHECK_TS, "scoring/seed.ts": "export const startSeed = 5;\n", "README.md": ""})
+    [match] = upstream.locate(audit, gh)
+    assert (match.repo, match.cut, match.prefix) == ("someone/envs", "demo/bundled/", "")
+    assert match.same == ["demo/bundled/scoring/check.ts"] and match.missing == ["demo/env.py"]
+    assert "path / for the package's demo/bundled/: 1 same" in upstream.describe([match])
+    assert not any("contents/scoring/check.ts" in p for p in gh.asked)  # its checksum in the tree listing was enough
+
+
+def test_a_small_file_of_the_same_name_in_another_folder_proves_nothing(tmp_path: Path):
+    audit = tmp_path / "demo"
+    (audit / "src" / "demo").mkdir(parents=True)
+    (audit / "env.toml").write_text('[env]\nid = "o/demo"\npackage = "demo"\nmodule = "demo"\nversion = "1"\n')
+    (audit / "src" / "demo" / "__init__.py").write_text("from .env import load_environment\n")
+    [match] = upstream.locate(audit, FakeGitHub({"other/__init__.py": "from .env import load_environment\n"}), repo="someone/envs")
+    assert not match.same and match.missing == ["demo/__init__.py"]
+
+
+def test_no_search_when_the_named_repository_holds_the_files(tmp_path: Path):
+    audit = tmp_path / "demo"
+    (audit / "src" / "demo").mkdir(parents=True)
+    (audit / "env.toml").write_text('[env]\nid = "o/demo"\npackage = "demo"\nmodule = "demo"\nversion = "1"\n'
+                                    'project_urls = ["Source, https://github.com/someone/envs"]\n')
+    (audit / "src" / "demo" / "env.py").write_text("a = 1\n")
+
+    class NoSearch(FakeGitHub):
+        def api(self, path, raw=False):
+            assert not path.startswith("search/")
+            return super().api(path, raw)
+
+    [match] = upstream.locate(audit, NoSearch({"demo/env.py": "a = 1\n"}))
+    assert match.verdict == "identical to the audit"

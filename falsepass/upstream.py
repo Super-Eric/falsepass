@@ -5,7 +5,7 @@ repository still holds the code that was audited. This finds candidate repositor
 GitHub (repositories the package itself names: its project URLs and any github.com link in
 its source or docstrings; then code search for the package name in a pyproject.toml and for
 distinctive identifiers),
-compares every audited Python file with the repository's default branch (line endings
+compares every audited source file with the repository's default branch (line endings
 ignored), and reports what a contributor needs to know: default branch, licence, last
 push, open pull requests, and how many recently merged pull requests came from outside.
 
@@ -14,10 +14,14 @@ Read-only GitHub API calls through the `gh` CLI; nothing is written anywhere.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
 import tomllib
+import urllib.parse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -65,6 +69,7 @@ def related(upstream: str, audited: str) -> bool:
 class Match:
     repo: str
     prefix: str = ""  # where the audited tree sits inside the repository
+    cut: str = ""  # a folder of the audited package the repository does not have (`pkg/bundled/`)
     same: list[str] = field(default_factory=list)
     differ: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
@@ -82,12 +87,21 @@ class Match:
         return "rewritten since the audit"
 
 
+SOURCE_FILES = {".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".go", ".java", ".lean", ".sh", ".sql"}
+
+
 def audited_files(src: Path) -> dict[str, str]:
-    return {
-        p.relative_to(src).as_posix(): p.read_text(errors="replace")
-        for p in sorted(src.rglob("*.py"))
-        if "__pycache__" not in p.parts
-    }
+    """The audited code, whatever its language (a grader can be TypeScript behind a Python loader).
+    Files without content are left out: an empty `__init__.py` is the same in every repository."""
+    files = {}
+    for path in sorted(src.rglob("*")):
+        parts = path.relative_to(src).parts
+        if path.suffix.lower() not in SOURCE_FILES or not path.is_file() or any(p in ("__pycache__", "node_modules", ".git") for p in parts):
+            continue
+        with path.open(encoding="utf-8", errors="replace", newline="") as opened:
+            if (text := opened.read()).strip():
+                files["/".join(parts)] = text
+    return files
 
 
 GITHUB_REPO = re.compile(r"github\.com[/:]([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)")
@@ -112,13 +126,25 @@ def declared(src: Path, project_urls: list[str]) -> list[str]:
 COMMON_NAMES = {"load_environment", "main", "Task", "Taskset", "Env", "Config", "setup", "score", "reward", "parse"}
 
 
+EXPORTED = re.compile(r"^export (?:default )?(?:async )?(?:function|class|const|interface|type) (\w+)", re.M)
+
+
+def _mostly_python(files: dict[str, str]) -> bool:
+    return 2 * sum(path.endswith(".py") for path in files) >= len(files)
+
+
 def identifiers(files: dict[str, str], count: int = 3) -> list[str]:
     """The most distinctive class and function names in the audited source, which a code
-    search can find verbatim."""
+    search can find verbatim: of its Python files, or of the others when those are the larger part."""
     import ast
 
     names: list[str] = []
-    for text in files.values():
+    python = _mostly_python(files)
+    for path, text in files.items():
+        if not python:
+            if not path.endswith(".py"):
+                names += [n for n in EXPORTED.findall(text) if n not in COMMON_NAMES]
+            continue
         try:
             tree = ast.parse(text)
         except SyntaxError:
@@ -136,7 +162,8 @@ def candidates(gh: GitHub, package: str, module: str, owner: str, files: dict[st
     queries = [f"search/code?q={package}+filename:pyproject.toml&per_page={limit}"]
     if module and module != package:
         queries.append(f"search/code?q={module}+filename:pyproject.toml&per_page={limit}")
-    queries += [f"search/code?q={name}+language:python&per_page={limit}" for name in identifiers(files)]
+    language = "+language:python" if _mostly_python(files) else ""
+    queries += [f"search/code?q={name}{language}&per_page={limit}" for name in identifiers(files)]
     for query in queries:
         try:
             items = gh.api(query).get("items", [])
@@ -170,43 +197,68 @@ def compare(gh: GitHub, repo: str, files: dict[str, str]) -> Match:
     try:
         info = gh.api(f"repos/{repo}")
         branch = info["default_branch"]
-        tree = [t["path"] for t in gh.api(f"repos/{repo}/git/trees/{branch}?recursive=1")["tree"] if t["type"] == "blob"]
+        listed = gh.api(f"repos/{repo}/git/trees/{branch}?recursive=1")["tree"]
+        tree = {t["path"]: t.get("sha", "") for t in listed if t["type"] == "blob"}
     except (RuntimeError, KeyError) as exc:
         match.facts["error"] = str(exc)
         return match
-    # Locate the audited tree: the prefix under which most audited paths exist.
-    prefixes: dict[str, int] = {}
-    for rel in files:
-        for path in tree:
-            if path == rel or path.endswith("/" + rel):
-                prefixes[path[: len(path) - len(rel)]] = prefixes.get(path[: len(path) - len(rel)], 0) + 1
-    if not prefixes:
+    pairs = placements(list(files), list(tree))
+    best: tuple[int, int, int] | None = None
+    for cut, prefix in pairs:
+        same, differ, missing, unrelated = [], [], [], []
+        for rel, text in files.items():
+            path = prefix + rel[len(cut):]
+            if not rel.startswith(cut) or path not in tree:
+                missing.append(rel)
+                continue
+            if tree[path] == blob_sha(text):  # git's own checksum: nothing to fetch
+                same.append(rel)
+                continue
+            upstream = gh.api(f"repos/{repo}/contents/{urllib.parse.quote(path)}?ref={branch}", raw=True)
+            if normalise(upstream) == normalise(text):
+                same.append(rel)
+            elif related(upstream, text):
+                differ.append(rel)
+            else:
+                unrelated.append(rel)  # the same file name, another module: not evidence of the source
+        if cut and not any(len({x.strip() for x in files[f].splitlines() if x.strip()}) >= 5 for f in same + differ):
+            continue  # found under another folder by its name alone: a file of a few lines proves nothing
+        if best is None or (len(same), len(differ), -len(prefix)) > best:
+            best = (len(same), len(differ), -len(prefix))
+            match.prefix, match.cut, match.same, match.differ, match.missing, match.unrelated = prefix, cut, same, differ, missing, unrelated
+    if best is None:
         match.missing = list(files)
-    else:
-        # Several copies of the tree (a development folder and a published one): the one with
-        # the most files identical to the audit, then the shortest path.
-        most = max(prefixes.values())
-        best: tuple[int, int] | None = None
-        for prefix in sorted((p for p in prefixes if prefixes[p] == most), key=len)[:5]:
-            same, differ, missing, unrelated = [], [], [], []
-            for rel, text in files.items():
-                if prefix + rel not in tree:
-                    missing.append(rel)
-                    continue
-                upstream = gh.api(f"repos/{repo}/contents/{prefix + rel}?ref={branch}", raw=True)
-                if normalise(upstream) == normalise(text):
-                    same.append(rel)
-                elif related(upstream, text):
-                    differ.append(rel)
-                else:
-                    unrelated.append(rel)  # the same file name, another module: not evidence of the source
-            if best is None or (len(same), len(differ), -len(prefix)) > best:
-                best = (len(same), len(differ), -len(prefix))
-                match.prefix, match.same, match.differ, match.missing, match.unrelated = prefix, same, differ, missing, unrelated
-    match.facts = facts(gh, repo, info)
-    if match.prefix or match.same:
-        match.facts |= packaging(gh, repo, tree, match.prefix, branch)
+    if match.same or match.differ:  # three more calls, of use only for the repository a fix would go to
+        match.facts = facts(gh, repo, info)
+        match.facts |= packaging(gh, repo, list(tree), match.prefix, branch)
     return match
+
+
+def placements(files: list[str], tree: list[str]) -> list[tuple[str, str]]:
+    """Where the audited files may sit in a repository: (folder of the audit left out, folder of the
+    repository put in its place), those that find the most files first, at most five. Usually nothing is
+    left out; a package that bundles another tree (`pkg/bundled/scoring/check.ts`) has it at `scoring/check.ts`."""
+    by_name: dict[str, list[str]] = {}
+    for path in tree:
+        by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+    votes: Counter[tuple[str, str]] = Counter()
+    for rel in files:
+        parts = rel.split("/")
+        for path in by_name.get(parts[-1], []):
+            there = path.split("/")
+            shared = 1
+            while shared < min(len(parts), len(there)) and parts[-shared - 1] == there[-shared - 1]:
+                shared += 1
+            votes[("".join(f"{p}/" for p in parts[:-shared]), "".join(f"{p}/" for p in there[:-shared]))] += 1
+    most = max(votes.values(), default=0)
+    # Several copies of the tree (a development folder and a published one) tie: `compare` takes the one with the
+    # most files identical to the audit, then the shortest path.
+    return sorted((p for p, n in votes.items() if n == most), key=lambda p: (len(p[0]), len(p[1])))[:5]
+
+
+def blob_sha(text: str) -> str:
+    data = text.encode()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
 def facts(gh: GitHub, repo: str, info: dict[str, Any]) -> dict[str, Any]:
@@ -254,26 +306,37 @@ def locate(audit_dir: Path, gh: GitHub | None = None, repo: str | None = None, l
     src, package, owner = source_of(audit_dir, env)
     files = audited_files(src)
     if not files:
-        raise RuntimeError(f"no audited Python files under {src}")
+        raise RuntimeError(f"no audited source files under {src}")
     named = declared(src, env.get("project_urls", []))
-    searched = [] if repo else candidates(gh, package, env.get("module", ""), owner, files, limit)
-    repos = [repo] if repo else [*named, *(r for r in searched if r.lower() not in {n.lower() for n in named})]
-    matches = [compare(gh, r, files) for r in repos]
-    for m in matches:
-        m.facts["audited_version"] = env.get("version", "")  # an OpenEnv Space need not declare one
-    matches.sort(key=lambda m: (len(m.same), -len(m.differ)), reverse=True)
-    return [m for m in matches if m.same or m.differ] or matches[:1]
+    if repo:
+        return [_dated(compare(gh, repo, files), env)]
+    with ThreadPoolExecutor(6) as pool:
+        matches = list(pool.map(lambda r: compare(gh, r, files), named))
+        # A repository the package names and that still has half of its files as they were: no need to search.
+        if not any(len(m.same) * 2 >= len(files) for m in matches):
+            searched = candidates(gh, package, env.get("module", ""), owner, files, limit)
+            matches += pool.map(lambda r: compare(gh, r, files), [r for r in searched if r.lower() not in {n.lower() for n in named}])
+    found = sorted((m for m in matches if m.same or m.differ), key=lambda m: (len(m.same), -len(m.differ)), reverse=True)
+    # Nothing found: what became of the repositories the package names itself. A search hit without the files is no answer.
+    return [_dated(m, env) for m in found or [m for m in matches if m.repo in named]]
+
+
+def _dated(match: Match, env: dict[str, Any]) -> Match:
+    match.facts["audited_version"] = env.get("version", "")  # an OpenEnv Space need not declare one
+    return match
 
 
 def describe(matches: list[Match]) -> str:
     if not matches:
-        return "no candidate repository found"
+        return "no repository found that holds the audited files (the package names none; the search hits do not have them)"
     rows = []
     if not any(m.same or m.differ for m in matches):
-        rows.append("no repository found that holds the audited files (the nearest search hit, for reference:)")
+        rows.append("no repository found that holds the audited files; looked at, because the package or --repo names them:")
     for m in matches:
         f = m.facts
-        rows.append(f"{m.repo}  {m.verdict}  (path {m.prefix or '/'}: {len(m.same)} same, {len(m.differ)} differ, {len(m.missing)} missing)")
+        where = f"path {m.prefix or '/'}" + (f" for the package's {m.cut}" if m.cut else "")
+        counts = f"  ({where}: {len(m.same)} same, {len(m.differ)} differ, {len(m.missing)} missing)" if m.same or m.differ else ""
+        rows.append(f"{m.repo}  {m.verdict}{counts}")
         if m.differ:
             rows.append(f"    differ: {', '.join(m.differ)}")
         if m.unrelated:
@@ -288,7 +351,7 @@ def describe(matches: list[Match]) -> str:
             )
         if "error" in f:
             rows.append(f"    {f['error']}")
-        elif f:
+        elif "default_branch" in f:
             rows.append(
                 f"    default branch {f['default_branch']}, licence {f['licence']}, last push {f['pushed']}"
                 + (", ARCHIVED" if f["archived"] else "")

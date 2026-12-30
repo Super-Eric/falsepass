@@ -392,7 +392,7 @@ A probe run produces **leads, not findings**. To turn one into a finding:
 `falsepass upstream <env>` searches GitHub for the environment's source (repositories the
 package names itself in its project URLs or a github.com link in its source or docstrings,
 then the package name in a `pyproject.toml`, then its most distinctive class and function names), compares every
-audited file with the repository's default branch, line endings ignored, and prints what
+audited source file (Python, TypeScript and others) with the repository's default branch, line endings ignored, and prints what
 a contributor needs: default branch, licence, last push, open pull requests, how many
 recent merges came from outside. `falsepass verify-fix <env> --source <patched folder>`
 reruns the stored repro with the patched package (or a patched copy of the audit's `src/`,

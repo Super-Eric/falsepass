@@ -684,7 +684,7 @@ def build():
         """Find the environment's source repository on GitHub (repositories the package
         names in its project URLs or source first, then code search for the package name and
         for its most distinctive class and function names), compare every audited
-        file with the repository's default branch, and report what a contributor needs:
+        source file (Python, TypeScript, ...) with the repository's default branch, and report what a contributor needs:
         default branch, licence, last push, open pull requests, how many recent merges came
         from outside. `repo` (owner/name) checks one repository instead of searching. Needs
         the `gh` CLI, logged in."""
