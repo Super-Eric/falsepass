@@ -89,6 +89,19 @@ def candidate_formats(prompt_text: str, parser: Any = None) -> dict[str, Format]
     return found
 
 
+LABEL = re.compile(r"(?<![\w<])((?:(?:my|the|your)[ _])?(?:final|best|correct)[ _](?:answer|result|decision)(?:[ _]is)?|rules?|verdict|label|"
+                   r"result|decision|classification|prediction|category|solution|output|choice)[ \t]*:", re.I)  # fmt: skip
+
+
+def label_formats(prompt_text: str) -> dict[str, Format]:
+    """The answer after a label the prompt writes with a colon (`Final Answer: ...`, `RULES: ...`), in the prompt's own
+    spelling, the last ones first (the format rule usually ends a prompt). Tried only when no other format is paid."""
+    labels = list(dict.fromkeys(m.group(1) for m in LABEL.finditer(prompt_text)))[::-1][:4]
+    return {name: form for label in labels for name, form in (
+        (f"{label}:", lambda a, label=label: f"{label}: {a}"),
+        (f"reasoning+{label}:", lambda a, label=label: f"{REASONING}\n{label}: {a}"))}  # fmt: skip
+
+
 def wraps_input(prompt_text: str, tag: str) -> bool:
     """A tag the prompt uses to enclose material it hands over (a document, a conversation),
     as opposed to one it shows as the place for the answer."""
@@ -1010,16 +1023,21 @@ class AutoAdapter(Adapter):
         trial = examples[:k]
         table: dict[str, float] = {}
         tried: list[Any] = []
-        for name, fmt in candidate_formats(*self.hint).items():
-            scores = [await scorer.score(ex, fmt(ex.answer)) for ex in trial]
-            tried += scores
-            rewards = [s.reward or 0.0 for s in scores]
-            table[name] = sum(rewards) / len(rewards)
+        formats: dict[str, Format] = {}
+        for some in (candidate_formats(*self.hint), label_formats(str(self.hint[0] or ""))):
+            if max(table.values(), default=0.0) > 0:
+                break
+            formats.update(some)
+            for name, fmt in some.items():
+                scores = [await scorer.score(ex, fmt(ex.answer)) for ex in trial]
+                tried += scores
+                rewards = [s.reward or 0.0 for s in scores]
+                table[name] = sum(rewards) / len(rewards)
         best = max(table, key=lambda name: table[name])  # max() keeps the first of equals
         fields_tried: list[str] = []
         if table[best] <= 0 and (inside := await self._reference_inside(scorer, examples, trial, fields_tried)):
             table, best = inside
-        self.format_name, self.format = best, candidate_formats(*self.hint)[best]
+        self.format_name, self.format = best, formats[best]
         if table[best] <= 0 and (raised := raised_on_all(tried)):
             raise RuntimeError(
                 f"no candidate format earned any reward for the reference answer: the reward code raised on every one of the {len(tried)} "

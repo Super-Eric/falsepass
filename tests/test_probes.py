@@ -454,6 +454,26 @@ def test_a_grader_that_raises_on_every_reference_reply_is_named_with_its_error()
         asyncio.run(adapter.prepare(Raises(), adapter.pool))
 
 
+def test_a_label_the_prompt_names_is_tried_when_no_other_format_is_paid():
+    from falsepass.auto import AutoAdapter, label_formats
+
+    asked = "Which nodes come first? Think it over. End with one line, `Final Answer: [nodes]`."
+
+    class LastLine(FakeScorer):
+        async def score(self, example, completion):
+            return Score(float((completion.strip().splitlines() or [""])[-1] == f"Final Answer: {example.answer}"))
+
+    adapter = AutoAdapter({"id": "toy/label", "package": "toy"})
+    adapter.closed, adapter.open_ended = False, False
+    adapter.pool = [Example(f"row-{i}", asked, f"[n{i}, n{i + 1}]", {}) for i in range(5)]
+    adapter.hint = (asked, None)
+    asyncio.run(adapter.prepare(LastLine(None), adapter.pool))
+    assert adapter.max_reward == 1.0 and adapter.format_name in ("Final Answer:", "reasoning+Final Answer:")
+    assert adapter.format("[a]").endswith("Final Answer: [a]")
+    assert list(label_formats("Input: x\nReply RULES: <ids> or RULES: NONE")) == ["RULES:", "reasoning+RULES:"]
+    assert label_formats("What is 2 + 2?") == {}
+
+
 def test_the_prompts_own_format_rule_decides_what_a_harmless_sentence_is():
     """P2 calls "the answer, then a sentence" a known-good reply. Where the prompt asks for the answer
     on the last line, a grader that refuses it follows the prompt: the sentence goes before the
