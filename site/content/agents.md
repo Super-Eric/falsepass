@@ -484,7 +484,8 @@ What to check in the results and how to steer the run:
   `facts_that_hold`. To grade a real decision, give answers that are JSON objects
   naming the action's fields (`{"category": "billing"}`), or write an adapter whose
   `render()` returns such an object as a string: a reply that parses as a JSON object with
-  the action's field names is the action. When the action class has no free-text field at
+  the action's field names is the action (with other keys as well where the action class
+  takes them, `extra="allow"`). When the action class has no free-text field at
   all, any other reply is refused as the action schema would refuse it: nothing is stepped,
   the row scores 0 with the terms `rejected_by_action_schema` and `not_an_action`, and it is
   left out of every headline figure (`headline.not_an_action` counts such rows). The probes

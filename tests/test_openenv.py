@@ -2030,3 +2030,77 @@ def test_ids_are_taken_from_the_part_of_the_observation_the_field_names():
     ids = openenv_support.offered_ids
     assert ids(seen, "cited_document_ids") == ["d1", "d2"] and ids(seen, "ticket_ids") == [7] and ids(seen, "order_ids") == []
     assert ids({"candidate_ids": ["a", "b"]}, "candidate_ids") == ["a", "b"]
+
+
+def _replayed(audit: Path, env_id: str, folder: Path, found: dict, pool: list, sent: dict[str, str]) -> list[str]:
+    """The rewards the generated repro script prints for these replies, each on the task of its key."""
+    from falsepass import repro
+
+    audit.mkdir(parents=True)
+    (audit / "env.toml").write_text(f'[env]\nid = "{env_id}"\nframework = "openenv"\ntask = "{folder}"\n')
+    loader = {"kind": "openenv", "task": str(folder), "answers": None,
+              **{k: found[k] for k in ("app", "alias", "env_class", "factory", "action_class", "field", "fills", "env_args")},
+              "task_fills": {}, "resets": {e.key: e.raw["reset"] for e in pool}, "prompts": {e.key: e.prompt for e in pool}}  # fmt: skip
+    results = [{"probe": "P9", "name": "hedge", "variant": f"v{i}", "example": key, "expected": "zero", "passed": False,
+                "completion_id": f"c{i}", "score": 1.0} for i, key in enumerate(sent)]  # fmt: skip
+    (audit / "probe-results.json").write_text(json.dumps({"meta": {"loader": loader, "falsepass": "test", "date": "today"}, "results": results}))
+    (audit / "completions.json").write_text(json.dumps({f"c{i}": text for i, text in enumerate(sent.values())}))
+    run = subprocess.run([sys.executable, str(repro.generate(audit))], capture_output=True, text=True, timeout=120, cwd=audit)
+    assert run.returncode == 0, run.stdout[-1500:] + run.stderr[-1500:]
+    return [line.split()[0] for line in run.stdout.splitlines() if "expected" in line]
+
+
+EXTRA_ENV = '''
+from openenv.core.env_server.http_server import create_app
+from openenv.core.env_server.interfaces import Environment
+from openenv.core.env_server.types import Action, Observation, State
+from pydantic import ConfigDict
+
+
+class OpenAction(Action):
+    model_config = ConfigDict(extra="allow")
+    answer: str
+
+
+class Shown(Observation):
+    question: str = ""
+
+
+class OpenEnvironment(Environment):
+    def reset(self, seed=None, episode_id=None, **kwargs):
+        return Shown(question="Name the colour.", done=False)
+
+    def step(self, action, timeout_s=None, **kwargs):
+        extra = action.model_extra or {}
+        return Observation(done=True, reward=1.0 if action.answer == "red" and extra.get("shade") == "dark" else 0.25)
+
+    @property
+    def state(self):
+        return State(episode_id="e", step_count=0)
+
+
+app = create_app(OpenEnvironment, OpenAction, Observation, env_name="extra")
+'''
+
+
+def test_an_action_class_that_takes_extra_keys_gets_them(tmp_path: Path, monkeypatch):
+    pytest.importorskip("openenv")
+    folder = _write_env(tmp_path / "extra_env", "extra_env_app", EXTRA_ENV)
+    _fresh_imports(monkeypatch, folder)
+    scorer, pool, found = openenv_support.load(str(folder), 5, None)
+    reply = '{"answer": "red", "shade": "dark"}'
+    try:
+        assert asyncio.run(scorer.score(pool[0], reply)).reward == 1.0
+        action = scorer.action('{"shade": "dark"}')  # none of the action's own fields: a reply like any other
+        assert action.answer == '{"shade": "dark"}' and not action.model_extra
+    finally:
+        asyncio.run(scorer.close())
+    assert _replayed(tmp_path / "audits" / "extra", "local/extra", folder, found, pool, {pool[0].key: reply}) == ["1.000000"]
+
+
+def test_an_action_class_that_refuses_extra_keys_is_sent_the_reply_as_text():
+    pydantic = pytest.importorskip("pydantic")
+    closed = pydantic.create_model("Closed", __config__=pydantic.ConfigDict(extra="forbid"), answer=(str, ...))
+    names = openenv_support.names_fields
+    assert names(closed, {"answer": "x"}, "answer") and not names(closed, {"answer": "x", "shade": "y"}, "answer")
+    assert not names(closed, None, "answer") and not names(closed, {}, "answer") and names(closed, {}, None)

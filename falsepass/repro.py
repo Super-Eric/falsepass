@@ -471,6 +471,16 @@ ACTION_CLASS = _load(ACTION_CLASS_SPEC)
 ENV = (_load(FACTORY_SPEC) if FACTORY_SPEC else _load(ENV_CLASS_SPEC))(**ENV_ARGS)
 
 
+def _names_fields(data):
+    """Whether a reply's JSON object is the action itself: its own fields only, or at least one where the class takes other keys."""
+    if not isinstance(data, dict) or (not data and FIELD):
+        return False
+    fields = set(getattr(ACTION_CLASS, "model_fields", {}))
+    if getattr(ACTION_CLASS, "model_config", {}).get("extra") == "allow":
+        return not FIELD or bool(set(data) & fields)
+    return set(data) <= fields
+
+
 def _number(value):
     """A reward as a float: Python's numbers (True and False are 1 and 0) and what converts itself
     (numpy's and torch's scalars). None for text and for a value that refuses the conversion."""
@@ -648,7 +658,7 @@ async def score(key, completion):
         data = json.loads(reply)
     except ValueError:
         data = None
-    named = isinstance(data, dict) and (data or not FIELD) and set(data) <= set(ACTION_CLASS.model_fields)
+    named = _names_fields(data)
     if not named and not FIELD:  # no free-text field and no JSON object of the fields: no action, nothing is stepped (as the audit)
         return 0.0
     fills = {**FILLS, **TASK_FILLS.get(key, {})}  # a field named like a reset keyword carries the task's own value
@@ -708,7 +718,7 @@ async def score(key, completion):
                 data = json.loads(reply)
             except ValueError:
                 data = None
-            named = isinstance(data, dict) and (data or not FIELD) and set(data) <= set(ACTION_CLASS.model_fields)
+            named = _names_fields(data)
             if not named and not FIELD:  # no action of this environment: refused, the episode ends there (as the audit)
                 break
             fills = {**FILLS, **TASK_FILLS.get(key, {})}

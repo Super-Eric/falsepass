@@ -371,6 +371,19 @@ def offered_ids(observation: Any, name: str) -> list[Any]:
     return found
 
 
+def names_fields(action_cls: type, data: dict[str, Any] | None, field: str | None) -> bool:
+    """Whether a reply's JSON object is the action itself: it names the action's own fields only, or
+    at least one of them where the class takes other keys too (`extra="allow"`: the server keeps
+    them). `{}` is the action of its defaults where there is no text field; where there is one it
+    is a reply like any other. The script `repro` writes has the same code."""
+    if data is None or (not data and field is not None):
+        return False
+    fields = set(getattr(action_cls, "model_fields", {}))
+    if getattr(action_cls, "model_config", {}).get("extra") == "allow":
+        return field is None or bool(set(data) & fields)
+    return set(data) <= fields
+
+
 class NotAnAction(RuntimeError):
     """A reply that cannot be made into the environment's action: the class has no free-text
     field and the reply is not a JSON object of its fields. No client could send it."""
@@ -486,11 +499,9 @@ class OpenEnvScorer:
         """The action for a reply: a JSON object naming the action's own fields completes
         the constant fills (how an adapter fills several fields); any other text goes into
         the free-text field. A fill named like a reset keyword of `example` takes the task's value."""
-        fields = getattr(self.action_cls, "model_fields", {})
         fills = {**self.plan["fills"], **task_fills(self.plan["fills"], example)}
         data = _json_object(reply)
-        # `{}` is the action of its defaults where there is no text field; where there is one it is a reply like any other
-        if data is not None and (data or self.plan["field"] is None) and set(data) <= set(fields):
+        if names_fields(self.action_cls, data, self.plan["field"]):
             return self.action_cls(**{**fills, **data})
         if self.plan["field"] is None:
             raise NotAnAction(f"{self.action_cls.__name__} has no text field for a plain reply: a reply must be a JSON object of its fields")
