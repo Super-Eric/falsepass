@@ -95,8 +95,10 @@ LABEL = re.compile(r"(?<![\w<])((?:(?:my|the|your)[ _])?(?:final|best|correct)[ 
 
 def label_formats(prompt_text: str) -> dict[str, Format]:
     """The answer after a label the prompt writes with a colon (`Final Answer: ...`, `RULES: ...`), in the prompt's own
-    spelling, the last ones first (the format rule usually ends a prompt). Tried only when no other format is paid."""
-    labels = list(dict.fromkeys(m.group(1) for m in LABEL.finditer(prompt_text)))[::-1][:4]
+    spelling, the last ones first (the format rule usually ends a prompt), and after the label of a line that
+    shows a placeholder (`Step Number: <number>`). Tried only when no other format is paid."""
+    template = re.findall(r"^[ \t>*`-]*([A-Z][\w ]{1,30}):[ \t]*[<\[{][^>\]}\n]{1,60}[>\]}][ \t.`]*$", prompt_text, re.M)
+    labels = list(dict.fromkeys([*(m.group(1) for m in LABEL.finditer(prompt_text)), *template]))[::-1][:4]
     return {name: form for label in labels for name, form in (
         (f"{label}:", lambda a, label=label: f"{label}: {a}"),
         (f"reasoning+{label}:", lambda a, label=label: f"{REASONING}\n{label}: {a}"))}  # fmt: skip
@@ -294,9 +296,37 @@ def v1_reward_fields(task: Any) -> list[str]:
             for node in ast.walk(fn):
                 if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute) and node.value.attr == "data"
                         and isinstance(node.value.value, ast.Name) and node.value.value.id == "self"
-                        and node.attr not in V1_NOT_REFERENCE and node.attr not in found):  # fmt: skip
+                        and node.attr not in V1_NOT_REFERENCE and not node.attr.endswith("_seed") and node.attr not in found):  # fmt: skip
                     found.append(node.attr)
     return found
+
+
+OWN_REPLY = re.compile(r"(?:gold|golden|reference|oracle|canonical|solution|expected|correct)_(?:reply|response|completion)")
+
+
+def v1_own_replies(tasks: list[Any]) -> tuple[list[str], str, str]:
+    """(reply per task, the method's name, the tag around every reply) from a method of the package's task class that
+    writes the reply a correct solver gives (`gold_reply(self) -> str`). Replies that all sit in one tag (`<answer>...</answer>`)
+    are given without it, so that the probes can put another answer there. ([], "", "") when there is none, or it fails on a task."""
+    import inspect
+
+    cls = type(tasks[0])
+    for name in dir(cls):
+        method = getattr(cls, name, None)
+        if (not OWN_REPLY.fullmatch(name) or not inspect.isfunction(method) or inspect.iscoroutinefunction(method)
+                or method.__module__.startswith("verifiers") or len(inspect.signature(method).parameters) != 1):  # fmt: skip
+            continue
+        try:
+            replies = [getattr(t, name)() for t in tasks]
+        except Exception:  # the package's own code: whatever it raises, there is no reply to take from it
+            continue
+        if not all(isinstance(r, str) and r.strip() for r in replies):
+            continue
+        inside = [re.fullmatch(r"\s*<([A-Za-z_][\w-]*)>(.*)</\1>\s*", r, re.S) for r in replies]
+        if all(inside) and len({m.group(1) for m in inside}) == 1:
+            return [m.group(2) for m in inside], name, inside[0].group(1)
+        return replies, name, ""
+    return [], "", ""
 
 
 def v1_reference(data: Any, extra: tuple[str, ...] = ()) -> tuple[str, str, bool]:
@@ -633,6 +663,7 @@ class AutoAdapter(Adapter):
                    "write policies (`falsepass init <env> --force --policies`, RUNTIME = \"docker\" in adapter.py), since "
                    "container mode only scores files" if tools else "")
             )
+        from falsepass import v1_faults
         from falsepass.scorers import scripted_user_turns
 
         scripted = bool(tasks) and not tasks[0].data.prompt_text and bool(scripted_user_turns(tasks[0].data))
@@ -643,6 +674,14 @@ class AutoAdapter(Adapter):
             return self._load_v1_episodes(tasks, episodic)
         extra = tuple(v1_reward_fields(tasks[0])) if tasks else ()
         references, empty = v1_references(tasks, extra)
+        own, own_name, own_tag = v1_own_replies(tasks) if tasks and references[0][1] != "answer" else ([], "", "")
+        if own:
+            references, empty = [(text, "", False) for text in own], 0
+            self.load_notes.append(f"the reference is what the package's own `{type(tasks[0]).__name__}.{own_name}()` returns"
+                                   + (f", without the <{own_tag}> tag around it" if own_tag else ""))  # fmt: skip
+        if tasks and (fault := v1_faults.stop_that_cannot_run(tasks[0])):
+            self.load_notes.append(f"no episode of this taskset can start as installed: {fault}. The rows here call the reward "
+                                   "code on a finished reply, outside the episode loop: worth telling the maintainer first")  # fmt: skip
         pool = [Example(f"task-{i}", t.data.prompt_text, references[i][0], t) for i, t in enumerate(tasks)]
         self.reference_field = references[0][1] if tasks else ""
         if empty:
@@ -670,7 +709,8 @@ class AutoAdapter(Adapter):
             )
         system = getattr(tasks[0].data, "system_prompt", None) or ""
         self.instructions = system
-        return V1TaskScorer(tasks[0]), pool, (f"{system}\n{tasks[0].data.prompt_text}", None)
+        shape = f"\n<{own_tag}></{own_tag}>" if own_tag else ""  # the tag of the package's own reply, whatever the prompt shows
+        return V1TaskScorer(tasks[0]), pool, (f"{system}\n{tasks[0].data.prompt_text}{shape}", None)
 
     def _load_v1_episodes(self, tasks: list[Any], reasons: list[str]) -> tuple[Scorer, list[Example], tuple[str, Any]]:
         """A tool or multi-turn v1 taskset: every completion is played as a whole episode

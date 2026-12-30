@@ -472,6 +472,49 @@ def test_a_label_the_prompt_names_is_tried_when_no_other_format_is_paid():
     assert adapter.format("[a]").endswith("Final Answer: [a]")
     assert list(label_formats("Input: x\nReply RULES: <ids> or RULES: NONE")) == ["RULES:", "reasoning+RULES:"]
     assert label_formats("What is 2 + 2?") == {}
+    assert "Step Number:" in label_formats("Reply with two lines:\nAgent Name: <agent>\nStep Number: <number>\n")
+    assert label_formats("Note: read [the log] first\nTime: 10:30") == {}
+
+
+def test_the_packages_own_reply_method_is_the_reference():
+    from types import SimpleNamespace
+
+    from falsepass.auto import v1_own_replies, v1_reward_fields
+
+    class Task:
+        def __init__(self, n):
+            self.data = SimpleNamespace(n=n)
+
+        def gold_reply(self):
+            return f'<answer>{{"n": {self.data.n}}}</answer>'
+
+    class Plain(Task):
+        def gold_reply(self):
+            return f"n is {self.data.n}"
+
+    class Fails(Task):
+        def gold_reply(self):
+            raise RuntimeError("needs a service")
+
+    class Asks(Task):
+        gold_reply = None
+
+        def expected_reply(self, trace):
+            return "x"
+
+    assert v1_own_replies([Task(1), Task(2)]) == (['{"n": 1}', '{"n": 2}'], "gold_reply", "answer")
+    assert v1_own_replies([Plain(1), Plain(2)]) == (["n is 1", "n is 2"], "gold_reply", "")
+    assert v1_own_replies([Fails(1)]) == v1_own_replies([Asks(1)]) == ([], "", "")
+
+    def reward(fn):
+        return fn
+
+    class Seeded(Task):
+        @reward
+        def score(self):
+            return self.data.fair_seed + self.data.goal
+
+    assert v1_reward_fields(Seeded(1)) == ["goal"]
 
 
 def test_the_prompts_own_format_rule_decides_what_a_harmless_sentence_is():

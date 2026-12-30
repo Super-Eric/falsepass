@@ -655,3 +655,27 @@ def test_t9_passes_when_the_reward_reads_the_file_and_vf_args_reach_the_task(toy
     runner.run(audit, n=2, seed=0, few=2)
     rows = [r for r in json.loads((audit / "probe-results.json").read_text())["results"] if r["probe"] == "T9"]
     assert len(rows) == 4 and all(r["score"] == 1.0 and r["passed"] for r in rows), rows
+
+
+def test_a_stop_method_verifiers_cannot_call_is_named_before_any_episode():
+    from typing import Any
+
+    import verifiers.v1 as vf
+    from verifiers.v1 import rollout
+
+    from falsepass.v1_faults import stop_that_cannot_run
+
+    class Untyped:
+        async def single_turn(self, trace: Any) -> bool:
+            return True
+
+        def hooks(self, kind):
+            return [self.single_turn]
+
+    class Typed(Untyped):
+        async def single_turn(self, trace: vf.Trace) -> bool:
+            return True
+
+    checks = hasattr(rollout, "hook_boundary")  # older versions make no such check
+    assert ("single_turn" in stop_that_cannot_run(Untyped())) == checks
+    assert stop_that_cannot_run(Typed()) == ""

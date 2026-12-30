@@ -50,6 +50,26 @@ def describe(server: Any) -> str:
     return f"tool server {type(server).__name__} (`python -m {type(server).__module__}`)"
 
 
+def stop_that_cannot_run(task: Any) -> str:
+    """The error verifiers raises at the start of every episode for a `@stop` method whose parameters it cannot
+    fill (`trace: Any`); '' when there is none, or this verifiers makes no such check."""
+    try:
+        from verifiers.v1 import rollout
+
+        boundary = rollout.hook_boundary
+        hooks = task.hooks("stop")
+    except (ImportError, AttributeError):
+        return ""
+    for hook in hooks:
+        try:
+            boundary(hook, allow_trace=True)
+        except TypeError as error:
+            return f"TypeError: {error}"
+        except Exception:  # an annotation that does not resolve, another signature of the check: the episode will tell
+            continue
+    return ""
+
+
 def never_serves(server: Any) -> bool:
     """Whether the server's module has neither a `.run()` call nor a `__main__` check, so that
     `python -m <module>` defines the class and ends. False when the source cannot be read."""
