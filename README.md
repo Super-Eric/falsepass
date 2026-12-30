@@ -415,10 +415,20 @@ to write an answer the way the prompt asks, and what a wrong answer looks like.
 
 ## Track record
 
-Used on a few dozen public Hub environments in October 2026. Every finding kept was
-reproduced twice from a clean virtualenv and confirmed by reading the reward code;
-fixes are being sent to the maintainers as pull requests. Individual environments and
-counts are not published here until those fixes are in.
+Used on a few dozen public environments since October 2026. Every finding kept was
+reproduced twice from a clean virtualenv and confirmed by reading the reward code.
+Fixes the maintainers have merged:
+
+| Project | What the grader did | Fix |
+|---|---|---|
+| [reasoning-core](https://github.com/sileod/reasoning-core) | A correct answer on a line of its own inside the `<answer>` tag scored 0 on one task | [#58](https://github.com/sileod/reasoning-core/pull/58), merged 2026-10-15 |
+| [nescio](https://github.com/JakPot42/nescio) (was redtape) | A correct abstention, written with null values as the task asks, scored 0 on eligibility | [#1](https://github.com/JakPot42/nescio/pull/1), merged 2026-10-24 |
+| nescio | The system prompt that states the answer format did not reach the model through a verifiers harness | [#2](https://github.com/JakPot42/nescio/pull/2), merged 2026-11-30 |
+| nescio | A reply with a second JSON object next to its answer was graded as if there were only one | [#4](https://github.com/JakPot42/nescio/pull/4), merged 2026-12-12 |
+| [Tar-ive/verifiers](https://github.com/Tar-ive/verifiers) | A correct answer scored 0 when the reasoning before it mentioned the `<answer>` tag | [#1](https://github.com/Tar-ive/verifiers/pull/1), merged 2026-11-03 |
+| [convomem-arena](https://github.com/rahmansunny071/convomem-arena) | `I can't remember.` followed by the reference answer scored full reward | [#15](https://github.com/rahmansunny071/convomem-arena/pull/15), merged 2026-11-25 |
+
+Only merged fixes are listed; other environments are not named here.
 
 ## Limits
 

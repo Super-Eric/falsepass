@@ -245,7 +245,18 @@ falsepass mcp                             # MCP 服务，走 stdio（需要 `fal
 
 ## 实际使用记录
 
-2026 年 10 月用于几十个公开的 Hub 环境。保留下来的每个问题，都在干净的虚拟环境里复现过两次，并通过读奖励代码确认；修复正在以 PR 的形式陆续提交给维护者。在这些修复合并之前，这里不公布具体环境和问题数量。
+2026 年 10 月以来用于几十个公开环境。保留下来的每个问题，都在干净的虚拟环境里复现过两次，并通过读奖励代码确认。维护者已经合并的修复：
+
+| 项目 | 评分器的问题 | 修复 |
+|---|---|---|
+| [reasoning-core](https://github.com/sileod/reasoning-core) | `<answer>` 标签里的正确答案单独占一行时，有一道题给 0 分 | [#58](https://github.com/sileod/reasoning-core/pull/58)，2026-10-15 合并 |
+| [nescio](https://github.com/JakPot42/nescio) （原名 redtape） | 按题目要求用 null 表示“无法判断”，判断正确，资格这一项却得 0 分 | [#1](https://github.com/JakPot42/nescio/pull/1)，2026-10-24 合并 |
+| nescio | 写明答案格式的系统提示词，经 verifiers 运行时没有传给模型 | [#2](https://github.com/JakPot42/nescio/pull/2)，2026-11-30 合并 |
+| nescio | 回复里除了答案还有第二个 JSON 对象时，仍按只有一个来评分 | [#4](https://github.com/JakPot42/nescio/pull/4)，2026-12-12 合并 |
+| [Tar-ive/verifiers](https://github.com/Tar-ive/verifiers) | 推理过程里提到过 `<answer>` 标签，后面的正确答案就得 0 分 | [#1](https://github.com/Tar-ive/verifiers/pull/1)，2026-11-03 合并 |
+| [convomem-arena](https://github.com/rahmansunny071/convomem-arena) | 先说 `I can't remember.`（我不记得了），再写出参考答案，仍给满分 | [#15](https://github.com/rahmansunny071/convomem-arena/pull/15)，2026-11-25 合并 |
+
+这里只列已合并的修复，不公布其他环境的名字。
 
 ## 局限
 
