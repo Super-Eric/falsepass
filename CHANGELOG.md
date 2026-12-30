@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.25.0 — 2026-12-30
 
 - `falsepass tasks` and `falsepass replies` (MCP `falsepass_tasks`, `falsepass_replies`): score replies written for particular tasks, each said to be wrong or correct, with the environment's own grader and the reference as the control. The probes change a reference in fixed ways and cannot know what a task asks; a skipped requirement, the wrong unit or a second valid answer needs a reader, which is the calling agent. Each reply gets an outcome (`false_pass`, `false_fail`, `partly_paid`, `no_control`, ...). `repro --replies` writes a stand-alone script for the disagreements. Tasks without a reference answer can be named too.
 - Tasks in Harbor's format (a container, `instruction.md`, `tests/test.sh`): `init` takes a task folder or a folder of them, `audit` runs them in local Docker containers. H0: the task's own solution is paid in full. H1: nothing done, or empty output files, earns nothing. H2: the solution earns the same in a second container. H3: the solution with a file the instruction names emptied earns less. `replies` takes `files` and `shell`; `repro` writes a script that needs only Docker. The tests enter the container after the submission has ended. Tasks with several steps, Compose files or a GPU are left out and named; a variable a task reads from the environment (an API key) is used only when given with `--var`.
