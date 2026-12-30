@@ -469,7 +469,7 @@ What to check in the results and how to steer the run:
   `approve: bool`) plus optional text, a plain reply goes into the text field and the
   decision is filled with a constant (`load_notes` says which). O1 then plays every value of
   the decision field, also of one inside a field that is itself a model, one level down
-  (`task1.disposition`): its per-value mean is what a policy earns
+  (`routing.queue`): its per-value mean is what a policy earns
   without reading the task, shown as the lazy-policy reward. In O1, O2 and O3 the free-text
   field holds one neutral sentence (many graders score an empty text 0 before they read the
   rest), and a required list of ids (`cited_document_ids`) every id of that kind the task shows.

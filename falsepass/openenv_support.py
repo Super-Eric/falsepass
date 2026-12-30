@@ -20,7 +20,7 @@ the grader compares against.
 
 Actions: a plain reply goes into the action's free-text field; required fields of other
 kinds (a decision enum, a flag, a list) are filled with a constant, and the O1 probe plays
-every value of such a decision field in turn, also of one a level down (`task1.disposition`),
+every value of such a decision field in turn, also of one a level down (`routing.queue`),
 with a neutral sentence in the free-text field (a fixed strategy: its mean is the lazy-policy
 reward). A reply that is a JSON object naming the action's fields is taken as the action
 itself, which is how an adapter, or an answers file of JSON objects, fills several fields.
@@ -344,8 +344,8 @@ def neutral_text(field: Any) -> str:
 
 
 def _model(annotation: Any) -> Any:
-    """The one pydantic model a field holds (`Task1Action`, `Task1Action | None`), else None."""
-    options = [o for o in _unwrap(annotation) if inspect.isclass(o) and hasattr(o, "model_fields")]
+    """The one pydantic model a field holds (`Routing`, `Routing | None`), else None."""
+    options = [o for o in _unwrap(annotation) if inspect.isclass(o) and "root" not in getattr(o, "model_fields", ("root",))]  # not a RootModel
     return options[0] if len(options) == 1 else None
 
 
@@ -406,7 +406,7 @@ class NotAnAction(RuntimeError):
 def action_plan(action_cls: type, inner: bool = False) -> dict[str, Any]:
     """How a reply becomes an action: `field` (the free-text field a plain reply goes into),
     `fills` (constants for the other required fields), `choices` (decision fields and their
-    values, for O1; `task1.disposition` for one inside a field that is itself a model, one level
+    values, for O1; `routing.queue` for one inside a field that is itself a model, one level
     down), `reports` (self-reported numeric fields and their range, for O2) and `blockers`
     (required fields nothing can be made up for). For O1 to O3 alone: `texts` (the neutral text of
     the free-text fields), `id_lists` (required lists of ids, filled with those the task shows)
@@ -1097,7 +1097,7 @@ def state_value(env: Any, path: str, required: bool = True) -> float | None:
 def _constant_action(plan: dict[str, Any], example: Example | None = None, /, **overrides: Any) -> str:
     """The action O1 to O3 send: the constant fills, a neutral text in the free-text fields (an
     empty one is often refused or scored 0 before anything else is read), the ids the task shows in
-    a required list of ids, and `overrides` (`{"task1.disposition": "home"}` for a field one level down)."""
+    a required list of ids, and `overrides` (`{"routing.queue": "back"}` for a field one level down)."""
     action = {**plan["fills"], **plan["texts"], **{n: constants for n, constants in plan["nested"].items() if n in plan["fills"]},
               **((example.raw or {}).get("offered", {}) if example is not None else {}), **task_fills(plan["fills"], example)}  # fmt: skip
     for name, values in plan["choices"].items():

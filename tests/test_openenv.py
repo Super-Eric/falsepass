@@ -2023,6 +2023,7 @@ def test_neutral_text_keeps_to_the_field_and_a_required_model_is_filled():
         when: object
 
     assert openenv_support.action_plan(pydantic.create_model("Holder", opaque=(Opaque, ...)))["blockers"] == ["opaque"]
+    assert openenv_support.action_plan(pydantic.create_model("Rooted", names=(pydantic.RootModel[list[str]], ...)))["blockers"] == ["names"]
 
 
 def test_ids_are_taken_from_the_part_of_the_observation_the_field_names():
