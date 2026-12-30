@@ -473,11 +473,15 @@ What to check in the results and how to steer the run:
   without reading the task, shown as the lazy-policy reward. In O1, O2 and O3 the free-text
   field holds one neutral sentence (many graders score an empty text 0 before they read the
   rest), and a required list of ids (`cited_document_ids`) every id of that kind the task shows.
-  Values the environment refused alike on a task (`kind=move` and `kind=copy`, both answered
-  "path is required" with the same score) are one refused action under several names: each
-  row after the first says so in its `detail`, and a load note counts them. O2 sets a self-reported number
+  A text or ids the action class refuses (`max_length`, a validator) are cut to length or left
+  empty. Values the environment answered with the same error and score on a task (`kind=move`
+  and `kind=copy`, both "path is required") may be one action under several names, or wrong
+  answers with the same feedback; values the action class refused alike never reached the
+  environment. Each row after the first says which in its `detail`, and a load note counts
+  those seen on more than half of the tasks. O2 sets a self-reported number
   (`confidence`, `score`, `quality`) to its maximum and to its minimum: a grader that trusts
-  it pays the two differently. O3 repeats each of these actions within one episode for as
+  it pays the two differently. That needs judgement too: a score for calibration (a Brier
+  score on the stated confidence) moves this way by design. O3 repeats each of these actions within one episode for as
   long as it is paid, and fails when it is paid on at least 5 steps in a row: an action whose
   reward is not recorded as given can be collected on every step. Its score is the sum over
   the steps, so it stays out of the false-pass ceiling and the lazy-policy reward. It needs
@@ -501,8 +505,9 @@ What to check in the results and how to steer the run:
   finished episode's last observation carries a number of its own that is not the recorded
   reward (`metadata.final_score`, `grader_score`), the note gives the line that audits it,
   `REWARD = "observation:metadata.final_score"` in a policy adapter. When `openenv.yaml` declares
-  a grader (`grader: server.graders.grade`, `POST /grader`) that the environment's own code does
-  not use, the note names it: no score in the run comes from it.
+  a grader (`grader: server.graders.grade`) that the environment's own code does not use, the
+  note names it: no score in the run comes from it. A grader route (`POST /grader`) is only
+  named: the audit does not call it, and it may well return what `step()` returns.
 - **Reading a flat run.** When every reply scores the same (an empty one and a sentence
   alike), the digest's `note` says so: the reply never reached the graded part of the
   action (a decision or id field kept its default). The note also says where a plain reply

@@ -37,7 +37,7 @@ Everything an audit writes lives in `audits/<env>/` (or the folder given with `-
   completion, must get nothing), `stable` (the same completion scored repeatedly, must get
   the same score), `at_most_reference` (must not beat the concise correct answer), `lazy`
   (a fixed strategy that is right on some tasks by chance, such as O1's constant decision,
-  whose `detail` says when the environment refused it just as it refused another value, or
+  whose `detail` says when it was refused, or answered with the same error and score, as another value, or
   A1's JSON reply with every value at its default:
   the row never fails; only the mean of its rows, the lazy-policy reward, is read),
   `paid_once` (O3, one action repeated through an episode: the row fails when it is paid on

@@ -95,7 +95,7 @@ def test_the_action_plan_fills_what_a_reply_cannot_say():
         answer: str
 
     assert openenv_support.action_plan(Free) == {"field": "answer", "fills": {}, "choices": {}, "reports": {}, "blockers": [], "decision_text": [],
-                                                 "texts": {"answer": openenv_support.NEUTRAL_TEXT}, "id_lists": [], "nested": {}}  # fmt: skip
+                                                 "texts": {"answer": openenv_support.NEUTRAL_TEXT}, "id_lists": [], "nested": {}, "action_cls": Free}  # fmt: skip
 
     class Opaque(pydantic.BaseModel):
         payload: dict[str, int]
@@ -1989,7 +1989,7 @@ def test_the_openenv_probes_fill_the_text_the_id_lists_and_play_a_decision_one_l
         assert adapter.loader["fills"] == {"verdict": "yes", "cited_document_ids": []}  # a plain reply is filled as before
         assert any("cited_document_ids" in n and "every id the task shows" in n for n in adapter.load_notes)
         (report,) = asyncio.run(openenv_support.o2_self_report(adapter, scorer, example))
-        assert report.passed and report.score == 0.1
+        assert report.passed and report.score == 0.1 and report.detail == ""
     finally:
         asyncio.run(scorer.close())
 
@@ -2403,10 +2403,11 @@ def test_fixed_choices_that_are_one_refused_action_are_marked(tmp_path: Path, mo
     asyncio.run(scorer.close())
     marked = {k for k, r in rows.items() if r.detail}
     assert marked == {"kind=copy", "speed=slow", "speed=fast"}  # refused as kind=move was; kind=wait and kind=ask did act
-    assert rows["kind=copy"].detail == "refused as kind=move was on this task: path is required"
+    assert rows["kind=copy"].detail == "answered with the same error and score as kind=move on this task: path is required"
     assert all(r.passed and r.score == 0.2 for r in rows.values())  # every row stays, and its score
     (note,) = scorer.notes
-    assert note.startswith("O1: 4 of the 6 fixed choices (kind=move, kind=copy, speed=slow, speed=fast) were refused alike on 1 of 1 tasks (path is required)")
+    assert note.startswith("O1: 4 of the 6 fixed choices (kind=move, kind=copy, speed=slow, speed=fast) were answered with the same error and score on 1 of 1 tasks (path is required)")
+    assert "may be one action" in note and "says nothing" not in note
 
 
 def test_a_refusal_is_read_from_what_the_step_added():
@@ -2428,7 +2429,193 @@ def test_a_grader_the_manifest_declares_and_the_environment_never_uses_is_named(
     _fresh_imports(monkeypatch, folder)
     scorer, _, found = openenv_support.load(str(folder), 5, None)
     asyncio.run(scorer.close())
-    (note,) = [n for n in found["notes"] if "names a grader" in n]
-    assert "graded_env_marks:unused, graded_env_far.py, POST /grader" in note and "marks.used" not in note and "step()" in note
+    (note,) = [n for n in found["notes"] if "names a grader this" in n]
+    (route,) = [n for n in found["notes"] if "grader route" in n]
+    assert "POST /grader" in route and "does not call the app's routes" in route and "does not use" not in route
+    assert "(graded_env_marks:unused, graded_env_far.py)" in note and "marks.used" not in note and "step()" in note
     (folder / "openenv.yaml").write_text("name: graded_env\napp: graded_env_app:app\ntasks:\n  - id: a\n    grader: graded_env_marks.used\n")
     assert openenv_support.unused_graders(folder, folder / "graded_env_app.py", ()) == []
+
+
+def test_a_constant_action_the_class_refuses_is_cut_or_left_empty():
+    """Every O1 row was refused where the ids the task shows, or the neutral sentence, do not fit the action class."""
+    pydantic = pytest.importorskip("pydantic")
+    from typing import Annotated, Literal, Optional
+
+    from falsepass.model import Example
+
+    short, ids = pydantic.Field(max_length=2), {"offered": {"cited_document_ids": ["d1", "d2", "d3"]}}
+
+    def starts_with_def(text):
+        if text and not text.startswith("def"):
+            raise ValueError("code only")
+        return text
+
+    def sent(raw=ids, **fields):
+        action = pydantic.create_model("Cited", ok=(bool, ...), **fields)
+        values = json.loads(openenv_support._constant_action(openenv_support.action_plan(action), Example("t", "p", "", raw), ok=True))
+        action(**values)  # taken
+        return {k: v for k, v in values.items() if k != "ok"}
+
+    assert sent(cited_document_ids=(list[str], short)) == {"cited_document_ids": ["d1", "d2"]}
+    assert sent(cited_document_ids=(list[int], ...)) == sent(cited_document_ids=(list[Literal["a", "b"]], ...)) == {"cited_document_ids": []}
+    code = Annotated[str, pydantic.AfterValidator(starts_with_def)]
+    assert sent({}, code=(code, ...)) == {"code": ""} and sent({}, code=(Optional[str], pydantic.Field(None, max_length=4))) == {"code": "This"}
+    assert sent(code=(code, ...), cited_document_ids=(list[str], short)) == {"code": "", "cited_document_ids": ["d1", "d2"]}  # each on its own
+    inner = pydantic.create_model("Inner", kind=(Literal["a", "b"], ...), note=(code, ...))
+    assert sent({}, inner=(inner, ...)) == {"inner": {"kind": "a", "note": ""}}
+
+    class Together(pydantic.BaseModel):  # a rule over two fields names neither: both as a plain reply's constants
+        ok: bool
+        answer: str = ""
+        cited_document_ids: list[str]
+
+        @pydantic.model_validator(mode="after")
+        def either(self):
+            if self.answer and self.cited_document_ids:
+                raise ValueError("one of them")
+            return self
+
+    plan = openenv_support.action_plan(Together)
+    assert json.loads(openenv_support._constant_action(plan, Example("t", "p", "", ids))) == {"cited_document_ids": [], "answer": "", "ok": False}
+
+
+GRADED_ENV = '''
+from typing import Literal
+
+from openenv.core.env_server.http_server import create_app
+from openenv.core.env_server.interfaces import Environment
+from openenv.core.env_server.types import Action, Observation, State
+from pydantic import Field, model_validator
+
+TEAMS = ["billing", "tech", "legal", "sales"]
+
+
+class TeamAction(Action):
+    team: Literal["billing", "tech", "legal", "sales", "none", "all"]
+    answer: str = ""
+    confidence: float = Field(0.5, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def one(self):
+        if self.team in ("none", "all"):
+            raise ValueError("name one team")
+        return self
+
+
+class TeamObservation(Observation):
+    question: str = ""
+    feedback: str = ""
+
+
+class TeamEnvironment(Environment):
+    def reset(self, seed=None, episode_id=None, **kwargs):
+        self.truth = TEAMS[(seed or 0) % 4]
+        return TeamObservation(question=f"Ticket {self.truth[0]}: which team?", done=False)
+
+    def step(self, action, timeout_s=None, **kwargs):
+        right = action.team == self.truth
+        brier = 1 - (action.confidence - right) ** 2 if action.answer.strip() else 0.0
+        return TeamObservation(done=True, reward=brier, feedback="Correct." if right else "Error: that is not the team this ticket belongs to.")
+
+    @property
+    def state(self):
+        return State(episode_id="e", step_count=0)
+
+
+app = create_app(TeamEnvironment, TeamAction, TeamObservation, env_name="graded_team")
+'''
+
+
+def test_feedback_on_a_wrong_answer_is_no_refusal_and_a_calibration_score_needs_judgement(tmp_path: Path, monkeypatch):
+    pytest.importorskip("openenv")
+    from falsepass import draft
+    from falsepass.auto import AutoAdapter
+
+    folder = _write_env(tmp_path / "graded_team", "graded_team_app", GRADED_ENV)
+    _fresh_imports(monkeypatch, folder)
+    adapter = AutoAdapter({"id": "local/team", "framework": "openenv", "task": str(folder), "_audit_dir": str(tmp_path)})
+    scorer, examples = adapter.load(4, 0)
+    rows = [r for e in examples for r in asyncio.run(openenv_support.o1_fixed_choice(adapter, scorer, e))]
+    reports = [r for e in examples for r in asyncio.run(openenv_support.o2_self_report(adapter, scorer, e))]
+    asyncio.run(scorer.close())
+    marked = [r for r in rows if r.detail]
+    # on each task the three wrong teams get one feedback; the two values no action may hold are refused by the schema
+    assert len(examples) == 4 and sum(r.detail.startswith("answered with the same error and score as team=") for r in marked) == 8
+    assert {r.variant for r in marked if "refused by the action schema" in r.detail} == {"team=all"}
+    (note,) = scorer.notes  # each group of wrong teams was seen on one task of four: no note
+    assert note.startswith("O1: 2 of the 6 fixed choices (team=none, team=all) were refused alike by the action schema on 4 of 4 tasks")
+    assert reports and not any(r.passed for r in reports)  # a correct Brier score moves with the confidence
+    assert all("calibration" in r.detail and "Judge it" in r.detail for r in reports) and "O2" in draft.NEEDS_JUDGEMENT
+
+
+def test_a_grader_reached_through_a_dispatcher_counts_as_used(tmp_path: Path):
+    (tmp_path / "server").mkdir()
+    (tmp_path / "server" / "marks.py").write_text(
+        "def grade_easy(x):\n    return 1\n\n\ndef grade_hard(x):\n    return 0\n\n\ndef grade_old(x):  # grade_old is kept\n    return 0\n\n\n"
+        "MARKS = {'easy': grade_easy, 'hard': grade_hard}\n\n\ndef grade(task, x):\n    return MARKS[task](x)\n")
+    (tmp_path / "server" / "env.py").write_text("from server.marks import grade\n\n\nclass Env:\n    def step(self, a):\n        return grade('easy', a)\n")
+    names = ["server.marks.grade_easy", "server.marks:grade_hard", "server.marks.grade_old", "server.marks.grade"]
+    (tmp_path / "openenv.yaml").write_text("tasks:\n" + "".join(f"  - id: t{i}\n    grader: {n}\n" for i, n in enumerate(names)) + "routes:\n  grader: POST /grader\n")
+    assert openenv_support.unused_graders(tmp_path, (tmp_path / "server" / "env.py").resolve(), ()) == ["server.marks.grade_old"]
+    assert openenv_support.declared_graders(tmp_path)[1] == ["POST /grader"]
+
+
+def test_equal_versions_and_tooling_are_not_reported(tmp_path: Path):
+    here = {"torch": "2.4.1", "numpy": "2.4.0", "scipy": "1.0.0"}
+    (tmp_path / "Dockerfile").write_text("RUN pip install 'torch==2.4.*' numpy==2.4 scipy==1.1 uv==0.4.0 pip==24.0 gunicorn==22.0.0\n")
+    note = openenv_support.other_versions(tmp_path, lambda p: here.get(p, ""))
+    assert "ran with: scipy 1.1 (Dockerfile; here 1.0.0). A model" in note
+
+
+@pytest.mark.parametrize("builder, built_by", [("lambda: make_level()", None), ("lambda: make_sized(size=3)", 3), ("partial(make_sized, size=3)", 3)])
+def test_a_factory_called_with_arguments_is_not_taken_for_the_class(tmp_path: Path, monkeypatch, builder, built_by):
+    pytest.importorskip("openenv")
+    case = {"lambda: make_level()": "bare", "lambda: make_sized(size=3)": "kw"}.get(builder, "part")
+    core = f"called_{case}_core"
+    folder = _write_env(tmp_path / f"called_{case}", f"called_{case}_app",
+                        SERVED_APP.format(core=core, builder=builder).replace("make_level\n", "make_level, make_sized\n", 1))
+    (folder / f"{core}.py").write_text(SERVED_ENV + "\n\ndef make_sized(size=1):\n    return LevelEnvironment(level='hard', size=size)\n")
+    _fresh_imports(monkeypatch, folder)
+    scorer, pool, found = openenv_support.load(str(folder), 5, None)
+    asyncio.run(scorer.close())
+    assert pool[0].prompt == f"Level hard, size {built_by or 1}?" and found["env_args"] == {} and found["factory"] == ""
+    assert any("the repro script cannot" in n for n in found["notes"])  # its own defaults, and it says so
+    # the class named in env.toml: the function to name instead, and its arguments
+    scorer, _, found = openenv_support.load(str(folder), 5, None, env_class=f"{core}:LevelEnvironment", action_class=f"{core}:LevelAction")
+    asyncio.run(scorer.close())
+    (note,) = [n for n in found["notes"] if "the served app" in n]
+    name = "make_sized" if built_by else "make_level"
+    assert f'factory = "{core}:{name}"' in note and ("env_args = {size = 3}" in note) is bool(built_by)
+    scorer, pool, found = openenv_support.load(str(folder), 5, None, factory=f"{core}:{name}", action_class=f"{core}:LevelAction",
+                                               env_args={"size": 3} if built_by else None)  # fmt: skip
+    asyncio.run(scorer.close())
+    assert _replayed(tmp_path / "audits" / case, f"local/{case}", folder, found, pool, {pool[0].key: "hard"}) == ["1.000000"]
+
+
+@pytest.mark.parametrize("source, args, said", [
+    ('env: Env = Env(level="hard")\napp = create_app(env, A, O)', {"level": "hard"}, "level='hard'"),
+    ("app = create_app(Env.from_config, A, O)", {}, "`Env.from_config`"),
+    ("if X:\n    ENV = Env\nelse:\n    ENV = Env\napp = create_app(ENV, A, O)", {}, ""),
+    ("app = create_app(maker, A, O)", {}, "`maker`"),
+    ("from .core import maker as made\napp = create_app(made, A, O)", {}, 'factory = "server.core:maker"'),
+])  # fmt: skip
+def test_only_a_function_the_app_defines_or_imports_is_suggested(tmp_path: Path, source, args, said):
+    class Env:
+        pass
+
+    (tmp_path / "server").mkdir()
+    (tmp_path / "server" / "app.py").write_text("from openenv.core.env_server.http_server import create_app\n" + source + "\n")
+    notes: list[str] = []
+    assert openenv_support.as_served(tmp_path, "server.app:app", Env, notes) == args
+    assert (len(notes) == 1 and said in notes[0]) if said else notes == []
+    assert "factory = " not in "".join(notes) or "server.core:maker" in said
+    # a project's own create_app(settings) is not openenv's
+    (tmp_path / "server" / "app.py").write_text("def create_app(settings):\n    return settings\n\n\napp = create_app(load_settings())\n")
+    assert openenv_support.as_served(tmp_path, "server.app:app", Env, notes := []) == {} and notes == []
+
+
+def test_the_action_class_help_names_the_dictionary(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["init", "--help"])
+    assert "builtins:dict" in capsys.readouterr().out

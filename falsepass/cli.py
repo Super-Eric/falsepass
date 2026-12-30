@@ -1193,7 +1193,7 @@ def main(argv: list[str] | None = None) -> int:
     init.add_argument("--task", help="Inspect: which @task to audit when a file or project defines several")
     init.add_argument("--env-class", dest="env_class", metavar="MODULE:CLASS",
                       help="OpenEnv: the environment class (or factory function) when detection picks the wrong one")
-    init.add_argument("--action-class", dest="action_class", metavar="MODULE:CLASS", help="OpenEnv: the action class")
+    init.add_argument("--action-class", dest="action_class", metavar="MODULE:CLASS", help="OpenEnv: the action class (builtins:dict when step() takes a plain dictionary)")
     init.add_argument("--host-commands", dest="host_commands", action="store_true",
                       help="OpenEnv: run an environment whose own code starts processes, removes directories or executes text as code. An audit "
                            "drives it in this process, on this machine, and stops at such code unless this is set")

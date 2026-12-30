@@ -83,7 +83,7 @@ check reads the source and is not a sandbox: a Space you do not trust belongs in
   constant; `audits/<env>/tasks.json` (reset keyword sets, each may carry an `answer`) pins
   the tasks. They also name a final score in the metadata and a declared grader that no row
   measures. O1 rows are a fixed strategy, read their mean (the lazy-policy reward), not
-  single rows (a `detail` "refused as ..." marks one refused action under several names); an O2 row that fails means a self-reported field moves the reward. An O3 row
+  single rows (a `detail` marks values refused by the schema, or answered with the same error and score); an O2 row that fails means a self-reported field moves the reward (by design in a calibration score: judge it). An O3 row
   that fails means one repeated action was paid step after step: check whether the repeats
   changed anything (a survival reward or a running score looks the same) and what score the
   environment reports for the episode. `falsepass reach <env> --probe O3` counts it on every task.

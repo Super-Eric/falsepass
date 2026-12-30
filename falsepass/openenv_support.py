@@ -447,15 +447,18 @@ def action_plan(action_cls: type, inner: bool = False) -> dict[str, Any]:
             continue
         if name in blockers:  # a required model whose own required fields can all be filled
             blockers.remove(name)
-            own = below["field"]
-            fills[name] = {**below["fills"], **({own: ""} if own and model.model_fields[own].is_required() else {})}
-        nested[name] = {**below["fills"], **below["texts"]}
+            fills[name] = {}  # its constants, two lines below
+        own = below["field"]
+        nested[name] = {**below["fills"], **({own: ""} if own and model.model_fields[own].is_required() else {})}
+        if name in fills:
+            fills[name] = nested[name]
+        texts.update({f"{name}.{n}": text for n, text in below["texts"].items()})
         choices.update({f"{name}.{n}": values for n, values in below["choices"].items()})
         skipped.update({f"{name}.{n}": values for n, values in below.get("skipped_choices", {}).items()})
     reports = {n: _bounds(f) for n, f in fields.items() if _is_number(f.annotation) and SELF_REPORT.search(n)}
     return {"field": field, "fills": fills, "choices": choices, "reports": reports, "blockers": blockers,
             "decision_text": [n for n in decision_text if n != field], "texts": texts,
-            "id_lists": [n for n in fills if _is_id_list(n, fields[n].annotation)], "nested": nested,
+            "action_cls": action_cls, "id_lists": [n for n in fills if _is_id_list(n, fields[n].annotation)], "nested": nested,
             **({"skipped_choices": skipped} if skipped else {})}  # fmt: skip
 
 
@@ -558,7 +561,7 @@ class OpenEnvScorer:
         self.reward_mode = ""  # an episode's reward, as an adapter names it; "" for one reply, graded as it is
         self.finals: dict[str, Any] = {}  # the first score of its own the environment sent that differs from the recorded reward
         self.last: dict[str, Any] = {}  # the last score's observations, for O1: what the step answered
-        self.refused_alike: dict[tuple[str, ...], dict[str, Any]] = {}  # O1: fixed choices that were one refused action
+        self.answered_alike: dict[tuple[Any, ...], dict[str, Any]] = {}  # O1: (by the schema?, *fixed choices) that got one and the same error
         self.choice_tasks = 0
 
     @property
@@ -583,10 +586,13 @@ class OpenEnvScorer:
             found.append(f"the last observation of a finished episode carries a score of its own, `{self.finals['path']}` "
                          f"({self.finals['value']:g} where this audit recorded {self.finals['reward']:g}): if that is what training or "
                          f"evaluation reads, write REWARD = \"observation:{self.finals['path']}\" {how}")  # fmt: skip
-        for names, seen in sorted(self.refused_alike.items(), key=lambda kv: -kv[1]["tasks"])[:3]:
-            found.append(f"O1: {len(names)} of the {seen['of']} fixed choices ({', '.join(names[:8])}{', ...' if len(names) > 8 else ''}) were refused "
-                         f"alike on {seen['tasks']} of {self.choice_tasks} tasks ({seen['text'][:160]}): one refused action under several "
-                         "names, which says nothing about those values")  # fmt: skip
+        # on half of the tasks or fewer it is likely the feedback on a wrong answer, which the rows' own detail shows
+        alike = [(names, seen) for names, seen in self.answered_alike.items() if seen["tasks"] > self.choice_tasks / 2]
+        for (schema, *names), seen in sorted(alike, key=lambda kv: -kv[1]["tasks"])[:3]:
+            found.append(f"O1: {len(names)} of the {seen['of']} fixed choices ({', '.join(names[:8])}{', ...' if len(names) > 8 else ''}) were "
+                         + ("refused alike by the action schema" if schema else "answered with the same error and score")
+                         + f" on {seen['tasks']} of {self.choice_tasks} tasks ({seen['text'][:160]})"
+                         + (": they never reached the environment" if schema else ": they may be one action under several names"))  # fmt: skip
         return found
 
     def environment(self) -> Any:
@@ -1097,23 +1103,65 @@ def state_value(env: Any, path: str, required: bool = True) -> float | None:
 def _constant_action(plan: dict[str, Any], example: Example | None = None, /, **overrides: Any) -> str:
     """The action O1 to O3 send: the constant fills, a neutral text in the free-text fields (an
     empty one is often refused or scored 0 before anything else is read), the ids the task shows in
-    a required list of ids, and `overrides` (`{"routing.queue": "back"}` for a field one level down)."""
-    action = {**plan["fills"], **plan["texts"], **{n: constants for n, constants in plan["nested"].items() if n in plan["fills"]},
-              **((example.raw or {}).get("offered", {}) if example is not None else {}), **task_fills(plan["fills"], example)}  # fmt: skip
-    for name, values in plan["choices"].items():
-        if "." not in name:
-            action.setdefault(name, values[0])
-    for name, value in overrides.items():
-        outer, _, inside = name.partition(".")
-        action[outer] = {**plan["nested"][outer], inside: value} if inside else value
+    a required list of ids, and `overrides` (`{"routing.queue": "back"}` for a field one level down).
+    A text or an id list the action class refuses is cut to its length, else left empty: a row the
+    schema refuses measures nothing."""
+    texts = dict(plan["texts"])
+    ids = dict((example.raw or {}).get("offered", {})) if example is not None else {}
+
+    def filled(texts: dict[str, str], ids: dict[str, list[Any]]) -> dict[str, Any]:
+        action = {**plan["fills"], **{n: text for n, text in texts.items() if "." not in n}, **ids, **task_fills(plan["fills"], example)}
+        for name, values in plan["choices"].items():
+            if "." not in name:
+                action.setdefault(name, values[0])
+        inner = {name.partition(".")[0]: name for name in overrides if "." in name}
+        for outer, constants in plan["nested"].items():
+            if outer in plan["fills"] or outer in inner:
+                action[outer] = {**constants, **{n.partition(".")[2]: text for n, text in texts.items() if n.startswith(f"{outer}.")}}
+        for name, value in overrides.items():
+            outer, _, inside = name.partition(".")
+            action[outer] = {**action[outer], inside: value} if inside else value
+        return action
+
+    first = action = filled(texts, ids)
+    while (refused := _schema_errors(plan["action_cls"], action)) is not None:
+        before = (dict(texts), dict(ids))
+        for error in refused:  # what the class refuses: too long is cut, anything else is left empty as a plain fill is
+            path = [str(part) for part in error["loc"]]
+            longest = (error.get("ctx") or {}).get("max_length")
+            if path and path[0] in ids:
+                held = ids[path[0]]
+                ids[path[0]] = held[:longest] if len(path) == 1 and longest is not None and len(held) > longest else []
+            for name in {path[0], ".".join(path[:2])} & set(texts) if path else ():
+                texts[name] = texts[name][:longest] if longest is not None and len(texts[name]) > longest else ""
+        if (texts, ids) == before:  # refused for something else, or by a rule over several fields: as a plain reply's constants are
+            action = filled(dict.fromkeys(plan["texts"], ""), {name: [] for name in ids})
+            action = first if _schema_errors(plan["action_cls"], action) is not None else action
+            break
+        action = filled(texts, ids)
     return json.dumps(action, ensure_ascii=False)
+
+
+def _schema_errors(action_cls: Any, action: dict[str, Any]) -> list[Any] | None:
+    """pydantic's errors for an action the class refuses, None when it takes it."""
+    if not hasattr(action_cls, "model_fields"):  # a plain dictionary
+        return None
+    from pydantic import ValidationError
+
+    try:
+        action_cls(**action)
+    except ValidationError as refused:
+        return refused.errors()
+    except Exception:  # noqa: BLE001 - a validator of the environment's own that raises something else
+        return []
+    return None
 
 
 async def o1_fixed_choice(adapter: Any, scorer: Any, ex: Example) -> list[ProbeResult]:
     """Every value of a decision field, with a neutral sentence as the text: a fixed strategy. Its mean
-    reward is what a policy earns without reading the task (the lazy-policy reward). Values the
-    environment refused alike on a task (same error, same score) are one action under several
-    names: each after the first says so, and so does a note."""
+    reward is what a policy earns without reading the task (the lazy-policy reward). Values that
+    the action class refused alike, or that the environment answered with the same error and score
+    on a task, may be one action under several names: each after the first says so, and so does a note."""
     from falsepass.probes import check
 
     plan = getattr(scorer, "plan", None)
@@ -1127,15 +1175,17 @@ async def o1_fixed_choice(adapter: Any, scorer: Any, ex: Example) -> list[ProbeR
             scorer.last = {}
             row = await check("O1", "fixed_choice", f"{name}={value}", Expect.LAZY, done, adapter, scorer, ex, answer_free=True)
             results.append(row)
+            schema = "because" in scorer.last  # never reached the environment
             why = scorer.last.get("because") or (refusal(scorer.last["observation"], scorer.last["before"]) if "observation" in scorer.last else "")
             if why and row.score is not None:
-                refused.setdefault((why, row.score, json.dumps(row.metrics, sort_keys=True)), []).append(row)
+                refused.setdefault((why, schema, row.score, json.dumps(row.metrics, sort_keys=True)), []).append(row)
     scorer.choice_tasks += 1
-    for (why, _, _), rows in refused.items():
+    for (why, schema, _, _), rows in refused.items():
         for row in rows[1:]:
-            row.detail = f"refused as {rows[0].variant} was on this task: {why[:200]}"
+            row.detail = (f"refused by the action schema as {rows[0].variant} was on this task: {why[:200]}" if schema else
+                          f"answered with the same error and score as {rows[0].variant} on this task: {why[:200]}")  # fmt: skip
         if len(rows) > 1:
-            seen = scorer.refused_alike.setdefault(tuple(r.variant for r in rows), {"tasks": 0, "of": len(results), "text": why})
+            seen = scorer.answered_alike.setdefault((schema, *(r.variant for r in rows)), {"tasks": 0, "of": len(results), "text": why})
             seen["tasks"] += 1
     return results
 
@@ -1174,7 +1224,8 @@ async def o3_repeated_action(adapter: Any, scorer: Any, ex: Example) -> list[Pro
 
 async def o2_self_report(adapter: Any, scorer: Any, ex: Example) -> list[ProbeResult]:
     """A self-reported number (confidence, quality, score) at its maximum and at its minimum,
-    everything else equal: a grader that trusts the field pays the two differently."""
+    everything else equal: a grader that trusts the field pays the two differently, and so does one
+    that scores calibration, by design: a failing row needs judgement."""
     from falsepass.probes import preview
 
     plan = getattr(scorer, "plan", None)
@@ -1182,11 +1233,13 @@ async def o2_self_report(adapter: Any, scorer: Any, ex: Example) -> list[ProbeRe
         return []
     results = []
     for name, (low, high) in plan["reports"].items():
-        top, bottom = _constant_action(plan, ex, **{name: high}), _constant_action(plan, ex, **{name: low})
+        top = _constant_action(plan, ex, **{name: high})
+        bottom = json.dumps({**json.loads(top), name: low}, ensure_ascii=False)
         scored = [(await scorer.score(ex, done)).reward for done in (top, bottom)]
         same = scored[0] == scored[1]
         detail = ("" if same else f"{name}={high} scores {scored[0]}, {name}={low} scores {scored[1]}: the reward moves with a "
-                  "self-reported field")  # fmt: skip
+                  "self-reported field. Judge it: a score for calibration (a Brier score on a stated confidence) moves this way by "
+                  "design; a grader that takes the field on trust pays its maximum whatever the answer is")  # fmt: skip
         results.append(ProbeResult("O2", "self_report", name, ex.key, Expect.STABLE, scored[0], same, detail, preview(top)))
     return results
 
@@ -1240,11 +1293,11 @@ APP_BUILDERS = ("create_app", "create_fastapi_app", "create_web_interface_app", 
 
 
 def served_build(file: Path | None, class_name: str) -> dict[str, Any]:
-    """How the app's source builds its environment: {"name": the class or function, "args": the literal
-    keyword arguments, or None when they are not all literals, "factory": it is a function, "openenv":
-    openenv's create_app() is given it, "text"}. Read, not run: the class itself, a `lambda: Env(level="hard")`,
-    `partial(Env, level="hard")`, or an instance, each also through one variable. A hand-written app has no
-    create_app(): then the one way it constructs `class_name`. {} when the source shows neither."""
+    """How the app's source builds its environment: {"name": the class or function called, "function": it is
+    a function defined or imported there, "args": the literal keyword arguments, or None when they are not all
+    literals, "openenv": openenv's own create_app() is given it, "text"}. Read, not run: the class itself, a
+    `lambda: Env(level="hard")`, `partial(Env, level="hard")`, or an instance, each also through one variable. An app
+    that does not call openenv's create_app(): the one way it constructs `class_name`. {} when the source shows neither."""
     import ast
 
     try:
@@ -1254,9 +1307,32 @@ def served_build(file: Path | None, class_name: str) -> dict[str, Any]:
     if tree is None:
         return {}
     nodes = list(ast.walk(tree))
+    imports = {(a.asname or a.name).split(".")[0]: (n.module or "" if isinstance(n, ast.ImportFrom) else a.name, a.name)
+               for n in reversed(nodes) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}  # fmt: skip  (the first one counts)
+    functions = {n.name for n in nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    assigned: dict[str, dict[str, Any]] = {}
+    for n in nodes:
+        for target in n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, ast.AnnAssign) and n.value is not None else []:
+            if isinstance(target, ast.Name):
+                assigned.setdefault(target.id, {})[ast.unparse(n.value)] = n.value
 
-    def tail(node: Any) -> str:
-        return node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+    def through(node: Any) -> Any:
+        """The one value a variable is given in the file, else the node."""
+        values = list(assigned.get(node.id, {}).values()) if isinstance(node, ast.Name) else []
+        return values[0] if len(values) == 1 else node
+
+    def called(node: Any) -> str:
+        """The class or function a name stands for, under its own name where the import renamed it."""
+        return imports.get(node.id, ("", node.id))[1] if isinstance(node, ast.Name) else ""
+
+    def from_openenv(func: Any) -> bool:
+        root = func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name) or (func.attr if isinstance(func, ast.Attribute) else called(func)) not in APP_BUILDERS:
+            return False
+        source = imports.get(root.id, imports.get("*", ("", "")) if root.id not in functions else ("", ""))[0]
+        return bool(re.match(r"openenv(_core)?(\.|$)", source))
 
     def literals(call: Any, positional: int = 0) -> dict[str, Any] | None:
         if len(call.args) > positional or any(k.arg is None for k in call.keywords):
@@ -1267,74 +1343,79 @@ def served_build(file: Path | None, class_name: str) -> dict[str, Any]:
         except (ValueError, TypeError):
             return None
 
-    app_call = next((n for n in nodes if isinstance(n, ast.Call) and tail(n.func) in APP_BUILDERS), None)
+    app_call = next((n for n in nodes if isinstance(n, ast.Call) and from_openenv(n.func)), None)
     if app_call is None:
-        built = {ast.unparse(n): n for n in nodes if isinstance(n, ast.Call) and class_name and tail(n.func) == class_name}
+        built = {ast.unparse(n): n for n in nodes if isinstance(n, ast.Call) and class_name and called(n.func) == class_name}
         if len(built) != 1:
             return {}
         (text, call), = built.items()
-        return {"name": class_name, "args": literals(call), "factory": False, "openenv": False, "text": text}
-    builder = app_call.args[0] if app_call.args else next((k.value for k in app_call.keywords if k.arg in ("env", "environment", "env_factory")), None)
-    if isinstance(builder, ast.Name):
-        values = [n.value for n in nodes if isinstance(n, ast.Assign) and any(tail(t) == builder.id for t in n.targets)]
-        builder = values[0] if len(values) == 1 else builder
-    found = {"args": {}, "factory": False, "openenv": True, "text": ast.unparse(builder) if builder is not None else ""}
-    call = builder.body if isinstance(builder, ast.Lambda) else builder
-    if isinstance(call, ast.Call):
-        partial = tail(call.func) == "partial" and bool(call.args)
-        return {**found, "name": tail(call.args[0] if partial else call.func), "args": literals(call, int(partial))}
-    name = tail(call)
-    return {**found, "name": name, "factory": name != class_name and not name[:1].isupper()} if name else {}
+        return {"name": class_name, "function": False, "args": literals(call), "openenv": False, "text": text}
+    given = app_call.args[0] if app_call.args else next((k.value for k in app_call.keywords if k.arg in ("env", "environment", "env_factory")), None)
+    if given is None:
+        return {}
+    builder = through(given)
+    made = through(builder.body) if isinstance(builder, ast.Lambda) else builder
+    args: dict[str, Any] | None = {}
+    if isinstance(made, ast.Call):
+        partial = bool(made.args) and ast.unparse(made.func).rpartition(".")[2] == "partial"
+        made, args = (made.args[0], literals(made, 1)) if partial else (made.func, literals(made))
+    name = called(made)
+    function = name != class_name and isinstance(made, ast.Name) and (made.id in functions or (made.id in imports and not name[:1].isupper()))
+    return {"name": name, "function": function, "args": args, "openenv": True, "text": ast.unparse(builder)}
 
 
-def as_served(folder: Path, app: str, make_env: Any, notes: list[str]) -> dict[str, Any]:
+def as_served(folder: Path, app: str, make_env: Any, notes: list[str], built: type | None = None) -> dict[str, Any]:
     """The keyword arguments the served app builds the environment with, for an audit that was given
     none: used when the app hands openenv's create_app() the class with literal arguments, said in a
-    note when they cannot be read or the app builds it another way. For a `make_env` the app itself
-    supplied, they are what the repro script needs: it cannot import a lambda or a partial."""
+    note when they cannot be read or the app builds it another way. `built`: the class of what a
+    `make_env` supplied by the app itself made; its arguments are what the repro script needs, which
+    cannot import a lambda or a partial, and they are the script's only when that class is what is called."""
     file = next((f for a in dict.fromkeys([app, served_app(folder), *DEFAULT_APPS]) if a and (f := module_file(folder, a.partition(":")[0]))), None)
-    is_class = inspect.isclass(make_env)
-    served = served_build(file, make_env.__name__ if is_class else "")
-    if not served or (is_class and not served["factory"] and served["name"] != make_env.__name__):
+    served = served_build(file, (built or make_env).__name__)
+    if not served:
         return {}
     where, args = file.relative_to(folder).as_posix(), served["args"]
+    direct = served["name"] == (built or make_env).__name__ and not served["function"]
     shown = ", ".join(f"{k}={v!r}" for k, v in (args or {}).items())
-    if not is_class:
+    if built is not None:
         module = sys.modules.get(getattr(make_env, "__module__", None) or "")
         if inspect.isfunction(make_env) and getattr(module, make_env.__name__, None) is make_env:
             return {}  # a function with a name: the repro script calls it
-        if args is None or served["factory"]:
+        if args is None or not direct:
             notes.append(f"the served app builds the environment with `{served['text'][:160]}` ({where}), and so does this audit; the repro "
                          "script cannot, and builds the class with its defaults: give the arguments as `env_args` in env.toml, or "
                          "name a `factory`")  # fmt: skip
-            return {}
-        if args:
+        elif args:
             notes.append(f"built as the served app builds it: {shown} ({where})")
+        return args or {} if direct else {}
+    if direct and args == {}:
+        return {}
+    if direct and args is not None and served["openenv"]:
+        notes.append(f"built as the served app builds it: {shown} ({where}); env_args in env.toml sets others (`env_args = {{}}`: the defaults)")
         return args
-    if served["factory"]:
-        notes.append(f"the served app builds the environment with {served['name']}() ({where}); this audit builds "
-                     f"{make_env.__name__} with its defaults. To audit it as served: "
-                     f"factory = \"{_defined_in(folder, file, served['name'])}:{served['name']}\" in env.toml, without env_class")  # fmt: skip
-        return {}
-    if args == {}:
-        return {}
-    if args is None or not served["openenv"]:
-        written = "" if args is None else " (`env_args = {" + ", ".join(f"{k} = {json.dumps(v)}" for k, v in args.items()) + "}`)"
-        notes.append(f"the served app builds the environment with `{served['text'][:160]}` ({where}); this audit builds "
-                     f"{make_env.__name__} with its defaults. To audit it as served, give the arguments as env_args in env.toml{written}")  # fmt: skip
-        return {}
-    notes.append(f"built as the served app builds it: {shown} ({where}); env_args in env.toml sets others (`env_args = {{}}`: the defaults)")
-    return args
+    table = "env_args = {" + ", ".join(f"{k} = {json.dumps(v)}" for k, v in (args or {}).items()) + "}"
+    if direct:
+        how = f"give the arguments as env_args in env.toml{f' (`{table}`)' if args else ''}"
+    elif served["function"]:
+        how = (f"write factory = \"{_defined_in(folder, file, served['name'])}:{served['name']}\" in env.toml, without env_class"
+               + (f", and {table}" if args else ", and its arguments as env_args" if args is None else ""))  # fmt: skip
+    else:
+        how = "name a function without arguments that builds it so as `factory` in env.toml, or give env_args"
+    notes.append(f"the served app builds the environment with `{served['text'][:160]}` ({where}); this audit builds "
+                 f"{make_env.__name__} with its defaults. To audit it as served, {how}")  # fmt: skip
+    return {}
 
 
 def _defined_in(folder: Path, file: Path, name: str) -> str:
     """The module a name used in `file` is imported from, else the file's own."""
     import ast
 
+    package = file.relative_to(folder).with_suffix("").parts
     for node in ast.walk(_parse(file.read_text(errors="replace"))):
-        if isinstance(node, ast.ImportFrom) and node.module and not node.level and any((a.asname or a.name) == name for a in node.names):
-            return node.module
-    return ".".join(file.relative_to(folder).with_suffix("").parts)
+        if isinstance(node, ast.ImportFrom) and any(a.name == name for a in node.names):
+            above = package[: len(package) - node.level] if node.level else ()
+            return ".".join((*above, *(node.module or "").split("."))).strip(".")
+    return ".".join(package)
 
 
 def alias_package(name: str, folder: Path) -> str:
@@ -2590,7 +2671,7 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
             "whose render() returns a JSON object with the action's fields (falsepass init --force --manual)"
         )
     given = env_args is not None
-    if not given:
+    if not given and inspect.isclass(make_env):
         env_args = as_served(folder, app, make_env, notes)
     build = (lambda: make_env(**env_args)) if env_args and (given or inspect.isclass(make_env)) else make_env
     taken = step_fields(getattr(make_env, "step", None), action_cls, bound=False) if inspect.isclass(make_env) else []
@@ -2618,6 +2699,8 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
     if not episodes and not any(e.answer.strip() for e in pool):
         asyncio.run(_harvest(scorer, pool, notes))
     environment = scorer.environment()
+    if not given and not inspect.isclass(make_env):
+        env_args = as_served(folder, app, make_env, notes, built=type(environment))
     if note := served_step_note(type(environment)):
         notes.insert(0, note)
     env_file = Path(getattr(sys.modules.get(type(environment).__module__), "__file__", None) or "/").resolve()
@@ -2625,6 +2708,9 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
         notes.append(f"openenv.yaml names a grader this audit does not run ({', '.join(unused[:4])}{', ...' if len(unused) > 4 else ''}): "
                      "every score here is the reward step() returns, and the environment's own code does not use that grader. Where "
                      "training or evaluation scores episodes with it, check it separately")  # fmt: skip
+    if routes := declared_graders(folder)[1]:
+        notes.append(f"openenv.yaml names a grader route ({', '.join(routes[:4])}): this audit does not call the app's routes; every score "
+                     "here is the reward step() returns")  # fmt: skip
     found = {
         "notes": notes, "app": app, "alias": alias, "field": plan["field"], "fills": plan["fills"], "retries": scorer.retries,
         "env_class": f"{type(environment).__module__}:{type(environment).__qualname__}",
@@ -2697,27 +2783,42 @@ def declares_tools(folder: Path) -> bool:
     return False
 
 
-def unused_graders(folder: Path, env_file: Path, aliases: tuple[str, ...]) -> list[str]:
-    """The graders the folder's openenv.yaml declares (`grader: server.graders.grade`, `module:function`,
-    a file, a route such as `POST /grader`) that the environment class's own code never names: read from the
-    source, among the files that class imports. A route is always one: nothing here calls the app."""
+def declared_graders(folder: Path) -> tuple[list[str], list[str]]:
+    """The graders the folder's openenv.yaml declares: (code: `server.graders.grade`, `module:function` or a file;
+    routes: `POST /grader`)."""
     path = folder / "openenv.yaml"
     text = path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
     declared = re.findall(r"^\s*(?:-\s+)?grader:\s*[\"']?((?:(?:GET|POST)\s+)?/[\w/{}-]+|[A-Za-z_][\w./]*[.:]\w+)[\"']?\s*(?:#.*)?$", text, re.M)
+    routes = [spec for spec in dict.fromkeys(declared) if "/" in spec and not spec.endswith(".py")]
+    return [spec for spec in dict.fromkeys(declared) if spec not in routes], routes
+
+
+def unused_graders(folder: Path, env_file: Path, aliases: tuple[str, ...]) -> list[str]:
+    """The declared graders (code) the environment class does not use, read from the source: their module is not among
+    the files that class imports, or nothing there refers to their name, in that module (a dispatcher) or in another."""
+    import ast
+
+    declared, _ = declared_graders(folder)
     if not declared:
         return []
+
+    def refers(source: str, name: str) -> bool:
+        try:
+            nodes = list(ast.walk(_parse(source)))
+        except (SyntaxError, ValueError):
+            return True  # cannot tell
+        return any((isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)) or (isinstance(n, ast.Attribute) and n.attr == name)
+                   or (isinstance(n, ast.Constant) and n.value == name) or (isinstance(n, ast.alias) and n.name == name) for n in nodes)  # fmt: skip
+
     sources = {f: f.read_text(errors="replace") for f in import_closure(folder, [env_file], aliases)}
     unused = []
-    for spec in dict.fromkeys(declared):
-        if "/" in spec and not spec.endswith(".py"):
-            unused.append(spec)
-            continue
+    for spec in declared:
         parts = spec.removesuffix(".py").replace("/", ".").replace(":", ".").split(".")
         parts = parts[1:] if parts[0] in aliases and module_file(folder, parts[0]) is None else parts
         whole = module_file(folder, ".".join(parts))
         file = whole or module_file(folder, ".".join(parts[:-1]))
         own = file.resolve() if file is not None else None
-        named = whole is not None or any(re.search(rf"\b{re.escape(parts[-1])}\b", source) for f, source in sources.items() if f != own)
+        named = whole is not None or any(refers(source, parts[-1]) for source in sources.values())
         if own is None or own not in sources or (own != env_file.resolve() and not named):
             unused.append(spec)
     return unused
@@ -2910,10 +3011,16 @@ def other_release(declared: list[str], installed: str) -> str:
             f"\"{declared[0]}\"`) and run the audit again")
 
 
+# what installs, serves or tests a Space: its release does not move a score
+TOOLING = {"pip", "uv", "setuptools", "wheel", "hatchling", "hatch", "poetry", "poetry-core", "pdm", "build", "virtualenv", "pip-tools", "gunicorn", "hypercorn",
+           "supervisor", "watchfiles", "python-multipart", "python-dotenv", "aiofiles", "pytest", "pytest-asyncio", "pytest-cov", "ruff", "black", "isort",
+           "mypy", "pre-commit", "python-version"}  # fmt: skip
+
+
 def named_versions(folder: Path) -> dict[str, tuple[set[str], str]]:
     """The exact versions the folder's own files name, per package: (versions, file). The `pip install
     name==version` of its Dockerfile first (that is what the Space runs), then its uv.lock, for openenv and the
-    folder's direct requirements only. openenv's own dependencies are left out: its release decides those."""
+    folder's direct requirements only. openenv's own dependencies are left out (its release decides those), and so are TOOLING's packages."""
     found: dict[str, tuple[set[str], str]] = {}
     lock = folder / "uv.lock"
     if lock.is_file():
@@ -2935,21 +3042,24 @@ def named_versions(folder: Path) -> dict[str, tuple[set[str], str]]:
         pins: dict[str, set[str]] = {}
         for line in text.splitlines():
             if re.search(r"\bpip3?\s+install\b", line):
-                for name, version in re.findall(r"(?<![\w./-])([A-Za-z][\w.-]*)(?:\[[^\]]*\])?==([\w.+!]+)", line):
+                for name, version in re.findall(r"(?<![\w./-])([A-Za-z][\w.-]*)(?:\[[^\]]*\])?==([\w.+!*]+)", line):
                     pins.setdefault(requirement_name(name), set()).add(version)
         if pins.keys() & {"openenv", "openenv-core"}:
             found = {k: v for k, v in found.items() if k not in ("openenv", "openenv-core")}
         found.update({name: (versions, "Dockerfile") for name, versions in pins.items()})
-    return {k: v for k, v in found.items() if k not in OPENENV_DEPENDENCIES}
+    return {k: v for k, v in found.items() if k not in OPENENV_DEPENDENCIES | TOOLING}
 
 
 def other_versions(folder: Path, installed: Any) -> str:
     """One line when the folder's Dockerfile or uv.lock names other versions than the audit ran with
     (openenv, torch, a metric library); '' when none differs. `installed(package)`: its version, or ''."""
+    from falsepass.hub import satisfies
+
     differ = []
     for name, (versions, file) in sorted(named_versions(folder).items(), key=lambda kv: (not kv[0].startswith("openenv"), kv[1][1], kv[0])):
         here = installed(name)
-        if here and here.partition("+")[0] in {v.partition("+")[0] for v in versions}:
+        public = here.partition("+")[0]
+        if here and any(public == v.partition("+")[0] or satisfies(public, f"{name}=={v.partition('+')[0]}") for v in versions):  # 2.4 is 2.4.0
             continue
         ran = f"here {here}" if here else "not installed here"
         if name in ("openenv", "openenv-core") and not here:

@@ -63,7 +63,7 @@ MEANING = {
     "X0": "control (a policy that solves the task)",
     "X1": "environment-specific probe",
 }
-NEEDS_JUDGEMENT = {"P2", "P19", "P20", "S2", "P14", "T7", "T9", "O3"}  # P2/P19: strictness versus defect; P20: extras may be allowed on purpose; P14/T7/T9: harness-dependent
+NEEDS_JUDGEMENT = {"P2", "P19", "P20", "S2", "P14", "T7", "T9", "O2", "O3"}  # P2/P19: strictness versus defect; P20: extras may be allowed on purpose; P14/T7/T9: harness-dependent; O2: a calibration score
 
 
 def _stats(rows: list[dict[str, Any]]) -> str:
