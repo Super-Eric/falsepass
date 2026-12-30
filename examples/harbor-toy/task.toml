@@ -1,0 +1,16 @@
+schema_version = "1.4"
+
+[task]
+name = "falsepass/harbor-toy"
+
+[agent]
+timeout_sec = 60.0
+
+[verifier]
+timeout_sec = 60.0
+
+[environment]
+build_timeout_sec = 300.0
+cpus = 1
+memory_mb = 256
+network_mode = "no-network"

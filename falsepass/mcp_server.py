@@ -41,13 +41,16 @@ Offline = Annotated[bool, _arg("read Hugging Face datasets from the local cache 
 INSTRUCTIONS = """\
 falsepass checks the reward code of RL environments and eval tasks (verifiers / Prime
 Intellect Environments Hub, OpenEnv / Hugging Face Spaces, Inspect AI, HUD, and plain reward
-functions written for TRL's GRPOTrainer; published or in a local folder): it scores
+functions written for TRL's GRPOTrainer; published or in a local folder) and container tasks
+in Harbor's format: it scores
 completions whose correctness is known
 (the reference, an empty reply, a wrong answer in perfect format, an answer that is then
 denied, ...) with the environment's own grader and reports every disagreement.
 
 Typical flow: falsepass_init (Hub slug or local folder) -> falsepass_audit -> read
-`failing` and `headline` -> falsepass_repro for anything worth confirming -> read the
+`failing` and `headline` -> falsepass_tasks and falsepass_replies (read a few tasks, write
+wrong and correct replies for them: the probes cannot know what a task asks) ->
+falsepass_repro for anything worth confirming -> read the
 reward code -> falsepass_draft for a report skeleton -> falsepass_upstream and
 falsepass_verify_fix when a fix is going upstream. Start with falsepass_scan when you
 only have source code.
@@ -78,7 +81,10 @@ def _run(args: list[str], workdir: str, timeout: int = 3600) -> dict[str, Any]:
 # restarted server (or a person) can still see it.
 _jobs: dict[str, subprocess.Popen] = {}
 RESULT_FILE = {"audit": "probe-results.json", "reach": "reach/latest.json", "repro": "repro-run.json",
-               "verify-fix": "verify-fix.txt"}
+               "verify-fix": "verify-fix.txt", "tasks": "replies/tasks.json", "replies": "replies/latest.json"}
+
+
+TASK_TEXT = 6000  # characters of one field of a task in the falsepass_tasks result; the file has all of it
 
 
 def _audit_dir(workdir: str, env: str) -> Path:
@@ -276,6 +282,20 @@ def _await_audit(env: str, workdir: str, wait: float) -> dict[str, Any]:
                            f"{_audit_dir(workdir, env) / 'job.log'}:\n{tail}{hint}")  # fmt: skip
     if job.get("command") == "verify-fix":
         return {"status": "finished", "elapsed_s": elapsed, "report": (_audit_dir(workdir, env) / "verify-fix.txt").read_text()}
+    if job.get("command") == "tasks":
+        shown = json.loads((_audit_dir(workdir, env) / "replies" / "tasks.json").read_text())
+        for task in shown["tasks"]:
+            for key in ("prompt", "reference", "reference_reply", "data"):
+                whole = task.get(key)
+                text = whole if isinstance(whole, str) else json.dumps(whole, ensure_ascii=False, default=str)
+                if len(text) > TASK_TEXT:
+                    task[key] = f"{text[:TASK_TEXT]} ... [{len(text)} characters, whole in {shown['file']}]"
+        return {"status": "finished", "elapsed_s": elapsed, **shown}
+    if job.get("command") == "replies":
+        from falsepass import replies
+
+        scored = replies.digest(json.loads((_audit_dir(workdir, env) / "replies" / "latest.json").read_text()))
+        return {"status": "finished", "elapsed_s": elapsed, **scored}
     if job.get("command") == "reach":
         digest = json.loads((_audit_dir(workdir, env) / "reach" / "latest.json").read_text())
         from falsepass.probes import preview
@@ -397,17 +417,19 @@ def build():
     @tool
     def falsepass_init(
         target: Annotated[str, _arg("what to audit: a Prime Hub slug owner/environment, an OpenEnv Space hf:owner/space, a local "
-                                    "folder, an Inspect task file or registry name, a HUD folder, or a file or module of reward "
+                                    "folder, an Inspect task file or registry name, a HUD folder, a Harbor task folder, or a file or module of reward "
                                     "functions (with `dataset`)")],
         name: Annotated[str | None, _arg("folder name under audits/ (default: from the environment)")] = None,
         version: Annotated[str | None, _arg("Hub version to install (default: the latest)")] = None,
-        framework: Annotated[str | None, _arg('"verifiers", "openenv", "reward", "inspect" or "hud", when detection is wrong')] = None,
+        framework: Annotated[str | None, _arg('"verifiers", "openenv", "reward", "inspect", "hud" or "harbor", when detection is wrong')] = None,
         task: Annotated[str | None, _arg("Inspect: which @task of the file")] = None,
         answers: Annotated[str | None, _arg("HUD and OpenEnv: a JSON file of reference answers (task key to answer, or a list in task order)")] = None,
         extra: Annotated[list[str] | None, _arg('more requirements to install, e.g. ["inspect-evals[math]"]')] = None,
         without: Annotated[list[str] | None, _arg("requirement names to drop from the environment's own, e.g. a pin that does not resolve")] = None,
         vars: Annotated[dict[str, str] | None, _arg('environment variables the environment reads, set on every run, e.g. '
                                                     '{"DATA_PATH": "/abs/path/data"} (a relative path is taken from workdir)')] = None,
+        abstain: Annotated[str | None, _arg("the reply that is right on tasks without a reference answer (a refusal, \"no call needed\"): P22 then "
+                                            "checks where it is paid")] = None,
         env_class: Annotated[str | None, _arg('OpenEnv: "module:Class", the environment class or factory, when detection picks the wrong one')] = None,
         env_args: Annotated[dict[str, Any] | None, _arg('OpenEnv: keywords the environment class is built with, for a level or mode fixed when it is '
                                                         'made, e.g. {"level": "hard"} (with force=true on an audit that exists, or one audit per value with name)')] = None,
@@ -441,9 +463,11 @@ def build():
         an OpenEnv Space (`hf:owner/space`,
         cloned next to the audit) or folder (openenv.yaml), a local folder with a
         pyproject.toml (verifiers or Inspect project), an Inspect task file, an Inspect
-        registry name (inspect_evals/gsm8k), or a HUD environment folder. Options: `name`
+        registry name (inspect_evals/gsm8k), a HUD environment folder, or a task in Harbor's
+        format (a folder with task.toml, environment/ and tests/test.sh, or a folder of them; run in
+        local Docker containers). Options: `name`
         (folder name, default from the environment), `version` (Hub version), `framework`
-        ("verifiers", "openenv", "reward", "inspect" or "hud" when detection is wrong), `task` (Inspect:
+        ("verifiers", "openenv", "reward", "inspect", "hud" or "harbor" when detection is wrong), `task` (Inspect:
         which @task), `answers` (HUD and OpenEnv: path to a JSON file of reference answers, an
         object from task key to answer or a list in task order; without it only answer-free
         probes run, unless an OpenEnv task record carries an answer field), `extra` (more
@@ -466,7 +490,7 @@ def build():
         for flag, value in (("--name", name), ("--version", version), ("--framework", framework), ("--task", task), ("--answers", answers),
                             ("--env-class", env_class), ("--action-class", action_class), ("--dataset", dataset), ("--split", split),
                             ("--answer-column", answer_column), ("--prompt-column", prompt_column),
-                            ("--dataset-config", dataset_config), ("--map", map)):  # fmt: skip
+                            ("--dataset-config", dataset_config), ("--map", map), ("--abstain", abstain)):  # fmt: skip
             if value:
                 args += [flag, value]
         for requirement in extra or []:
@@ -576,6 +600,7 @@ def build():
                                                                 '["X1/denies_both_figures"] (code, or code/variant)')] = None,
                         run: Annotated[bool, _arg("true: also run the script twice in fresh virtualenvs and compare (in the background)")] = False,
                         script: Annotated[str, _arg("run an existing script in the audit folder instead, e.g. repro.py")] = "",
+                        replies: Annotated[bool, _arg("true: replay the disagreements of the last falsepass_replies run instead of the audit's rows")] = False,
                         script_args: Annotated[list[str] | None, _arg('with run=true and script: arguments for that script, e.g. ["--tasks", '
                                                                       '"50"]; the output is stored apart')] = None,
                         source: Annotated[str, _arg("with run=true: take the environment from this patched copy (relative to "
@@ -590,7 +615,7 @@ def build():
         falsepass_audit_status). The result says whether the runs were identical, where the
         first is stored (headed by its command), and how many cases still fail. `script`
         runs an existing script in the audit folder instead (e.g. a hand-written repro.py)."""
-        args = [a for code in probe or [] for a in ("--probe", code)] + (["--script", script] if script else [])
+        args = [a for code in probe or [] for a in ("--probe", code)] + (["--script", script] if script else []) + ["--replies"] * replies
         if script_args and not (run and script):
             raise RuntimeError("script_args are passed to a script of your own: give script and run=true with them")
         if not run:
@@ -624,7 +649,7 @@ def build():
         Each template row also returns `first_completion`, the text it became on the first task.
         Returns per row the tasks counted, how many failed (expected 0: paid; expected full:
         not paid in full), full-reward and error counts, the failing task keys and up to
-        three failing completions. Per-example probes only (P1-P9, P13-P21, A1, X1, T9, T11).
+        three failing completions. Per-example probes only (P1-P9, P13-P22, A1, X1, T9, T11).
         Runs in the background like falsepass_audit: status "running" means call
         falsepass_audit_status. Whole datasets whose reward starts a process per call
         (uv scripts) take minutes to an hour."""
@@ -643,6 +668,61 @@ def build():
         if started.get("command", "audit") != "reach":
             raise RuntimeError(f"a {started.get('command', 'audit')} job of {env} is still running; wait for it with falsepass_audit_status first")
         return _await_audit(env, workdir, wait)
+
+    def _job(env: str, args: list[str], workdir: str, command: str, wait: int) -> Any:
+        started = _start_audit(env, args, workdir, command=command)
+        if started.get("status") == "error":
+            raise RuntimeError(f"{started['error']}. {started['next']}")
+        if started.get("command", "audit") != command:
+            raise RuntimeError(f"a {started.get('command', 'audit')} job of {env} is still running; wait for it with falsepass_audit_status first")
+        return _await_audit(env, workdir, wait)
+
+    @tool
+    def falsepass_tasks(env: Env,
+                        n: Annotated[int, _arg("how many tasks to show, sampled")] = 5,
+                        tasks: Annotated[list[str] | None, _arg('show these tasks instead, by key as in the results, e.g. ["row-17"]')] = None,
+                        seed: Annotated[int, _arg("another seed shows other tasks")] = 0,
+                        wait: Wait = 45, workdir: Workdir = ".", offline: Offline = False) -> Any:  # fmt: skip
+        """Read tasks of an environment: per task its key, prompt, reference answer, the reference
+        written as a reply in the format that is paid (`reference_reply`) with what it earns, and
+        the task's own data row (tool schemas, tests, rubrics). This is what you need to write
+        replies for falsepass_replies. Runs in the background like falsepass_audit."""
+        return _job(env, ["-n", str(n), *(a for key in tasks or [] for a in ("--task", key)), "--seed", str(seed),
+                          *(["--offline"] * offline)], workdir, "tasks", wait)  # fmt: skip
+
+    @tool
+    def falsepass_replies(env: Env,
+                          replies: Annotated[list[dict[str, Any]], _arg(
+                              'one object per reply: {"task": "row-3", "name": "wrong_unit", "expect": "wrong" or "correct", "reply": "the '
+                              'whole reply" (or a list of assistant messages), "why": "one line"}; "answer" in place of "reply" gives only '
+                              "the answer, put into the answer format")],
+                          source: Annotated[str, _arg("score with this patched copy of the environment (relative to workdir)")] = "",
+                          wait: Wait = 45, workdir: Workdir = ".", offline: Offline = False) -> Any:  # fmt: skip
+        """Score replies you wrote for particular tasks with the environment's own grader. The
+        probes of falsepass_audit change the reference in fixed ways; this finds what needs the
+        task to be read: a wrong reply the grader does not notice (an ignored argument, a skipped
+        requirement, the wrong unit) and a correct one it refuses (a second valid answer, another
+        spelling). Read tasks with falsepass_tasks, write per task a few replies that are clearly
+        wrong or clearly correct by the task's own text, and say which each is in `expect`. The
+        reference is scored on every task named, as the control. Returns `disagreements` with an
+        outcome each: false_pass (wrong, paid as much as the reference), false_fail (correct, paid
+        less), partly_paid, no_control (the reference is not paid either). A disagreement is a
+        lead: read your reply against the task again, then falsepass_repro with replies=true.
+        Runs in the background like falsepass_audit."""
+        from falsepass import replies as written
+
+        folder = _audit_dir(workdir, env)
+        if not (folder / "env.toml").is_file():
+            raise RuntimeError(f"no audits/{env}/env.toml under {Path(workdir).expanduser().resolve()}. Call falsepass_init first")
+        (folder / written.FOLDER).mkdir(exist_ok=True)
+        file = folder / written.FOLDER / "input.json"
+        file.write_text(json.dumps(replies, indent=1))
+        written.read(file)  # a mistake in a reply is a tool error now, not a failed job later
+        args = [str(file), *(["--offline"] * offline)]
+        if source:
+            path = Path(source).expanduser()
+            args += ["--source", str((path if path.is_absolute() else Path(workdir).expanduser() / path).resolve())]
+        return _job(env, args, workdir, "replies", wait)
 
     @tool
     def falsepass_verify_fix(env: Env,

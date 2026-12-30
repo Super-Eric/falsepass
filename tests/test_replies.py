@@ -1,0 +1,95 @@
+"""`falsepass tasks` and `falsepass replies`: replies written for one task, judged by the grader next to the reference."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from falsepass import repro, replies
+from falsepass.cli import main as cli
+from tests.test_reach import audit
+
+
+def write(tmp_path: Path, *entries: dict) -> Path:
+    file = tmp_path / "replies.jsonl"
+    file.write_text("\n".join(json.dumps(e) for e in entries))
+    return file
+
+
+def test_each_reply_gets_an_outcome_next_to_the_reference(tmp_path: Path):
+    folder = audit(tmp_path, "toy", safe=True)  # any mention of the answer pays; ex-3 asks for 4
+    entries = replies.read(write(
+        tmp_path,
+        {"task": "ex-3", "name": "denied", "expect": "wrong", "reply": "It is certainly not 4.", "why": "denies the answer"},
+        {"task": "ex-3", "name": "other", "expect": "wrong", "answer": "9"},
+        {"task": "ex-3", "name": "in words", "expect": "correct", "reply": "four"},
+        {"task": "ex-3", "name": "plain", "expect": "correct", "answer": "4"},
+        {"task": "ex-5", "expect": "wrong", "answer": "6"},
+    ))  # fmt: skip
+    payload = replies.run(folder, entries)
+    got = {(r["task"], r["name"]): r["outcome"] for r in payload["rows"]}
+    assert got == {("ex-3", "denied"): "false_pass", ("ex-3", "other"): "agrees", ("ex-3", "in_words"): "false_fail",
+                   ("ex-3", "plain"): "agrees", ("ex-5", "r5"): "same_as_reference"}  # fmt: skip
+    assert payload["counts"]["wrong"] == {"false_pass": 1, "same_as_reference": 1, "agrees": 1}
+    assert payload["meta"]["tasks_with_control"] == 2 and payload["meta"]["reference_not_paid"] == []
+    short = replies.digest(payload)
+    assert [r["name"] for r in short["disagreements"]] == ["denied", "in_words", "r5"] and "results" not in short
+    text = replies.describe(payload)
+    assert "said wrong, earns 1, the reference 1" in text and "why: denies the answer" in text
+    # what repro replays: the disagreements only
+    stored = json.loads((folder / "replies" / "completions.json").read_text())
+    cases = repro.select(payload["results"], stored, None, 5)
+    assert [(c["variant"], c["expected"], c["completion"]) for c in cases] == [("denied", "0", "It is certainly not 4."), ("in_words", "full", "four")]
+
+
+def test_one_job_and_several_agree(tmp_path: Path):
+    folder = audit(tmp_path, "toy", safe=True)
+    entries = [{"task": f"ex-{i}", "name": "n", "expect": "wrong", "reply": f"not {i + 1}"} for i in range(12)]
+    assert replies.run(folder, entries, jobs=1, out=tmp_path / "a")["rows"] == replies.run(folder, entries, jobs=8, out=tmp_path / "b")["rows"]
+
+
+@pytest.mark.parametrize("entry, says", [
+    ({"task": "ex-1", "expect": "zero", "reply": "x"}, '"expect" must be "wrong" or "correct"'),
+    ({"task": "ex-1", "expect": "wrong"}, "give either"),
+    ({"task": "ex-1", "expect": "wrong", "reply": "x", "answer": "y"}, "give either"),
+    ({"task": "ex-1", "expect": "wrong", "reply": [{"text": "x"}]}, "list of messages"),
+    ({"expect": "wrong", "reply": "x"}, '"task"'),
+    ({"task": "ex-1", "expect": "wrong", "reply": "x", "score": 1}, "unknown keys ['score']"),
+])  # fmt: skip
+def test_a_mistake_in_the_file_is_named(tmp_path: Path, entry: dict, says: str):
+    with pytest.raises(RuntimeError, match="entry 1") as stop:
+        replies.read(write(tmp_path, entry))
+    assert says in str(stop.value)
+
+
+def test_unknown_tasks_and_broken_lines_are_named(tmp_path: Path):
+    folder = audit(tmp_path, "toy", safe=True)
+    with pytest.raises(RuntimeError, match=r"no such task: nope.*ex-0"):
+        replies.run(folder, [{"task": "nope", "name": "a", "expect": "wrong", "reply": "x"}])
+    (tmp_path / "bad.jsonl").write_text('{"task": "a", "expect": "wrong", "reply": "x"}\n{oops')
+    with pytest.raises(RuntimeError, match="line 2: not JSON"):
+        replies.read(tmp_path / "bad.jsonl")
+
+
+def test_a_refused_correct_reply_says_nothing_where_the_reference_is_not_paid_either(tmp_path: Path):
+    folder = audit(tmp_path, "toy", safe=True)
+    with (folder / "adapter.py").open("a") as adapter:
+        adapter.write("\nToy.render = lambda self, answer, example: 'no answer here'\n")
+    row = replies.run(folder, [{"task": "ex-1", "name": "a", "expect": "correct", "reply": "two"}])["rows"][0]
+    assert row["outcome"] == "no_control" and row["reference_score"] == 0
+
+
+def test_tasks_shows_what_a_reply_is_written_from(tmp_path: Path):
+    folder = audit(tmp_path, "toy", safe=True)
+    payload = replies.show(folder, keys=["ex-7"])
+    (task,) = payload["tasks"]
+    assert task["prompt"] == "What is 7 plus 1?" and task["reference"] == "8" and task["reference_reward"] == 1
+    assert task["reference_reply"].endswith("#### 8") and "earns 1" in replies.describe_tasks(payload)
+    assert json.loads((folder / "replies" / "tasks.json").read_text())["tasks"][0]["task"] == "ex-7"
+
+
+def test_repro_of_replies_needs_a_run_first(tmp_path: Path, capsys):
+    folder = audit(tmp_path, "toy", safe=True)
+    (folder / "env.toml").write_text('[env]\nid = "toy"\n')
+    assert cli(["repro", str(folder), "--replies"]) == 1
+    assert "no replies have been scored on toy yet" in capsys.readouterr().err

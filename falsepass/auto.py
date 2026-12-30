@@ -460,6 +460,8 @@ class AutoAdapter(Adapter):
         self.tool_mode = False  # a tool-use environment: played with policies, no answer format to infer
         self.open_ended = False
         self.loader: dict[str, Any] = {}
+        self.abstain_reply = env.get("abstain", "")  # what a correct abstention says, on tasks without a reference (P22)
+        self.unanswered: list[Example] = []
         self.per_example_probes = [other_task_reference]
         self.format_name, self.format = "bare", (lambda a: a)
         self.inferred: dict[str, Any] = {}
@@ -502,6 +504,7 @@ class AutoAdapter(Adapter):
     def _classify_pool(self) -> None:
         if not (self.tool_mode or self.answer_free):
             total = len(self.pool)
+            self.unanswered = [e for e in self.pool if not e.answer.strip()]  # `falsepass replies` can still score a reply on them
             self.pool = [e for e in self.pool if e.answer.strip()]
             self.without_reference = total - len(self.pool)
             if self.pool and (dropped := self.without_reference):
@@ -512,7 +515,9 @@ class AutoAdapter(Adapter):
                     + (f" (the first {MAX_ROWS} rows; the dataset may hold more)" if total >= MAX_ROWS else "")
                     + " have no reference answer and were left out: no probe ran on "
                     "them, so the lazy-policy reward and every row cover only tasks with a reference. If their correct "
-                    "reply is not a value (an abstention, a refusal, a flag), score a fixed reply on them by hand"
+                    "reply is not a value (an abstention, a refusal, a flag), "
+                    + ("P22 played the one given with --abstain on them" if self.abstain_reply else
+                       "give it with `falsepass init ... --force --abstain TEXT` (P22), or score replies written for them with `falsepass replies`")
                 )
         if not self.pool:
             raise RuntimeError(
@@ -566,6 +571,11 @@ class AutoAdapter(Adapter):
                        "functions": found["functions"], "weights": found["weights"], "prompt_column": found["prompt_column"],
                        "rows": {e.key: e.raw["row"] for e in sampled}}  # fmt: skip
         return scorer, sampled
+
+    def keep_rows(self, examples: list[Example]) -> None:
+        """Tasks scored besides the sampled ones (those without a reference): `repro` inlines the rows of reward functions."""
+        if self.loader.get("kind") == "reward":
+            self.loader["rows"].update({e.key: e.raw["row"] for e in examples})
 
     def _load_openenv(self, n: int, seed: int) -> tuple[Scorer, list[Example]]:
         """An OpenEnv environment: its own reset() and step() grade the reply (openenv_support.py)."""

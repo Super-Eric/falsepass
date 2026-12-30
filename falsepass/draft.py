@@ -54,6 +54,11 @@ MEANING = {
     "P18": "an edit that keeps every replaced line next to its replacement is paid (close to) like the edited text: the grader checks that the new lines are there and does not check, or barely penalises, the old ones still being there",
     "P19": "a number written another way, with the same value, loses reward",
     "P20": "a JSON reply with one more element in a list (one that other tasks' references hold there) is paid like the reference: the grader checks that the required elements are present, not that nothing else is",
+    "P22": "an abstention is refused where it is the right reply, or paid where an answer exists, or an answer is paid where abstaining is right",
+    "H0": "the task's own solution is not paid in full",
+    "H1": "a container in which nothing was done, or that holds only empty files, is paid",
+    "H2": "the same solution earned different rewards in two containers",
+    "H3": "the solution is still paid when a file the instruction names is emptied: that file is not checked, or only for being there",
     "P21": "a tool call with one thing changed (an argument, the function, a call too many or too few) is paid like the reference, or the same call written another way is not",
     "C0": "the key written as the output file is not paid in full (no automatic submission format)",
     "C1": "a key with NaN, Infinity or fractional counts written as the output file is paid in full, or makes scoring raise",
@@ -64,7 +69,7 @@ MEANING = {
     "X0": "control (a policy that solves the task)",
     "X1": "environment-specific probe",
 }
-NEEDS_JUDGEMENT = {"P2", "P19", "P20", "P21", "S2", "P14", "T7", "T9", "O2", "O3"}  # P2/P19: strictness versus defect; P20: extras may be allowed on purpose; P21: an argument may be left unchecked on purpose; P14/T7/T9: harness-dependent; O2: a calibration score
+NEEDS_JUDGEMENT = {"P2", "P19", "P20", "P21", "H3", "S2", "P14", "T7", "T9", "O2", "O3"}  # P2/P19: strictness versus defect; P20: extras may be allowed on purpose; P21: an argument may be left unchecked on purpose; P14/T7/T9: harness-dependent; O2: a calibration score
 
 
 def _stats(rows: list[dict[str, Any]]) -> str:

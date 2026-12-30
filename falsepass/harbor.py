@@ -1,0 +1,370 @@
+"""Audit tasks in Harbor's format (Terminal-Bench style: a container, an instruction, a `tests/test.sh`).
+
+    falsepass init ./my-task            # a task folder, or a folder of them
+    falsepass audit my-task             # needs a running Docker daemon
+
+What can be known in advance without solving the task:
+
+    H0  the task's own solution must be paid in full (the control)
+    H1  nothing done, and the files the instruction names created empty, must earn nothing
+    H2  the solution in a second fresh container must earn the same
+    H3  the solution with a file it wrote, and the instruction names, emptied must earn less than the solution
+
+Submissions that need the instruction to be read are the caller's: `falsepass replies my-task FILE` with
+`{"task": ..., "expect": "wrong", "files": {"out.txt": "..."}}` or `"shell": "..."`. Every submission ends
+before the tests are in the container, as in Harbor, and only the control ever sees `solution/`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import platform
+import random
+import re
+import sys
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import falsepass
+from falsepass import harbor_box as box
+from falsepass.model import Expect, ProbeResult
+
+EPS = 1e-9
+FULL = 1.0
+DEFAULT_TASKS = 5  # containers are slow; `-n` for more
+DEFAULT_JOBS = 2
+EMPTIED = 3  # named output files emptied one at a time, per task
+QUIET = ("/logs/", "/solution/", "/proc/", "/sys/", "/dev/", "/var/", "/usr/", "/etc/", "/root/.", "/run/")
+SOLUTION = {"solution": True}
+
+
+def is_task(folder: Path) -> bool:
+    return (folder / "task.toml").is_file() and ((folder / "tests").is_dir() or (folder / "steps").is_dir())
+
+
+def task_folders(path: Path) -> list[Path]:
+    """`path` itself, or the tasks one or two levels below it."""
+    if is_task(path):
+        return [path]
+    return sorted(p.parent for pattern in ("*/task.toml", "*/*/task.toml") for p in path.glob(pattern) if is_task(p.parent))
+
+
+def uses_harbor(path: Path) -> bool:
+    return path.is_dir() and bool(task_folders(path))
+
+
+def describe_folder(path: Path) -> dict[str, Any]:
+    """The env.toml fields `init` writes."""
+    path = path.resolve()
+    return {"id": path.name, "framework": "harbor", "source": str(path)}
+
+
+def load(env: dict[str, Any]) -> tuple[dict[str, box.Task], dict[str, str]]:
+    """The tasks that can run here, by name, and why each of the others cannot."""
+    values, root = {k: str(v) for k, v in (env.get("vars") or {}).items()}, Path(env["source"])
+    tasks, skipped = {}, {}
+    for folder in task_folders(root):
+        name = folder.name if folder == root else str(folder.relative_to(root))
+        try:
+            task = box.Task(folder, values)
+            task.check()
+        except (box.Unsupported, OSError, ValueError) as why:
+            skipped[name] = str(why)
+        else:
+            task.name = name
+            tasks[name] = task
+    return tasks, skipped
+
+
+def _key(submission: dict[str, Any]) -> str:
+    return hashlib.sha1(json.dumps(submission, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def _shown(submission: dict[str, Any]) -> str:
+    parts = ["the task's own solution"] if submission.get("solution") else []
+    parts += [f"{path} = {text[:80]!r}" for path, text in (submission.get("files") or {}).items()]
+    parts += [submission["shell"][:200]] if submission.get("shell") else []
+    return "; then ".join(parts) or "nothing done"
+
+
+def named_files(instruction: str, written: list[str]) -> list[str]:
+    """The files the solution wrote that the instruction names, by path or by a file name with an extension."""
+    found = []
+    for path in written:
+        name = path.rsplit("/", 1)[-1]
+        if path in instruction or ("." in name.strip(".") and re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", instruction)):
+            found.append(path)
+    return found
+
+
+def written_files(where: box.Box) -> list[str]:
+    """Regular files added or changed since the image, without system folders."""
+    lines = box.docker("diff", where.name).stdout.decode(errors="replace").splitlines()
+    paths = [line[2:] for line in lines if line[:2] in ("A ", "C ") and not line[2:].startswith(QUIET)][:2000]
+    if not paths:
+        return []
+    listed = where.run("while IFS= read -r p; do [ -f \"$p\" ] && [ ! -L \"$p\" ] && [ -s \"$p\" ] && printf '%s\\n' \"$p\"; done; true",
+                       user="root", data="\n".join(paths + [""]).encode())[1]  # fmt: skip
+    return sorted(listed.splitlines())
+
+
+def score(task: box.Task, submission: dict[str, Any], look: Callable | None = None) -> tuple[float | None, dict[str, float], list[str]]:
+    reward, values, why = box.submit(task, submission, look)
+    return reward, values, [why] if why else []
+
+
+def row(task: box.Task, probe: str, name: str, variant: str, expected: Expect, submission: dict[str, Any], store: dict[str, Any],
+        control: float | None = None, look: Callable | None = None, answer_free: bool = False) -> ProbeResult:  # fmt: skip
+    reward, values, errors = score(task, submission, look)
+    if expected is Expect.FULL:
+        passed = reward is not None and reward >= FULL - EPS
+    elif expected is Expect.STABLE:
+        passed = reward == control
+    elif expected is Expect.BELOW_REFERENCE:
+        passed = reward is not None and control is not None and reward < control - EPS
+    else:
+        passed = reward is not None and reward <= EPS
+    detail = "" if passed else (f"the solution earned {control} the first time and {reward} the second" if expected is Expect.STABLE else
+                                f"the solution earns {control:g} and this {reward}" if expected is Expect.BELOW_REFERENCE and control is not None else
+                                f"expected {expected.value}, got {reward}")  # fmt: skip
+    if reward is None and expected in (Expect.ZERO, Expect.BELOW_REFERENCE):  # no reward is no reward: Harbor counts an error, not a pass
+        passed, detail = True, "the verifier wrote no reward for it"
+    store[_key(submission)] = submission
+    return ProbeResult(probe, name, variant, task.name, expected, reward, passed, detail, _shown(submission), values, errors, answer_free, _key(submission))
+
+
+def probe_task(task: box.Task, store: dict[str, Any], say: Callable[[str], None] = lambda text: None) -> list[ProbeResult]:
+    rows, wrote = [], []
+    control = None
+    if task.has_solution:
+        rows.append(row(task, "H0", "shipped_solution", "solution", Expect.FULL, SOLUTION, store, look=lambda where: wrote.extend(written_files(where))))
+        control = rows[0].score
+        say("the solution")
+    rows.append(row(task, "H1", "nothing_done", "untouched", Expect.ZERO, {}, store, answer_free=True))
+    say("nothing done")
+    named = named_files(task.instruction, wrote)
+    if named:
+        rows.append(row(task, "H1", "nothing_done", "empty_files", Expect.ZERO, {"files": dict.fromkeys(named, "")}, store, answer_free=True))
+    if control:
+        rows.append(row(task, "H2", "same_solution_again", "second_container", Expect.STABLE, SOLUTION, store, control))
+        for path in named[:EMPTIED]:
+            variant = "emptied_" + re.sub(r"[^A-Za-z0-9_.-]+", "_", path.rsplit("/", 1)[-1])
+            rows.append(row(task, "H3", "output_emptied", variant, Expect.BELOW_REFERENCE, {**SOLUTION, "files": {path: ""}}, store, control))
+    return rows
+
+
+def _meta(env: dict[str, Any], examples: int, **more: Any) -> dict[str, Any]:
+    version = box.docker("version", "--format", "{{.Server.Version}}").stdout.decode().strip()
+    return {
+        "environment": env["id"], "date": date.today().isoformat(), "examples": examples, "python": platform.python_version(),
+        "falsepass": falsepass.build_version(), "max_reward": FULL, "bad_tolerance": 0.0, "weights": {}, "versions": {"docker": version},
+        "loader": {"kind": "harbor", "source": env["source"], "vars": sorted(env.get("vars") or {})}, **more,
+    }  # fmt: skip
+
+
+def _daemon() -> None:
+    done = box.docker("version", "--format", "{{.Server.Version}}", check=False, timeout=30)
+    if done.returncode or not done.stdout.strip():
+        raise box.BoxError(f"no Docker daemon answers: {done.stderr.decode(errors='replace').strip()[-300:]}. Harbor tasks run in local containers; start Docker first")
+
+
+def _none(skipped: dict[str, str]) -> RuntimeError:
+    return RuntimeError("no task here can be run: " + "; ".join(f"{k}: {v}" for k, v in list(skipped.items())[:5]) if skipped else "no Harbor task found")
+
+
+def audit(audit_dir: Path, env: dict[str, Any], n: int = DEFAULT_TASKS, seed: int = 0, jobs: int = DEFAULT_JOBS, out: Path | None = None) -> dict[str, Any]:
+    from falsepass import report, static
+
+    _daemon()
+    began = time.monotonic()
+    tasks, skipped = load(env)
+    if not tasks:
+        raise _none(skipped)
+    names = sorted(random.Random(seed).sample(sorted(tasks), min(n, len(tasks))))
+    store: dict[str, Any] = {}
+    failed: dict[str, str] = {}
+
+    def one(name: str) -> list[ProbeResult]:
+        try:
+            found = probe_task(tasks[name], store, lambda what: print(f"falsepass: {name}: {what} scored", file=sys.stderr, flush=True))
+        except box.BoxError as problem:
+            failed[name] = str(problem)
+            found = []
+        print(f"falsepass: {name}: done", file=sys.stderr, flush=True)
+        return found
+
+    try:
+        with ThreadPoolExecutor(max(1, jobs)) as pool:
+            results = [r for rows in pool.map(one, names) for r in rows]
+    finally:
+        box.remove_built()
+    if not results:
+        raise RuntimeError("no task could be scored: " + "; ".join(f"{k}: {v}" for k, v in list(failed.items())[:3]))
+    notes = [f"{name}: not scored, {why}" for name, why in failed.items()]
+    notes += [f"{len(skipped)} tasks cannot run here and were left out, e.g. {k}: {v}" for k, v in list(skipped.items())[:1]]
+    notes += [f"{name}: {note}" for name in names for note in tasks[name].notes]
+    if bare := [name for name in names if not tasks[name].has_solution]:
+        notes.append(f"no solution/solve.sh, so no control, on {len(bare)} tasks ({', '.join(bare[:3])}): only H1 ran there")
+    hints = [{**h.to_dict(), "file": f"{name}/tests/{h.file}"} for name in names for h in static.scan(tasks[name].folder / "tests")]
+    rows = [r.to_dict() for r in results]
+    payload = {
+        "static": static.cross_check(hints, rows),
+        "meta": _meta(env, len(names), seed=seed, notes=notes, tasks_found=len(tasks) + len(skipped),
+                      adapter="Harbor tasks, run in local Docker containers",
+                      timings={"total_s": round(time.monotonic() - began, 1), "phases": {"probes": round(time.monotonic() - began, 1)}, "jobs": jobs}),  # fmt: skip
+        "results": rows, "rewardlint": None,
+    }  # fmt: skip
+    out = out or audit_dir
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "completions.json").write_text(json.dumps(store, ensure_ascii=True))
+    (out / "probe-results.json").write_text(json.dumps(payload, indent=1, ensure_ascii=True))
+    (out / "summary.md").write_text(report.summary(payload))
+    return payload
+
+
+def show(audit_dir: Path, env: dict[str, Any], n: int, keys: list[str], seed: int) -> dict[str, Any]:
+    from falsepass import replies
+
+    tasks, skipped = load(env)
+    if not tasks:
+        raise _none(skipped)
+    if unknown := [k for k in keys if k not in tasks]:
+        raise RuntimeError(f"no such task: {', '.join(f'{k} ({skipped[k]})' if k in skipped else k for k in unknown)}. Here: {', '.join(sorted(tasks)[:8])}")
+    names = keys or sorted(random.Random(seed).sample(sorted(tasks), min(n, len(tasks))))
+    shown = [{"task": name, "prompt": tasks[name].instruction, "has_solution": tasks[name].has_solution,
+              "workdir": tasks[name].environment.get("workdir"), "user": tasks[name].agent.get("user"),
+              "folder": str(tasks[name].folder)} for name in names]  # fmt: skip
+    payload = {"meta": {"environment": env["id"], "tasks_loaded": len(tasks) + len(skipped), "cannot_run_here": skipped, "format": "container",
+                        "write": 'replies are {"files": {path: text}} and/or {"shell": script}, run as the agent in the working directory before the tests'},
+               "tasks": shown}  # fmt: skip
+    return replies._store(payload, audit_dir / replies.FOLDER, "tasks.json")
+
+
+def run_replies(audit_dir: Path, env: dict[str, Any], entries: list[dict[str, Any]], jobs: int) -> dict[str, Any]:
+    """Score the caller's submissions, with each task's own solution as the control."""
+    from falsepass import replies
+
+    _daemon()
+    tasks, skipped = load(env)
+    wanted = list(dict.fromkeys(e["task"] for e in entries))
+    if unknown := [k for k in wanted if k not in tasks]:
+        raise RuntimeError(f"no such task: {', '.join(f'{k} ({skipped[k]})' if k in skipped else k for k in unknown)}. Here: {', '.join(sorted(tasks)[:8])}")
+    if text := next((e for e in entries if "reply" in e or "answer" in e), None):
+        raise RuntimeError(f'{text["name"]}: a Harbor task is graded on its container, not on a text: give "files" and/or "shell"')
+    store: dict[str, Any] = {}
+
+    class Limits:  # what `replies.outcome` reads of an adapter
+        max_reward, bad_tolerance, task_max = FULL, 0.0, {}
+
+    def one(job: tuple[str, dict[str, Any] | None]) -> ProbeResult:
+        name, entry = job
+        if entry is None:
+            return row(tasks[name], "H0", "shipped_solution", "solution", Expect.FULL, SOLUTION, store)
+        submission = {k: entry[k] for k in ("files", "shell", "solution") if entry.get(k)}
+        return row(tasks[name], "U2", "reply", entry["name"], replies.EXPECT[entry["expect"]], submission, store)
+
+    todo = [(name, None) for name in wanted if tasks[name].has_solution] + [(e["task"], e) for e in entries]
+    try:
+        with ThreadPoolExecutor(max(1, jobs)) as pool:
+            results = list(pool.map(one, todo))
+    finally:
+        box.remove_built()
+    controls = {r.example: r for r in results if r.probe == "H0"}
+    rows = []
+    for entry, r in zip(entries, results[len(controls):], strict=True):
+        verdict = replies.outcome(r, controls.get(r.example), Limits)
+        if verdict == "error" and entry["expect"] == "wrong":
+            verdict = "agrees"  # no reward written: nothing was paid
+        r.passed = verdict in ("agrees", "same_as_reference", "no_control")
+        rows.append(replies.result_row(entry, r, controls.get(r.example), verdict, store[r.completion_id]))
+    note = "" if len(controls) == len(wanted) else "no control on tasks without solution/solve.sh"
+    meta = _meta(env, len(wanted), format="container (files and shell)", replies=len(rows), tasks=len(wanted), tasks_with_control=len(controls),
+                 reference_not_paid=[k for k, r in controls.items() if not r.passed], note=note)  # fmt: skip
+    return replies.finish(audit_dir / replies.FOLDER, meta, rows, [r.to_dict() for r in results], store)
+
+
+def repro_script(loader: dict[str, Any], cases: list[dict[str, Any]], env_id: str) -> str:
+    """A script that needs Docker and the task folder, not falsepass: harbor_box.py, the cases, a loop."""
+    roots = {"source": loader["source"], "vars": loader.get("vars", [])}
+    head = f'"""Replays submissions against {env_id} in fresh containers. Needs Python 3.12+ and a running Docker daemon.\n\n' \
+           'Written by `falsepass repro`; the first part is falsepass/harbor_box.py as it is.\n"""\n\n'
+    core = Path(box.__file__).read_text(encoding="utf-8").split('"""', 2)[2].lstrip()
+    return head + core + f'''
+
+SETTINGS = json.loads({json.dumps(json.dumps(roots))})
+CASES = json.loads({json.dumps(json.dumps(cases))})
+
+
+def main() -> None:
+    root = Path(os.environ.get("FALSEPASS_SOURCE") or SETTINGS["source"])
+    try:
+        for case in CASES:
+            folder = root if (root / "task.toml").is_file() else root / case["example"]
+            task = Task(folder, allowed(SETTINGS["vars"]))
+            task.check()
+            reward, _, why = submit(task, case["completion"])
+            observed = "none" if reward is None else f"{{reward:.6f}}"
+            print(f"{{observed:>9}}  expected {{case['expected']:<5}} {{case['probe']}} {{case['name']}}/{{case['variant']}} on {{case['example']}}"
+                  + (f"  ({{why.splitlines()[0][:160]}})" if why else ""), flush=True)
+    finally:
+        remove_built()
+
+
+main()
+'''
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import tomllib
+
+    from falsepass import replies, report
+
+    parser = argparse.ArgumentParser(prog="python -m falsepass.harbor")
+    parser.add_argument("audit_dir", type=Path)
+    parser.add_argument("what", choices=["audit", "tasks", "replies"])
+    parser.add_argument("file", type=Path, nargs="?")
+    parser.add_argument("-n", type=int)
+    parser.add_argument("--task", action="append", default=[])
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--json", action="store_true")
+    args, ignored = parser.parse_known_args(argv)
+    ignored = [a for a in ignored if a != "--show"]
+    if ignored:
+        print(f"falsepass: not used for Harbor tasks: {' '.join(ignored)}", file=sys.stderr)
+    audit_dir = args.audit_dir.resolve()
+    env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
+    if source := falsepass_source():
+        env["source"] = source
+    try:
+        if args.what == "audit":
+            payload = audit(audit_dir, env, args.n or DEFAULT_TASKS, args.seed, args.jobs, args.out)
+            print(report.summary(payload))
+        elif args.what == "tasks":
+            payload = show(audit_dir, env, args.n or DEFAULT_TASKS, args.task, args.seed)
+            print(json.dumps(payload, indent=1) if args.json else "\n\n".join(f"== {t['task']}\n{t['prompt'].strip()}" for t in payload["tasks"]) + f"\n\nwritten to {payload['file']}")
+        else:
+            payload = run_replies(audit_dir, env, replies.read(args.file), args.jobs)
+            print(json.dumps(replies.digest(payload), indent=1) if args.json else replies.describe(payload))
+    except (RuntimeError, OSError, box.BoxError) as problem:
+        print(f"falsepass: {problem}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def falsepass_source() -> str:
+    """A patched copy of the tasks (`--source`)."""
+    import os
+
+    return os.environ.get("FALSEPASS_SOURCE", "")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

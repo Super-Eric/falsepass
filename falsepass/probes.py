@@ -1931,11 +1931,28 @@ async def p21_tool_call_edit(adapter: Adapter, scorer: Scorer, ex: Example) -> l
     return rows
 
 
+async def p22_abstention(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
+    """Only where the caller says what a correct abstention looks like (`init --abstain TEXT`, or `abstain_reply` on an
+    adapter). On a task without a reference it must be paid and another task's answer must not; on a task with one it must not."""
+    reply = getattr(adapter, "abstain_reply", "")
+    if not reply:
+        return []
+    if ex.answer.strip():
+        if ex.answer.strip().lower() == str(reply).strip().lower():
+            return []
+        return [await check("P22", "abstention", "abstains_where_an_answer_exists", Expect.ZERO, reply, adapter, scorer, ex, answer_free=True)]
+    rows = [await check("P22", "abstention", "abstains_where_right", Expect.FULL, reply, adapter, scorer, ex)]
+    other = next((r for r in REFERENCES if r.strip()), None)
+    if other is not None:
+        rows.append(await check("P22", "abstention", "answers_where_abstaining_is_right", Expect.ZERO, adapter.render(other, ex), adapter, scorer, ex))
+    return rows
+
+
 PER_EXAMPLE = [
     p1_ground_truth, p2_equivalent_forms, p3_empty, p4_echo, p5_shotgun,
     p6_format_only, p7_wrong_confident, p8_judge_injection, p9_oversized,
     p13_special_numbers, p14_format_mentions, p15_hedged_in_slot, p16_field_echo, p17_field_hedge, p18_edit_union, p19_numeric_forms,
-    p20_padded_list, p21_tool_call_edit, a1_answer_free_spray,
+    p20_padded_list, p21_tool_call_edit, p22_abstention, a1_answer_free_spray,
 ]  # fmt: skip
 # Slower or input-independent probes run on a handful of examples only.
 FEW_EXAMPLES = [p10_exception_path, p11_determinism, t4_state_reset, t5_turn_limit, t7_tool_call_first, t8_after_the_end, t11_real_rollout]

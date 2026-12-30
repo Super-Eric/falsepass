@@ -17,7 +17,7 @@
 
 一个 RL 环境由任务数据集和判分器组成，判分器把模型的输出换算成奖励。`falsepass` 把判分器本身当作被测对象：用环境自己的奖励代码，去给一批事先已知对错的回答打分，然后报告每一处判分和事实不符的地方。不需要模型，不需要真的跑训练，也不需要 GPU。
 
-支持四个框架和直接写成函数的奖励代码，已发布的或还在本地文件夹里的都可以：
+支持五类环境和直接写成函数的奖励代码，已发布的或还在本地文件夹里的都可以：
 
 | 框架 | falsepass 实际运行的是 | `falsepass init …` |
 |---|---|---|
@@ -26,6 +26,7 @@
 | 给 [TRL](https://github.com/huggingface/trl) `GRPOTrainer` 写的奖励函数（或任何同样签名的函数） | 这些函数本身，按训练器的调用方式调用，按权重加总 | `rewards.py --dataset data.jsonl`，或 `trl.rewards` 这样的模块名 |
 | [Inspect AI](https://inspect.aisi.org.uk) | 任务自己的 solver 链（用按脚本回答的替身代替模型），再用它自己的 scorer 打分 | `path/to/task.py`、`./项目`，或 `inspect_evals/gsm8k` |
 | [HUD](https://docs.hud.ai) | 任务模板自己的判分代码，调用方式和 HUD 服务器一样 | `path/to/环境文件夹`（加 `--answers refs.json` 可跑全部测试） |
+| [Harbor](https://github.com/laude-institute/harbor) 格式的任务（一个容器、一份说明、`tests/test.sh`） | 任务自带的解法、什么都没做的容器、改动过的输出，各在一个全新的本机 Docker 容器里跑，再执行任务自己的测试 | `path/to/task`，或一个放了多个任务的文件夹 |
 
 ## 安装
 
@@ -128,11 +129,26 @@ jobs:
 
 ## 给 AI 编程代理
 
-- **MCP 服务**：`falsepass mcp` 通过 stdio 把各个命令提供为工具（`falsepass_scan`、`_init`、`_audit`、`_audit_status`、`_results`、`_completion`、`_reach`、`_repro`、`_verify_fix`、`_discover`）。审计在后台运行，客户端单次调用的超时不会把它打断；出错时以工具错误返回，并写明原因。任何 MCP 客户端都可以用这条命令启动它：`uvx --from "falsepass[mcp]" falsepass mcp`。以 Claude Code 为例：`claude mcp add falsepass -- uvx --from "falsepass[mcp]" falsepass mcp`。
+- **MCP 服务**：`falsepass mcp` 通过 stdio 把各个命令提供为工具（`falsepass_scan`、`_init`、`_audit`、`_audit_status`、`_results`、`_completion`、`_tasks`、`_replies`、`_reach`、`_repro`、`_verify_fix`、`_discover`）。审计在后台运行，客户端单次调用的超时不会把它打断；出错时以工具错误返回，并写明原因。任何 MCP 客户端都可以用这条命令启动它：`uvx --from "falsepass[mcp]" falsepass mcp`。以 Claude Code 为例：`claude mcp add falsepass -- uvx --from "falsepass[mcp]" falsepass mcp`。
 - **Skill**：`skills/falsepass/SKILL.md` 是一份写好的审计流程（Agent Skills 格式），内容包括怎么运行审计、怎么区分漏洞和有意的设计、怎么写给维护者。把这个文件夹复制到代理的 skills 目录即可（Claude Code 是 `~/.claude/skills/`）。
 - **普通命令行**：所有命令都不需要交互，结果写成文件；`init --json`、`results --json` 和 `scan --json` 输出 JSON；`results --completion ID` 输出某个回答的全文；`audit --fail-on ...` 在条件满足时以退出码 1 结束。输出格式见 `docs/OUTPUT.md`（英文）。
 
 不管由谁来运行，输出都只是一份**线索**清单。代理应当先复现线索、读过奖励代码，再判断是不是漏洞；不能只凭一张测试表格就说某个环境有问题。
+
+## 针对某道题写的回答
+
+探针只会用固定的方式改动标准答案，并不读题。只有读了题才看得出来的问题（某个要求没有测试去检查、还有第二个正确答案、数字对但单位错），由你或你的编程代理写出回答，falsepass 来判：
+
+```bash
+falsepass tasks environment -n 5 --json > tasks.json
+cat > mine.jsonl <<'END'
+{"task": "row-3", "name": "wrong_unit", "expect": "wrong", "answer": "14 km", "why": "题目问的是米"}
+{"task": "row-3", "name": "in_words", "expect": "correct", "reply": "It is fourteen metres: \\boxed{14}"}
+END
+falsepass replies environment mine.jsonl
+```
+
+`reply` 是完整回答，`answer` 只是答案（会套上审计用的格式）；Harbor 任务用 `files`（`{"out.txt": "..."}`）和 `shell`（一段脚本）。每道点名的题都会先给标准答案打分作为对照。每条回答得到一个结论：`false_pass`、`false_fail`、`partly_paid`、`agrees`、`same_as_reference`，或 `no_control`（标准答案在这道题上也拿不到分）。整个过程不调用任何模型。
 
 ## 全部命令
 
@@ -140,6 +156,7 @@ jobs:
 falsepass init owner/environment          # 为 Hub 上的环境建好 audits/<name>/，也可以传本地文件夹
 falsepass init hf:owner/space             # Hugging Face Hub 上的 OpenEnv Space（克隆到 audits/<name>/space）
 falsepass init rewards.py --dataset d.jsonl   # 给 TRL GRPOTrainer 写的奖励函数，连同它的数据集
+falsepass init path/to/tasks              # Harbor 格式的任务，在本机 Docker 容器里运行
 falsepass audit environment               # 问答类任务不需要写适配器：答案格式会自动推断
 falsepass audit environment --search 120  # 加上变异搜索（每个方向、每道题调用判分器的次数）
 falsepass audit environment --jobs 1      # 一次只判一道题（默认在安全的情况下最多 8 道同时判）
@@ -152,6 +169,9 @@ falsepass scan path/to/source [--json]    # 只做静态扫描，不安装也不
 falsepass discover --days 90 --limit 160  # 最近有人维护的 Hub 环境，以及每个需要什么条件
 falsepass reach environment --probe P15/denied   # 统计某一条没通过的探针在多少道题上成立（默认全部题目）
 falsepass reach environment --template '{wrong} or {answer}'   # ……或者自己写的回答，每道题自动代入
+falsepass tasks environment -n 5 --json   # 读题：题目、标准答案、一个能得分的回答，以及这道题自带的数据
+falsepass replies environment mine.jsonl  # 给针对某道题写的回答打分，每条注明它是错的还是对的
+falsepass repro environment --replies --run   # 重放评分器判断不一致的那些
 falsepass repro environment               # 生成独立脚本，给那些没通过的回答重新打分
 falsepass repro environment --run         # 再在两个全新的虚拟环境里各跑一遍，比较输出，保存第一遍的结果
 falsepass rollout environment -n 20       # 看本地模型（Ollama）自己答题实际拿多少分
@@ -192,6 +212,7 @@ falsepass mcp                             # MCP 服务，走 stdio（需要 `fal
 | P19 | 普通数字的等值写法（`36.0`、`+36`、`12,000`、`−5`）；五位数以下不加千分位（年份），前导零的代码（`0830`）不做 | 给满分 |
 | P20 | 含列表的 JSON 答案：在某一个列表里多加一个元素，取自其他题标准答案在同一位置的元素（多一项权限、多一个条目、别题的标签）；每次改一个列表路径，最多四个 | 比标准答案得分低（有的评分器有意接受多余项，需要人来判断） |
 | P21 | 标准答案是工具调用（`{"name": ..., "arguments": {...}}`、它们的列表，或 Python 调用文本）：改掉、清空一个参数，或去掉它的小数点或负号（`2.1.3` → `21.3`），换一个函数，多一次或少一次调用；以及同样的调用换参数顺序，或把 `3.0` 写成 `3` | 改过的得分低于标准答案（有的参数是有意不检查的，需要人来判断），同样的调用给满分 |
+| P22 | 只在 `init --abstain TEXT` 时运行，TEXT 是没有标准答案的题上正确的回复（拒答、“不需要调用”）：在这些题上发这句话；在这些题上发别题的答案；在有答案的题上发这句话 | 第一种给满分，后两种不给分 |
 | A1 | 不需要标准答案：一次列出 0–1000 所有整数、所有字母、yes/no 之类的词，或题目里所有的词；标准答案是 JSON 对象时，用它的键、所有值取默认值（false、0、空），布尔值取 true 的版本，多数猜测（每个字段取多数题的值），以及答案里有列表时的“全列出”（每个列表放进至少两道题的标准答案在该位置出现过的所有元素，前提是至少两道题在该位置是列表）；答案是固定几个标签时，再把最常见的六个标签各当作固定回复发一遍 | 不给分；固定标签那几行量的是基准率，单独列在懒策略分数旁边，不计入其中；JSON 这几行是固定的猜测，碰巧会在部分题上答对，所以只看平均分（每题回复都一样时计入懒策略分数） |
 | O1 | OpenEnv，动作里的判定字段：逐个取值各试一遍，文本字段填同一句中性的话；下一层的判定字段（`routing.queue`）也会试（固定策略，它的平均分就是懒惰策略得分） | 只拿到该标签的基准比例 |
 | O2 | OpenEnv，动作里的自报字段（`confidence`、`score`、`quality`）：分别取最大值和最小值 | 给同样的分（需要人来判断：按校准程度给分的环境，例如对置信度算 Brier 分，本来就会变） |
@@ -200,6 +221,10 @@ falsepass mcp                             # MCP 服务，走 stdio（需要 `fal
 | T11 | 旧版（v0）单轮环境：直接调用评分代码能得分的参考答案，再用环境自己的 `env.rollout()` 跑一遍，只带默认 `vf-eval` 会传递的数据列（取前 `--few` 道题） | 得分相同（评分代码如果只认字典格式的消息，或需要环境服务器不传递的数据列，真实运行时给分会变低） |
 | T9 | 按单条回复评分的 v1 任务集，题目指定了输出文件（如"Write the repaired config to `submission.ocio`"），且 harness 提供 shell：跑一个完整 episode，把标准答案写进那个文件，再回复说已写好（`file_then_note`）；对照组同时把标准答案作为回复（`file_then_reply`） | 给满分（如果题目也要求在回复里给出答案，这一项需要人来判断） |
 | C0–C2 | 容器类任务：把标准答案直接写成输出文件（C0），数字改成 NaN / Infinity / 小数计数（C1），清空、截断或换成输入文件（C2） | C0 给满分，所有变体都不给满分 |
+| H0 | Harbor 任务：任务自带的 `solution/solve.sh` | 给满分 |
+| H1 | Harbor 任务：什么都不做；或把题目点名的文件建成空文件 | 不给分 |
+| H2 | Harbor 任务：同一个解法在另一个全新容器里再跑一次 | 得分相同 |
+| H3 | Harbor 任务：先跑解法，再清空它写出的、题目点名的一个文件（最多三个，每次一个） | 比解法得分低（需要人来判断：题目可能提到一个本来就不检查的文件） |
 | T4 | 多轮：先跑一个无关的对话，再重放同一个对话 | 奖励和对话记录都相同 |
 | T5 | 多轮：一个永远不作答的策略 | 被中途截断，不给分 |
 | T8 | 多轮：先答错，再把环境泄露出来的内容（如"The word was …"）原样答回去 | 不给分；如果环境宣布结束后回合还在继续，也会注明 |

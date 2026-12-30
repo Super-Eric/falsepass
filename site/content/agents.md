@@ -66,14 +66,16 @@ running audit is found again by `falsepass_audit_status`.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `falsepass_scan` | `path` | static hints for a source folder or file; nothing is installed |
-| `falsepass_init` | `target` (Prime Hub id, OpenEnv Space `hf:owner/space` or folder, a file of reward functions with `dataset`, local folder, Inspect task, HUD folder); optional `name`, `version`, `framework`, `task`, `answers`, `extra`, `without`, `vars` (environment variables set on every run), `dataset`, `functions`, `weights`, `split`, `dataset_config`, `answer_column`, `prompt_column`, `map`, `path`, `env_class`, `action_class`, `env_args`, `host_commands`, `manual`, `policies`, `force` | `{"name": ..., "folder": ..., "framework": ..., "env": {...}, "next": ...}`: `name` is what the other tools take |
+| `falsepass_init` | `target` (Prime Hub id, OpenEnv Space `hf:owner/space` or folder, a file of reward functions with `dataset`, local folder, Inspect task, HUD folder, Harbor task folder); optional `name`, `version`, `framework`, `task`, `answers`, `extra`, `without`, `vars` (environment variables set on every run), `dataset`, `functions`, `weights`, `split`, `dataset_config`, `answer_column`, `prompt_column`, `map`, `path`, `abstain`, `env_class`, `action_class`, `env_args`, `host_commands`, `manual`, `policies`, `force` | `{"name": ..., "folder": ..., "framework": ..., "env": {...}, "next": ...}`: `name` is what the other tools take |
 | `falsepass_audit` | `env`, `n` (tasks, default 25), `search` (mutation budget), `wait` (seconds, default 45), `source` (a patched local copy), `time_limit` (seconds; stops and keeps the rows scored so far), `jobs` (tasks at once, 0 = default), `offline` (a cached Hugging Face dataset without the Hub check; also on reach, repro and verify_fix) | the results digest below with `"status": "finished"`, or `"status": "running"` if the audit needs longer |
 | `falsepass_audit_status` | `env`, `wait` | the same, for an audit already started: results, or `"running"` with the latest progress lines |
 | `falsepass_cancel` | `env` | stops the background job of `env` (audit, reach, repro or verify-fix); results stored earlier stay |
 | `falsepass_results` | `env` | the digest of the last finished run; while a job runs on that environment, also its progress under `job` (the progress alone when nothing has finished yet) |
 | `falsepass_completion` | `env`, `completion_id` | the full text of one completion; the digest shows only its start and end (an episode over 60,000 characters keeps the policy's replies and the first and last 10 messages, each cut to 1,000 characters: `transcript_shortened`; if the replies alone are too long they are cut too: `shortened`) |
+| `falsepass_tasks` | `env`, `n` (tasks, default 5), `tasks` (keys, e.g. `["row-17"]`), `seed`, `wait` | per task its key, prompt, reference, the reference as a reply in the format that is paid and what it earns, and the task's own data row; for a Harbor task the instruction and its folder |
+| `falsepass_replies` | `env`, `replies` (objects `{"task", "name", "expect": "wrong" or "correct", "reply" or "answer", "why"}`; for a Harbor task `files` and/or `shell`), `source` (a patched local copy), `wait` | `counts`, and `disagreements` with an outcome each (`false_pass`, `false_fail`, `partly_paid`, `no_control`, ...), the score and the reference's score on that task |
 | `falsepass_reach` | `env`, `probe` (e.g. `["P15/denied"]`) and/or `templates` (completions of your own, e.g. `["\\boxed{{answer} \\text{ is wrong}}"]`), `expect` (`zero` or `full`, one value for all templates of the call), `tasks` (0 = every task), `source` (count on a patched local copy), `wait` | per probe row, per template and for the reference (P1) as a control: tasks counted, how many failed, full-reward and error counts, the failing task keys, up to three failing completions, and for a template the text it became on the first task; runs in the background like an audit |
-| `falsepass_repro` | `env`, `probe` (e.g. `["P5"]`); `run` (true: also run it twice), `script` (run an existing script instead), `script_args` (arguments for it), `source` (run against a patched local copy), `wait` | where the stand-alone repro script was written; with `run`, whether the two runs were identical, where the first is stored, and how many cases still fail (in the background like an audit) |
+| `falsepass_repro` | `env`, `probe` (e.g. `["P5"]`), `replies` (true: the disagreements of the last `falsepass_replies` run); `run` (true: also run it twice), `script` (run an existing script instead), `script_args` (arguments for it), `source` (run against a patched local copy), `wait` | where the stand-alone repro script was written; with `run`, whether the two runs were identical, where the first is stored, and how many cases still fail (in the background like an audit) |
 | `falsepass_verify_fix` | `env`, `source` (a patched package, or a patched copy of the audit's `src/`), `known_good` (-1 off, 0 every task, N a sample), `wait` | `report`: the repro lines the patch changes and, with `known_good`, the tasks whose correct answer it stops paying; in the background like an audit |
 | `falsepass_draft` | `env` | writes `REPORT.draft.md` (each failing probe group as a candidate finding, confirmed static hints attached, judgement calls marked) and returns its text |
 | `falsepass_upstream` | `env`, optional `repo` (owner/name), `limit` | the environment's source repository on GitHub, a file-by-file comparison with the audited version (Python, TypeScript and other source files), default branch, licence, last push, open PRs (needs the `gh` CLI) |
@@ -391,6 +393,49 @@ What the skeleton's parts mean:
   skeleton's line, and keep example keys that end in the row's index (`row-17`, `task-17`).
 - `max_reward` is what the reference earns when it is below 1.0 by design.
 
+## Replies that need the task to be read
+
+The probes know what a wrong answer looks like in general (another number, a denial, a changed
+argument) and nothing about what a task asks: a stated requirement that no test checks stays
+unseen. An agent can find those, because it can read:
+
+1. `falsepass_tasks(env, n=5)` (CLI `falsepass tasks <env> -n 5 --json`) returns the prompt, the
+   reference, a reply that is paid, and the task's own data.
+2. For each task, write two to five replies that are **clearly** wrong or **clearly** correct by the
+   task's own text, one difference each: a requirement skipped, an argument that contradicts the
+   request, the wrong unit, an extra side effect; a second valid answer, the same answer in another
+   notation. Change one thing at a time, so that a disagreement names its cause.
+3. `falsepass_replies(env, replies=[...])` scores them with the reference as the control.
+4. For a `false_pass` or `false_fail`, read your reply against the task once more: the usual
+   mistake is a reply that is not as wrong, or as right, as it was meant to be. Then
+   `falsepass_repro(env, replies=true, run=true)`, and look for the line in the grader.
+
+A reply on a task without a reference answer (a refusal is right, no tool call is needed) can be
+scored too; there is no control on it. If one fixed sentence is right on all of those, give it once
+with `falsepass init <target> --force --abstain TEXT`: P22 then runs with every audit.
+
+## Harbor tasks
+
+`falsepass init ./my-task` takes a folder in Harbor's task format (`task.toml`, `instruction.md`,
+`environment/`, `tests/test.sh`, optionally `solution/solve.sh`) or a folder of them. An audit runs
+in local Docker containers, not in a virtualenv, on 5 tasks by default (`-n`): the task's solution
+must be paid in full (H0) and earn the same in a second container (H2), an untouched container and
+empty output files must earn nothing (H1), and the solution with a file the instruction names
+emptied must earn less (H3). Then write submissions with `falsepass_replies`:
+`{"task": "my-task", "name": "...", "expect": "wrong", "files": {"out.csv": "..."}}` and/or
+`"shell": "..."`, run as the task's agent user in its working directory.
+
+- As in Harbor, the tests are copied in only after the submission has ended, and only the control
+  sees `solution/`. Separate verifier containers and declared artifacts are supported.
+- Left out, with the reason in a load note: tasks with several steps, Compose files, GPUs, Windows,
+  `[[verifier.collect]]`, and tasks that read a variable such as an API key from the environment.
+  Nothing is taken from your shell: a verifier that calls a paid model runs only after
+  `init --var NAME=VALUE`.
+- A host allowlist (`network_mode = "allowlist"`) is not enforced here; the network is left open.
+- The task's Dockerfile and scripts run in Docker on your machine: read a task you do not trust first.
+- `reach`, `rollout`, `propose` and `verify-fix` do not apply. To check a patch, run
+  `falsepass audit <env> --source <patched copy>`.
+
 ## Reward functions without an environment
 
 When the grader is a set of functions written for TRL's `GRPOTrainer` (`def
@@ -682,7 +727,7 @@ The output is a list of leads. Before an agent reports anything:
    scores that one row, and the reference as a control, on every task (`--tasks N` for a
    sample) and writes the counts and failing task keys to `audits/<env>/reach/` (a second
    run of the same rows replaces the file: copy it first to compare two runs). It covers
-   the per-example probes (P1–P9, P13–P21, A1, X1), T9, T11 (legacy environments: the
+   the per-example probes (P1–P9, P13–P22, A1, X1), T9, T11 (legacy environments: the
    reference out of the environment's own rollout), the tool-mode rows T5, T6 and T10
    (whose control is its own `reference` row), and OpenEnv's O1–O3 (A1's `json_most_common` and `json_union` are
    built from the tasks reach counts, so they can differ from the audit's replies: `first_completion`

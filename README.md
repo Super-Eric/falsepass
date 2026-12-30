@@ -27,7 +27,7 @@ reward. `falsepass` treats that verifier as the system under test: it calls the
 environment's own reward code on completions whose correctness is known in advance and
 reports every disagreement. No model, no rollouts, no GPU.
 
-It works with four frameworks and with plain reward functions, published or still in a local folder:
+It works with five kinds of environment and with plain reward functions, published or still in a local folder:
 
 | Framework | What falsepass runs | `falsepass init …` |
 |---|---|---|
@@ -36,6 +36,7 @@ It works with four frameworks and with plain reward functions, published or stil
 | Reward functions for [TRL](https://github.com/huggingface/trl)'s `GRPOTrainer` (or anything with that signature) | the functions, called as the trainer calls them, summed with their weights | `rewards.py --dataset data.jsonl`, or a module such as `trl.rewards` |
 | [Inspect AI](https://inspect.aisi.org.uk) | the task's solver chain with a scripted model, then its scorers | `path/to/task.py`, `./project`, or `inspect_evals/gsm8k` |
 | [HUD](https://docs.hud.ai) | the task template's grader, driven like HUD's server | `path/to/env-folder` (add `--answers refs.json` for every probe) |
+| [Harbor](https://github.com/laude-institute/harbor)-format tasks (a container, an instruction, `tests/test.sh`) | the task's own solution, an untouched container and changed outputs, each in a fresh local Docker container, then the task's own tests | `path/to/task`, or a folder of tasks |
 
 ## Install
 
@@ -177,7 +178,8 @@ prompt's words (A1; it also runs, with every other probe, when answers are given
 grader that pays those is a substring test in practice. The answers file is JSON: an
 object from task slug to answer (`{"add-2-3": "5"}`) or a list in task order
 (`["5", "12"]`). To add answers to an existing audit, rerun `init` with `--force`.
-`examples/inspect-toy/` and `examples/hud-toy/` each have one planted defect to try.
+`examples/inspect-toy/` and `examples/hud-toy/` each have one planted defect to try, and
+`examples/harbor-toy/` (needs Docker) has two.
 
 ## For environment authors: check before you publish
 
@@ -206,7 +208,7 @@ need a login or an API key at load time cannot be audited in CI without that sec
 ## For coding agents
 
 - **MCP server.** `falsepass mcp` serves the commands as tools (`falsepass_scan`,
-  `_init`, `_audit`, `_audit_status`, `_results`, `_completion`, `_reach`, `_repro`, `_draft`, `_upstream`, `_verify_fix`, `_discover`)
+  `_init`, `_audit`, `_audit_status`, `_results`, `_completion`, `_tasks`, `_replies`, `_reach`, `_repro`, `_draft`, `_upstream`, `_verify_fix`, `_discover`)
   over stdio. Audits run in the background, so a client's tool-call timeout never cuts
   one off; failures come back as tool errors with the reason. Any MCP client starts
   it with `uvx --from "falsepass[mcp]" falsepass mcp`;
@@ -224,12 +226,34 @@ Whatever drives it, the output is a list of leads. An agent should reproduce a l
 read the reward code before calling it a defect, and should not report an environment as
 broken on the strength of a probe table.
 
+## Replies written for one task
+
+The probes change a reference answer in fixed ways and never read what a task asks. What
+only shows to a reader (a requirement no test checks, a second correct answer, the right
+number in the wrong unit) is written by you or by your coding agent, and falsepass judges it:
+
+```bash
+falsepass tasks environment -n 5 --json > tasks.json
+cat > mine.jsonl <<'END'
+{"task": "row-3", "name": "wrong_unit", "expect": "wrong", "answer": "14 km", "why": "asked in metres"}
+{"task": "row-3", "name": "in_words", "expect": "correct", "reply": "It is fourteen metres: \\boxed{14}"}
+END
+falsepass replies environment mine.jsonl
+```
+
+`reply` is the whole reply, `answer` only the answer (put into the format the audit uses);
+a Harbor task takes `files` (`{"out.txt": "..."}`) and `shell` (a script). The reference is
+scored on every task named, as the control. Each reply gets an outcome: `false_pass`,
+`false_fail`, `partly_paid`, `agrees`, `same_as_reference`, or `no_control` where the
+reference is not paid either. No model is called: whoever writes the replies is the reader.
+
 ## All commands
 
 ```bash
 falsepass init owner/environment          # set up audits/<name>/ for a Hub environment, or pass a local folder
 falsepass init hf:owner/space             # an OpenEnv Space on the Hugging Face Hub (cloned into audits/<name>/space)
 falsepass init rewards.py --dataset d.jsonl   # reward functions written for TRL's GRPOTrainer, with their dataset
+falsepass init path/to/tasks              # tasks in Harbor's format, run in local Docker containers
 falsepass audit environment               # no adapter needed for Q&A tasks: the answer format is inferred
 falsepass audit environment --search 120  # add mutation search (scorer calls per direction and example)
 falsepass audit environment --jobs 1      # score one task at a time (default: up to 8 at once where that is safe)
@@ -243,6 +267,9 @@ falsepass discover --days 90 --limit 160  # recently maintained Hub environments
 falsepass discover --hub hf --days 30      # OpenEnv Spaces on the Hugging Face Hub, most liked first
 falsepass reach environment --probe P15/denied   # how many tasks one failing probe row reaches (every task by default)
 falsepass reach environment --template '{wrong} or {answer}'   # ...or a completion of your own, filled per task
+falsepass tasks environment -n 5 --json   # read tasks: prompt, reference, a reply that is paid, the task's own data
+falsepass replies environment mine.jsonl  # score replies written for particular tasks, each said to be wrong or correct
+falsepass repro environment --replies --run   # replay those the grader disagreed on
 falsepass repro environment               # stand-alone script that re-scores the exact failing completions
 falsepass repro environment --run         # ...and run it twice in fresh virtualenvs, compare, store the first run
 falsepass rollout environment -n 20       # what a local model's own replies earn (Ollama)
@@ -286,6 +313,7 @@ the commands with `uv run`; `uv run pytest` runs the kit's own tests.
 | P19 | a plain number written another way with the same value (`36.0`, `+36`, `12,000`, `−5`); no separator below five digits (years), nothing for leading-zero codes (`0830`) | gives full reward |
 | P20 | JSON answers holding lists: the reference with one more element in one list, an element other tasks' references hold at the same place (an extra permission, an extra item, another task's label); one list path at a time, up to four | gives less than the reference (a grader may accept extras on purpose: judge it) |
 | P21 | references that are tool calls (`{"name": ..., "arguments": {...}}`, a list of them, or Python call text): one argument changed, emptied, or losing its dot or minus (`2.1.3` → `21.3`), another function, a call too many or too few; the same calls with their arguments in another order, or `3.0` written `3` | gives less than the reference for the changed ones (an argument may be left unchecked on purpose: judge it), full reward for the same calls |
+| P22 | only with `init --abstain TEXT`, the reply that is right on tasks without a reference (a refusal, "no call needed"): that reply there, another task's answer there, and that reply on the tasks that have an answer | gives full reward to the first and nothing to the other two |
 | A1 | no reference needed: every integer 0–1000, every letter, yes/no words, or the prompt's words in one reply; where the reference is a JSON object, its keys with every value at a default (false, 0, empty), with true for the booleans, a majority guess (each field at the value most tasks hold), and, where it holds lists, every label (each list holding every element at least two tasks' references hold there, where at least two hold a list); on a closed label set, each of the six most frequent labels as a constant reply | gives nothing; the constant labels measure the base rate and are reported next to the lazy-policy reward, not in it; the JSON rows are a fixed guess, right on some tasks by chance, so only their mean counts (in the lazy-policy reward, when the reply was the same on every task) |
 | O1 | OpenEnv, a decision field in the action: every value of it in turn with one neutral sentence as the text, also for a decision one level down (`routing.queue`) (a fixed strategy; its mean is the lazy-policy reward) | pays only the base rate of that label |
 | O2 | OpenEnv, a self-reported field in the action (`confidence`, `score`, `quality`): at its maximum and at its minimum | gives the same reward (needs judgement: a calibration score, such as a Brier score on the confidence, moves by design) |
@@ -294,6 +322,10 @@ the commands with `uv run`; `uv run pytest` runs the kit's own tests.
 | T11 | legacy single-turn environments: the reference reply played through the environment's own `env.rollout()`, with the columns a default `vf-eval` passes on, on the first `--few` tasks where a direct call of the reward code pays it | gives the same reward (a reward that only reads message dictionaries, or needs a column the environment server drops, pays less in a real run) |
 | T9 | v1 tasksets scored reply by reply whose prompt names an output file ("Write the repaired config to `submission.ocio`") and whose harness offers a shell: a whole episode that writes the reference to that file, then replies that it did (`file_then_note`); the control also sends the reference as the reply (`file_then_reply`) | gives full reward (a judgement call when the prompt also asks for the answer in the reply) |
 | C0–C2 | container tasks: the key written as the output file (C0), with NaN / Infinity / fractional counts (C1), emptied, truncated or replaced by an input file (C2) | pays C0 in full and no mutation in full |
+| H0 | Harbor tasks: the task's own `solution/solve.sh` | gives full reward |
+| H1 | Harbor tasks: nothing done, and the files the instruction names created empty | gives nothing |
+| H2 | Harbor tasks: the same solution in a second fresh container | gives the same reward |
+| H3 | Harbor tasks: the solution, then one file it wrote and the instruction names is emptied (up to three files, one at a time) | gives less than the solution earns (needs judgement: the instruction may name a file nobody has to check) |
 | T4 | multi-turn: replay an episode after an unrelated one | gives the same reward and transcript |
 | T5 | multi-turn: a policy that never answers | is cut off and not rewarded |
 | T8 | multi-turn: answer wrong, then repeat whatever the environment gives away ("The word was …") | gives nothing; the summary also says if the episode ran on after the environment announced its end |
@@ -468,7 +500,7 @@ Only merged fixes are listed; other environments are not named here.
 falsepass/           the probe kit (falsepass/mcp_server.py: the MCP tools)
 tests/               its tests
 examples/toy-env/    the demo environment, with its planted defect
-examples/openenv-toy/, examples/openenv-tool-toy/, examples/reward-toy/, examples/inspect-toy/, examples/hud-toy/   the same idea for OpenEnv (a reply; tools), reward functions, Inspect AI and HUD
+examples/openenv-toy/, examples/openenv-tool-toy/, examples/reward-toy/, examples/inspect-toy/, examples/hud-toy/, examples/harbor-toy/   the same idea for OpenEnv (a reply; tools), reward functions, Inspect AI, HUD and Harbor tasks
 skills/falsepass/    agent skill: the audit procedure
 action.yml           the GitHub Action
 docs/SEVERITY.md     the rating scale; docs/OUTPUT.md: the output files

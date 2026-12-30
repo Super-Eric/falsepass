@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -226,3 +227,40 @@ def test_init_manual_writes_an_adapter_that_loads_and_scores_as_automatic_mode(t
     asyncio.run(adapter.prepare(scorer, examples))
     good, bad = (adapter.render(a, examples[0]) for a in (examples[0].answer, adapter.wrong_answer(examples[0])))
     assert asyncio.run(scorer.score(examples[0], good)).reward == 1.0 and asyncio.run(scorer.score(examples[0], bad)).reward == 0.0
+
+
+def test_a_declared_abstention_is_checked_on_the_tasks_without_a_reference(tmp_path: Path):
+    """P22: the right abstention is refused, and an answer is paid, by a reward that only compares answers."""
+    from falsepass import runner
+
+    (tmp_path / "r.py").write_text('''def exact_reward(completions, answer, **kwargs):
+    return [float(c.strip() == a if a else "UNKNOWN" not in c and bool(c.strip())) for c, a in zip(completions, answer)]
+''')
+    rows = [{"prompt": f"What is {i} + 1?", "answer": str(i + 1) if i % 4 else ""} for i in range(24)]
+    (tmp_path / "d.jsonl").write_text("\n".join(map(json.dumps, rows)))
+
+    def run(abstain: str) -> tuple[dict, str]:
+        folder = tmp_path / ("a" + abstain)
+        folder.mkdir()
+        (folder / "env.toml").write_text(f'[env]\nid = "r"\nframework = "reward"\ntask = "{tmp_path}/r.py"\ndataset = "{tmp_path}/d.jsonl"\n'
+                                         f'functions = ["exact_reward"]\nweights = [1.0]\nabstain = "{abstain}"\n')  # fmt: skip
+        payload = runner.run(folder, n=10, hash_seed=False)
+        found: dict = {}
+        for r in payload["results"]:
+            if r["probe"] == "P22":
+                found.setdefault(r["variant"], []).append((r["score"], r["passed"]))
+        return found, (folder / "summary.md").read_text()
+
+    found, _ = run("UNKNOWN")
+    from falsepass import repro, replies
+
+    script = repro.generate(tmp_path / "aUNKNOWN", ["P22"])
+    printed = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=True).stdout
+    assert printed.count("0.000000  expected full  P22") == 2 and printed.count("1.000000  expected 0     P22") == 2
+    bare = "row-4"  # a task without a reference can be named too
+    row = replies.run(tmp_path / "aUNKNOWN", [{"task": bare, "name": "a", "expect": "correct", "reply": "UNKNOWN"}])["rows"][0]
+    assert (row["outcome"], row["reference_score"]) == ("false_fail", None)
+    assert found == {"abstains_where_an_answer_exists": [(0.0, True)] * 10, "abstains_where_right": [(0.0, False)] * 6,
+                     "answers_where_abstaining_is_right": [(1.0, False)] * 6}  # fmt: skip
+    found, summary = run("")
+    assert not found and "--abstain TEXT" in summary

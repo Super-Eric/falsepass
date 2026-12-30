@@ -1,6 +1,6 @@
 ---
 name: falsepass
-description: Audit the reward code of an RL environment or eval task (verifiers / Prime Intellect Environments Hub, OpenEnv / Hugging Face Spaces, Inspect AI, HUD, or plain reward functions written for TRL's GRPOTrainer; published or local) for false passes and false fails with the falsepass CLI, confirm each lead, and write it up fairly. Use when asked to check, audit or harden an environment's grader, verifier or reward function.
+description: Audit the reward code of an RL environment or eval task (verifiers / Prime Intellect Environments Hub, OpenEnv / Hugging Face Spaces, Inspect AI, HUD, Harbor container tasks, or plain reward functions written for TRL's GRPOTrainer; published or local) for false passes and false fails with the falsepass CLI, confirm each lead, and write it up fairly. Use when asked to check, audit or harden an environment's grader, verifier or reward function.
 ---
 
 # Audit an RL environment's grader with falsepass
@@ -98,7 +98,27 @@ check reads the source and is not a sandbox: a Space you do not trust belongs in
   `"status": "running"`, call `falsepass_audit_status` until it finishes;
   `falsepass_cancel` stops a job that is no longer wanted.
 
-## 3. Confirm before you claim
+## 3. Read tasks and write replies of your own
+
+The probes cannot know what a task asks. After the audit, take a few tasks and test what only a
+reader can: `falsepass tasks environment -n 5 --json`, then write per task two to five replies that
+are clearly wrong or clearly correct by the task's text, one difference each (a requirement skipped,
+an argument that contradicts the request, the wrong unit; a second valid answer, another notation):
+
+```bash
+falsepass replies environment mine.jsonl
+# {"task": "row-3", "name": "wrong_unit", "expect": "wrong", "answer": "14 km", "why": "asked in metres"}
+# "reply" in place of "answer" is the whole reply; a Harbor task takes "files" and/or "shell"
+falsepass repro environment --replies --run     # replays the disagreements
+```
+
+`false_pass` and `false_fail` are leads. Read your reply against the task again before you believe one.
+Tasks whose right reply is a refusal: `falsepass init <target> --force --abstain TEXT` adds P22.
+
+A folder in Harbor's task format (`task.toml`, `tests/test.sh`) is audited in local Docker containers
+(H0 to H3); its `instruction.md` and tests are the place to look for requirements nobody checks.
+
+## 4. Confirm before you claim
 
 For each lead:
 
@@ -126,7 +146,7 @@ For each lead:
    stops paying. It reruns the repro only; `falsepass audit environment --source <folder>`
    runs every probe on the patch (the release's results are kept in `release-run/`).
 
-## 4. Write it up
+## 5. Write it up
 
 For the maintainer: environment and version, the exact completion, the score it got
 and should get, the line of code and why, how many tasks are affected, a minimal repro,

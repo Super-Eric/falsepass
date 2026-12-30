@@ -4,13 +4,15 @@ Everything an audit writes lives in `audits/<env>/` (or the folder given with `-
 
 | File | For | Written by |
 |---|---|---|
-| `env.toml` | how the environment is installed: `id`, `framework` (`verifiers`, `inspect`, `hud`; default verifiers), `task` (Inspect or HUD task spec), `package`, `version`, `module`, `index`, `verifiers` / `inspect_ai` / `hud` (version pins), optional `source` (a local folder), `answers` (HUD reference file), `extra`, `python`, `load_args` | `falsepass init` |
+| `env.toml` | how the environment is installed: `id`, `framework` (`verifiers`, `inspect`, `hud`, `openenv`, `reward`, `harbor`; default verifiers), `task` (Inspect or HUD task spec), `package`, `version`, `module`, `index`, `verifiers` / `inspect_ai` / `hud` (version pins), optional `source` (a local folder), `answers` (HUD reference file), `extra`, `python`, `load_args` | `falsepass init` |
 | `src/` | the Hub wheel's source, for the static scan (local environments are scanned in place); for an installed Inspect task, its own folder and its scorers' modules, rewritten on every audit | `falsepass init`; `falsepass audit` for Inspect |
 | `probe-results.json` | every probe run, machine-readable (below) | `falsepass audit` |
 | `summary.md` | the same for people: headline numbers, one row per probe variant, reward terms, static hints | `falsepass audit` |
 | `completions.json` | the full text of every completion a result refers to, keyed by `completion_id` | `falsepass audit` |
 | `job.json`, `job.log` | an audit or reach job started from the MCP server: its `command`, state (`running`, `finished`, `failed`), pid, start time, and its console output | `falsepass mcp` |
 | `reach/<probe>.json`, `reach/latest.json` | per-row counts over many tasks (below) | `falsepass reach` |
+| `replies/latest.json`, `replies/tasks.json` | replies of the caller's own with an outcome each, and tasks to write them from (below) | `falsepass replies`, `falsepass tasks` |
+| `repro_replies.py` | stand-alone script that re-scores the replies the grader disagreed on | `falsepass repro --replies` |
 | `repro_auto.py` | stand-alone script that re-scores the failing completions; under a reference-relative scale each line shows the scaled score and, in parentheses, the raw reward with the task's floor and reference | `falsepass repro` |
 | `repro_auto.output.txt`, `repro-run.json` | the first of two runs of a repro script, headed by its command, whether the second was identical and what ran (falsepass build, audited bytes, resolved versions); the comparison as JSON (below) | `falsepass repro --run` |
 | `REPORT.draft.md` | candidate findings to review (`REPORT.draft.generated.md` when a `REPORT.draft.md` not written by the tool is there) | `falsepass draft` |
@@ -243,6 +245,27 @@ or, for a row that must earn less than the reference (`below_reference`), the re
 own score on that task (`<1.000000`). `repro` replays audit rows only; a `reach` row
 is checked by running the same reach call again. A first run that fails gives `error`
 and `stderr` instead, and nothing is stored.
+
+## replies/latest.json
+
+Written by `falsepass replies`; `falsepass tasks` writes `replies/tasks.json` next to it.
+
+```json
+{"meta": {"environment": "owner/env", "replies": 4, "tasks": 2, "format": "reasoning+boxed", "max_reward": 1.0,
+          "tasks_with_control": 2, "reference_not_paid": [], "note": "", "loader": {"…": "for repro"}},
+ "counts": {"wrong": {"false_pass": 1, "agrees": 1}, "correct": {"agrees": 2}},
+ "rows": [{"task": "row-3", "name": "wrong_unit", "expect": "wrong", "outcome": "false_pass", "score": 1.0,
+           "reference_score": 1.0, "why": "asked in metres", "reply": "…", "metrics": {}, "errors": []}],
+ "results": ["the same rows, and the control, in the shape of probe-results.json"]}
+```
+
+`outcome` is one of `false_pass` (said to be wrong, paid as much as the reference or in full),
+`false_fail` (said to be correct, paid less than the reference), `partly_paid` (said to be wrong,
+paid something), `same_as_reference` (said to be wrong, identical to the reference reply),
+`no_control` (said to be correct, not paid, but neither is the reference), `error` (no score) and
+`agrees`. `replies --json` and the MCP tool return `counts` and `disagreements` (every row that does
+not agree, the reply cut to 600 characters) without `results`. `replies` exits 0 whatever the
+outcomes, and 2 for a mistake in the file or an unknown task.
 
 ## reach/<probe>.json
 

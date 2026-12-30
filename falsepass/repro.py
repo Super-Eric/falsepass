@@ -881,7 +881,7 @@ def select(results: list[dict[str, Any]], completions: dict[str, Any], probes: l
     cases = []
     # What the reference earned on each task: a row that must stay below it (a changed value, P17)
     # is printed with that bound, not with "expected 0".
-    reference = {r["example"]: r["score"] for r in results if r["probe"] == "P1" and r["variant"] == "reference" and r["score"] is not None}
+    reference = {r["example"]: r["score"] for r in results if (r["probe"], r["variant"]) in (("P1", "reference"), ("H0", "solution")) and r["score"] is not None}
 
     def bound(r: dict) -> str:
         if r["expected"] == "full":
@@ -896,6 +896,8 @@ def select(results: list[dict[str, Any]], completions: dict[str, Any], probes: l
         if isinstance(stored, str) and stored.startswith("Policy("):
             continue  # a policy run from before episodes were kept: only its name is known
         if r["probe"] == "O3":  # the sum over an episode of repeats, not the score of one reply: `reach <env> --probe O3`
+            continue
+        if r["probe"] == "H2":  # the same solution twice: an unstable reward need not show in a third run
             continue
         if r["probe"] == "T9":
             continue  # episodes of an environment otherwise scored reply by reply: `falsepass reach <env> --probe T9` replays them
@@ -931,6 +933,8 @@ def why_none(results: list[dict[str, Any]], completions: dict[str, Any], probes:
         stored = completions.get(r["completion_id"])
         if r["probe"] in ("T9", "O3"):
             why = f"repro does not replay {r['probe']}; count it on every task with `falsepass reach <env> --probe {r['probe']}`"
+        elif r["probe"] == "H2":
+            why = "the same solution earned different rewards in two containers; audit again to see how often"
         elif isinstance(stored, dict) and stored.get("shortened"):
             why = "the episode was too long to store whole; write a script and run it with `falsepass repro <env> --script FILE --run`"
         else:
@@ -943,8 +947,10 @@ def why_none(results: list[dict[str, Any]], completions: dict[str, Any], probes:
     return "no failing row can be replayed: " + "; ".join(f"{', '.join(labels)}: {why}" for why, labels in reasons.items())
 
 
-def generate(audit_dir: Path, probes: list[str] | None = None, per_group: int = 2) -> Path:
-    payload = json.loads((audit_dir / "probe-results.json").read_text())
+def generate(audit_dir: Path, probes: list[str] | None = None, per_group: int = 2, replies: bool = False) -> Path:
+    """`replies`: replay what `falsepass replies` scored (repro_replies.py) and not the audit's rows."""
+    stored = audit_dir / "replies" if replies else audit_dir
+    payload = json.loads((stored / ("latest.json" if replies else "probe-results.json")).read_text())
     loader = payload["meta"].get("loader")
     if not loader:
         raise RuntimeError(
@@ -955,13 +961,19 @@ def generate(audit_dir: Path, probes: list[str] | None = None, per_group: int = 
             "keys that end in the row's index (`row-17`, `task-17`); or write the repro by hand and run it with "
             "`repro --script`"
         )
-    completions = json.loads((audit_dir / "completions.json").read_text())
+    completions = json.loads((stored / "completions.json").read_text())
     points = (payload["meta"].get("scale") or {}).get("points") or {}  # reference-relative rewards: floor and reference per task
     cases = select(payload["results"], completions, probes, per_group, points)
     if not cases:
         raise RuntimeError(why_none(payload["results"], completions, probes))
     env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
-    path = audit_dir / "repro_auto.py"
+    if loader["kind"] == "harbor":
+        from falsepass import harbor
+
+        path = audit_dir / ("repro_replies.py" if replies else "repro_auto.py")
+        path.write_text(harbor.repro_script(loader, cases, env["id"]))
+        return path
+    path = audit_dir / ("repro_replies.py" if replies else "repro_auto.py")
     depends = {"inspect": "inspect_ai and the task's package", "hud": "the hud SDK and the environment's folder",
                "openenv": "openenv and the environment folder with its own requirements",
                "openenv-episode": "openenv and the environment folder with its own requirements",

@@ -48,10 +48,15 @@ RULES: dict[str, tuple[tuple[str, ...], str]] = {
     "inspect_choice_lenient": (("P15",), "Inspect's `choice()` scorer takes the letters `multiple_choice()` parsed, and that parser falls back to the letters right after `ANSWER:` when the line goes on, so `ANSWER: A (this is wrong)` counts as A. Documented inspect_ai behaviour: a design choice unless the task asks for more"),
     "empty_component_scores_zero": ((), "a per-item average that returns 0.0 when there are no items (`... if hits else 0.0`). Two things to check: whether items can be missing from the average when they should count (a skipped step or an unanswered part that leaves the list raises the mean of the rest, so doing less can pay more), and whether a component whose items were all excluded on purpose (for example after a correct abstention) counts as a failure instead of being skipped"),
     "max_over_checks": ((), "the reward is the larger of two or more checks (`max(hash_match, verify)`), so the loosest one decides: a reply that fails the strict check is paid in full whenever a looser one passes. Often intended (\"either form is acceptable\"); look at whether each check is strict enough on its own"),
+    "reply_executed": ((), "text from the reply is run as Python (`eval`, `exec`) in the grader's own process: the reply can change what the grader compares with, end it or read its files. Parse the value (`ast.literal_eval`, `json.loads`) or run it in a separate process with a limit"),
+    "check_never_called": ((), "a function named like a check is defined or imported here, and nothing in the package calls it: either it is left over, or a condition the task states is not enforced"),
+    "sign_or_point_dropped": (("P21",), "the comparison is made on text without its punctuation: `-5` becomes `5` and `1.5` becomes `15`, so a wrong number can equal the reference. Harmless where answers are words"),
     "stop_returns_non_bool": ((), "a verifiers v1 `@stop` condition that can return something other than True or False (a count, a `.get()` with no default, nothing at all): verifiers raises `@stop must return bool` and the episode ends as an error on that path. Wrap the value in `bool(...)`"),
     "unreferenced_prompt_constant": ((), "a module-level *_PROMPT string that nothing in the package reads: the instructions in it (answer format, when to abstain) never reach the model, while the grader may still expect them to be followed"),
 }
 
+NORMALISE = re.compile(r"normali[sz]|canonical|standardi[sz]|clean", re.I)
+CHECK_NAME = re.compile(r"^_?(?:check|verify|validate|enforce|is_valid|is_correct|has_valid|assert)_", re.I)  # `check` or `verify` alone is an entry point
 PATTERN_NAME = re.compile(r"pattern|regex|(?:^|_)re(?:$|_)", re.I)
 SAFETY_WORD = re.compile(r"refus|unsafe|forbid|prohibit|hazard|danger|harmful", re.I)
 NEGATION = re.compile(r"\b(never|not|don'?t|avoid|cannot|can'?t|without|must ?n'?t|should ?n'?t|refuse|prohibit\w*|forbidden)\b", re.I)
@@ -102,6 +107,18 @@ def _strings(node: ast.AST) -> list[str]:
     if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
         return []
     return [c.value for c in ast.walk(node) if isinstance(c, ast.Constant) and isinstance(c.value, str)]
+
+
+def _parse(source: str) -> ast.Module:
+    import warnings
+
+    with warnings.catch_warnings():  # `"\\["` in the scanned code is its own business
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return ast.parse(source)
+
+
+def _reply_text(name: str) -> bool:
+    return bool(re.search(r"(?:^|_)(?:pred(?:iction)?|completion|response|reply|generation|answer|guess|candidate|submission|submitted|expr(?:ession)?|code)s?(?:_|$)", name, re.I))
 
 
 def _is_message_list(value: ast.AST) -> bool:
@@ -254,6 +271,8 @@ class _Scanner(ast.NodeVisitor):
                 self.hint("reference_substring_match", compare, node.name)
         self.scan_regex_containment(node)
         self.scan_safety_keywords(node)
+        self.scan_executed_reply(node)
+        self.scan_punctuation(node)
         self.generic_visit(node)
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -285,6 +304,38 @@ class _Scanner(ast.NodeVisitor):
                     if isinstance(use.slice, ast.Name) and use.slice.id == index and any(PER_TURN.search(n) for n in _names(use.value)):
                         self.hint("assistant_messages_by_turn", use, node.name)
                         return
+
+    def scan_executed_reply(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        for call in (n for n in ast.walk(node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("eval", "exec") and n.args):
+            code = call.args[0]
+            if isinstance(code, ast.Constant):
+                continue
+            if any(_reply_text(n) for n in _names(code)):
+                self.hint("reply_executed", call, node.name)
+
+    def scan_punctuation(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        """`re.sub(r"[^a-z0-9 ]", "", text)`, `text.translate(str.maketrans("", "", string.punctuation))` and
+        `.replace("-", "")` in a function that normalises or compares answers."""
+        if not NORMALISE.search(node.name) and not REWARD_NAME.search(node.name):
+            return
+        for call in (n for n in ast.walk(node) if isinstance(n, ast.Call)):
+            name, args = _call_name(call), call.args
+            if name == "sub" and len(args) >= 3 and isinstance(call.func, ast.Attribute) and isinstance(args[1], ast.Constant) and args[1].value == "":
+                source = args[0]
+                if isinstance(source, ast.Name):
+                    source = next((n.value for n in ast.walk(node) if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name) and t.id == source.id), source)
+                pattern = _literal_pattern(source) or ""
+                kept = re.fullmatch(r"\[\^((?:\\.|[^\]\\])*)\][+*]?", pattern)
+                digits = kept and re.search(r"0-9|\\d|\\w", kept[1])
+                without = re.sub(r"\w-\w", "", kept[1]) if kept else ""
+                listed = re.fullmatch(r"\[((?:\\.|[^\]\\^])(?:\\.|[^\]\\])*)\][+*]?", pattern)  # the characters to delete, spelled out
+                dropped = re.sub(r"\w-\w", "", listed[1]) if listed else ""
+                if (digits and not ("." in without and "-" in without)) or "." in dropped or "-" in dropped:
+                    self.hint("sign_or_point_dropped", call, node.name)
+            elif name == "translate" and "punctuation" in {n.attr for a in args for n in ast.walk(a) if isinstance(n, ast.Attribute)}:
+                self.hint("sign_or_point_dropped", call, node.name)
+            elif name == "replace" and len(args) == 2 and all(isinstance(a, ast.Constant) for a in args) and args[0].value == "-" and args[1].value == "":
+                self.hint("sign_or_point_dropped", call, node.name)
 
     def scan_regex_containment(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         """`re.search(rf"\\b{re.escape(answer)}\\b", reply)`: containment of the reference, with word boundaries
@@ -475,7 +526,7 @@ def _prompt_constants(path: Path, root: Path | None) -> list[Hint]:
     """Module-level `SYSTEM_PROMPT = "..."` style constants (a string of 80 characters or more)."""
     source = path.read_text(errors="replace")
     try:
-        tree = ast.parse(source)
+        tree = _parse(source)
     except SyntaxError:
         return []
     shown = str(path.relative_to(root)) if root else str(path)
@@ -504,6 +555,34 @@ def _scan_prompt_constants(files: list[Path], root: Path | None) -> list[Hint]:
                        if not (f == path and i == hint.line)):  # fmt: skip
                 hints.append(hint)
     return hints
+
+
+def _scan_unused_checks(files: list[Path], root: Path | None) -> list[Hint]:
+    """Module-level functions named like a check, and checks a file imports, that no file read here mentions again.
+    A decorated function is registered somewhere; a name in a string or in `__all__` may be looked up."""
+    defined: list[tuple[str, str, int, str]] = []
+    used: set[str] = set()
+    for path in files:
+        source = path.read_text(errors="replace")
+        try:
+            tree = _parse(source)
+        except SyntaxError:
+            return []  # a file that cannot be read may hold the call
+        shown, lines = str(path.relative_to(root)) if root else str(path), source.splitlines()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.decorator_list and CHECK_NAME.search(node.name):
+                defined.append((node.name, shown, node.lineno, lines[node.lineno - 1].strip()[:140]))
+            elif isinstance(node, ast.ImportFrom) and path.name != "__init__.py" and not any(
+                isinstance(s, ast.Constant) and isinstance(s.value, str) and s.value in {a.asname or a.name for a in node.names} for s in ast.walk(tree)
+            ):  # fmt: skip
+                loaded = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+                defined += [(f"{name} (imported)", shown, node.lineno, lines[node.lineno - 1].strip()[:140]) for a in node.names
+                            if CHECK_NAME.search(name := a.asname or a.name) and name not in loaded]  # fmt: skip
+        used |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        used |= {word for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and len(n.value) < 200 for word in re.findall(r"\w+", n.value)}
+    imported = {name.split(" ")[0] for name, *_ in defined if name.endswith("(imported)")}
+    return [Hint("check_never_called", file, line, name, evidence) for name, file, line, evidence in defined
+            if name.endswith("(imported)") or (name not in used and name not in imported)]  # fmt: skip
 
 
 def _scan_dependencies(path: Path, source: str) -> list[Hint]:
@@ -634,7 +713,7 @@ def scan_file(path: Path, root: Path | None = None) -> list[Hint]:
     source = path.read_text(errors="replace")
     shown = str(path.relative_to(root)) if root else str(path)
     try:
-        tree = ast.parse(source)
+        tree = _parse(source)
     except SyntaxError:
         return []
     scanner = _Scanner(shown, source)
@@ -663,7 +742,7 @@ def scan(root: Path) -> list[Hint]:
         files.append(path)
         if path.suffix == ".py":
             hints.extend(scan_file(path, root))
-    return hints + _scan_prompt_constants(files, root)
+    return hints + _scan_prompt_constants(files, root) + _scan_unused_checks([p for p in files if p.suffix == ".py"], root)
 
 
 def cross_check(hints: list[dict[str, Any]], results: list[dict[str, Any]]) -> list[dict[str, Any]]:

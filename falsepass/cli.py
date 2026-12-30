@@ -28,6 +28,8 @@ def install_args(env: dict, source: str | Path | None = None) -> list[str]:
     package (a folder with a pyproject.toml) and `verifiers_source` for verifiers itself.
     `source` given here (a patched copy, an upstream checkout) overrides the file's."""
     source = source or env.get("source")
+    if env.get("framework") == "harbor":  # nothing to install: the tasks run in Docker containers
+        return []
     if env.get("framework") == "reward":  # the file is imported from its path (FALSEPASS_SOURCE for a patched copy)
         args = []
     elif env.get("framework") == "openenv":  # the folder is imported from its path (FALSEPASS_SOURCE for a patched copy), not installed
@@ -90,6 +92,10 @@ def env_vars(env: dict) -> list[str]:
 def uv_command(audit_dir: Path, extra: list[str], module: str = "falsepass.runner", source: str | Path | None = None) -> list[str]:
     env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
     settings = [*(f"{k}={v}" for k, v in OFFLINE_ENV.items() if OFFLINE), *env_vars(env)]
+    if env.get("framework") == "harbor":  # falsepass itself drives Docker: no virtualenv
+        what = "audit" if module == "falsepass.runner" else "tasks" if "--show" in extra else "replies"
+        words = [*(["env", f"FALSEPASS_SOURCE={Path(source).resolve()}"] if source else []), sys.executable, "-P", "-m", "falsepass.harbor"]
+        return [*words, str(audit_dir), what, *extra]
     command = [
         *(["env", *settings] if settings else []),
         "uv", "run", "--isolated", "--no-project", "--python", env.get("python", "3.12"),
@@ -112,6 +118,8 @@ def source_command(audit_dir: Path, extra: list[str], module: str, source: Path 
 
     env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
     noted = [f"FALSEPASS_AUDIT_SOURCE={Path(source).resolve()}"] if source is not None else []  # recorded in the results
+    if env.get("framework") == "harbor":
+        return uv_command(audit_dir, extra, module, source)
     if source is not None and env.get("framework") in ("openenv", "reward"):  # the patched folder or file is read in place of env.toml's
         return ["env", *noted, f"FALSEPASS_SOURCE={Path(source).resolve()}", *uv_command(audit_dir, extra, module, None)]
     if verify.overlay(source):
@@ -771,6 +779,10 @@ def missing_audit(env: str, needs: str = "env.toml") -> int:
         print(f"falsepass: no audit named {env!r} in {Path.cwd() / 'audits'} (set up here: {', '.join(known) or 'none'}). "
               f"Run `falsepass init <target>` first; it prints the name to use.", file=sys.stderr)  # fmt: skip
         return 1
+    if needs == "replies/latest.json":
+        print(f"falsepass: no replies have been scored on {set_up.name} yet. Run `falsepass replies {set_up.name} FILE` first "
+              f"(`falsepass tasks {set_up.name}` shows the tasks).", file=sys.stderr)  # fmt: skip
+        return 1
     job = set_up / "job.json"
     started = json.loads(job.read_text()) if job.is_file() else {}
     if started.get("state") == "running" and started.get("command", "audit") == "audit":  # not the job that is asking
@@ -841,7 +853,7 @@ def scaffold(args) -> int:
     import os
     import re
 
-    from falsepass import hub, hud_support, inspect_support, openenv_support, reward_support
+    from falsepass import harbor, hub, hud_support, inspect_support, openenv_support, reward_support
 
     variables, env_args, wrong = given_settings(args)
     if wrong:
@@ -879,6 +891,11 @@ def scaffold(args) -> int:
         info = openenv_support.describe(local, args.answers)
         if space:
             info["id"] = f"hf/{owner}/{repo}"
+    elif args.framework == "harbor" or (args.framework is None and harbor.uses_harbor(local)):
+        info = harbor.describe_folder(local)
+        if not harbor.task_folders(local):
+            print(f"falsepass: no Harbor task under {local} (a folder with task.toml and tests/)", file=sys.stderr)
+            return 1
     elif args.framework == "reward" or (args.framework is None and reward_support.uses_reward_functions(local)
                                          and not inspect_support.uses_inspect(local)):
         try:
@@ -925,6 +942,8 @@ def scaffold(args) -> int:
         info.setdefault("vars", {}).update(variables)
     if env_args:
         info.setdefault("env_args", {}).update(env_args)
+    if args.abstain:
+        info["abstain"] = args.abstain
     if args.without:
         from falsepass.openenv_support import requirement_name
 
@@ -944,7 +963,7 @@ def scaffold(args) -> int:
 
     named = {"env_args": env_args, "vars": variables, "env_class": getattr(args, "env_class", None),
              "action_class": getattr(args, "action_class", None), "host_commands": getattr(args, "host_commands", None),
-             "extra": args.extra or args.without, "verifiers": args.verifiers, "answers": getattr(args, "answers", None)}  # fmt: skip
+             "extra": args.extra or args.without, "verifiers": args.verifiers, "answers": getattr(args, "answers", None), "abstain": args.abstain}  # fmt: skip
     # the same target (a value init leaves out when empty, such as a Space's missing version, is the same as none)
     same_target = bool(old) and all((old.get(k) or None) == (info.get(k) or None)
                                     for k in ("id", "version", "task", "source", "dataset", "functions", "weights"))  # fmt: skip
@@ -956,7 +975,7 @@ def scaffold(args) -> int:
             if old.get(key) and any(k not in (info.get(key) or {}) for k in old[key]):
                 info[key] = {**old[key], **(info.get(key) or {})}
                 kept.append(key)
-        for key in ("env_class", "action_class", "verifiers", "answers", "extra"):
+        for key in ("env_class", "action_class", "verifiers", "answers", "extra", "abstain"):
             if not named[key] and old.get(key) and differs(key):
                 info[key] = old[key]
                 kept.append(key)
@@ -993,7 +1012,7 @@ def scaffold(args) -> int:
     keys = ("id", "framework", "task", "package", "version", "module", "index", "verifiers", "python", "inspect_ai", "hud",
             "openenv", "openenv_declared", "openenv_locked", "app", "env_class", "action_class", "factory", "host_commands", "dataset", "split", "dataset_config", "functions", "weights",
             "answer_column", "prompt_column", "map", "pythonpath", "source", "answers", "extra", "wheel_sha256",
-            "project_urls")  # fmt: skip
+            "project_urls", "abstain")  # fmt: skip
     required = ("index",) if info.get("framework", "verifiers") == "verifiers" else ()
     lines = [f"{key} = {toml_value(info[key])}" for key in keys if info.get(key) or key in required]
     for table in ("vars", "env_args"):  # TOML inline tables, not JSON
@@ -1108,6 +1127,10 @@ def scaffold(args) -> int:
         how = ("with the reference answers given" if info.get("answers") else
                "answer-free probes unless the task records carry an answer; add --answers for all")
         print(f"created {audit_dir}/env.toml — each reply goes through the environment's own reset() and step() ({how}):")
+    elif info.get("framework") == "harbor":
+        found = len(harbor.task_folders(local))
+        print(f"created {audit_dir}/env.toml — {found} Harbor task{'s' * (found != 1)}, run in local Docker containers (their own Dockerfiles "
+              "and scripts run there; -n 5 tasks by default). Then `falsepass replies` for submissions of your own:")
     elif info.get("framework") == "hud":
         how = "with the reference answers given" if info.get("answers") else "answer-free probes only; add --answers for all"
         print(f"created {audit_dir}/env.toml — each reply is graded by its task template ({how}):")
@@ -1145,7 +1168,7 @@ def scaffold(args) -> int:
     if no_export:
         print(f"  ({no_export})")
     if info.get("source"):
-        how = "read in place from" if info.get("framework") in ("openenv", "reward") else "installed from"
+        how = "read in place from" if info.get("framework") in ("openenv", "reward", "harbor") else "installed from"
         print(f"  ({how} {info['source']} on every run, so edits are picked up)")
     if info.get("others"):
         if info.get("framework") == "reward":
@@ -1217,7 +1240,7 @@ def main(argv: list[str] | None = None) -> int:
     init.add_argument("--version", help="environment version (default: latest on the Hub)")
     init.add_argument("--verifiers", help="verifiers version to pin (default: inferred from the wheel)")
     init.add_argument("--manual", action="store_true", help="also write an adapter.py skeleton to fill in")
-    init.add_argument("--framework", choices=["verifiers", "inspect", "hud", "openenv", "reward"], help="force the framework (default: detected)")
+    init.add_argument("--framework", choices=["verifiers", "inspect", "hud", "openenv", "reward", "harbor"], help="force the framework (default: detected)")
     init.add_argument("--dataset", metavar="SPEC", help="reward functions: the rows to score with, a .jsonl/.json/.csv/.parquet file, "
                                                         "hf:owner/name, or call:function (a function in the reward file returning rows)")
     init.add_argument("--func", action="append", metavar="NAME", help="reward functions: which to use, in order (repeatable; default: "
@@ -1249,6 +1272,9 @@ def main(argv: list[str] | None = None) -> int:
     init.add_argument("--env-arg", dest="env_args", action="append", default=[], metavar="NAME=VALUE",
                       help="OpenEnv: a keyword the environment class (or factory) is built with, for a level or mode that is fixed "
                            "when it is made and that reset() cannot change, e.g. level=hard (repeatable; with --force on an audit that exists, or one audit per value with --name)")
+    init.add_argument("--abstain", metavar="TEXT",
+                      help="the reply that is right on tasks without a reference answer (e.g. 'No function call is needed.'): P22 then checks that "
+                           "it is paid there, that an answer is not, and that it is not paid on the other tasks")
     init.add_argument("--var", dest="vars", action="append", default=[], metavar="NAME=VALUE",
                       help="an environment variable the environment reads (a data path, a mode), set on every run (repeatable)")
     init.add_argument("--with", dest="extra", action="append", default=[], metavar="REQ",
@@ -1274,13 +1300,15 @@ def main(argv: list[str] | None = None) -> int:
                                         "instead of writing repro_auto.py; what follows a final `--` is passed to it, "
                                         "and that output is stored apart (e.g. `--run --script repro.py -- --tasks 50`)")
     repro.add_argument("--json", action="store_true", help="with --run: print the result as JSON")
+    repro.add_argument("--replies", action="store_true", help="replay the replies of the last `falsepass replies` run that the "
+                                                              "grader disagreed on (repro_replies.py), not the audit's rows")
     repro.add_argument("--source", type=Path, help="with --run: take the environment from this patched copy (stored apart "
                                                    "from the unpatched output)")
     reach = sub.add_parser(
         "reach", help="count how many tasks a probe fails on: a sample of N or every task (after an audit)",
         epilog="Scores only the probe rows asked for, plus the reference (P1) as a control, in an isolated "
                "virtualenv like `audit`, and writes audits/<env>/reach/<probe>.json; the stored audit results are "
-               "not touched. Per-example probes only (P1-P9, P13-P21, A1, X1). Examples: "
+               "not touched. Per-example probes only (P1-P9, P13-P22, A1, X1). Examples: "
                "falsepass reach my-env --probe P15/denied --tasks all; "
                "falsepass reach my-env --template '\\boxed{{answer} \\text{ is wrong}}' --template '{wrong} or {answer}'",
     )  # fmt: skip
@@ -1301,6 +1329,29 @@ def main(argv: list[str] | None = None) -> int:
     reach.add_argument("--source", type=Path, help="install the environment from this local folder instead of its release "
                                                    "(a folder without pyproject.toml is laid over the release, as in verify-fix)")
     reach.add_argument("--out", help="folder for the result (default audits/<env>/reach/)")
+    listed = sub.add_parser(
+        "tasks", help="show tasks: the prompt, the reference, a reply that is paid, and the task's own data",
+        epilog="What you need to write replies of your own for `falsepass replies`. Writes audits/<env>/replies/tasks.json.")
+    listed.add_argument("env")
+    listed.add_argument("-n", default="5", help="how many tasks, sampled (default 5)")
+    listed.add_argument("--task", action="append", default=[], metavar="KEY", help="show this task, by its key as in the results, e.g. row-17 (repeatable)")
+    listed.add_argument("--seed", default="0")
+    listed.add_argument("--json", action="store_true", help="print the tasks as JSON, with each task's own data")
+    listed.add_argument("--print-command", action="store_true", help="show the uv command and exit")
+    listed.add_argument("--source", type=Path, help="take the environment from this patched copy")
+    own = sub.add_parser(
+        "replies", help="score replies you wrote for particular tasks, with what you say they are (wrong or correct)",
+        epilog='FILE holds a JSON list, or one object per line: {"task": "row-3", "name": "wrong_unit", "expect": "wrong", '
+               '"reply": "the whole reply", "why": "..."}; "answer" in place of "reply" gives only the answer, put into the '
+               "answer format. The reference is scored on every task named, as the control. Writes "
+               "audits/<env>/replies/latest.json; `falsepass repro <env> --replies --run` replays the disagreements.")
+    own.add_argument("env")
+    own.add_argument("file", type=Path, help="the replies (JSON or JSON lines; - reads standard input)")
+    own.add_argument("--seed", default="0")
+    own.add_argument("--jobs", help="tasks scored at once where safe (default up to 8)")
+    own.add_argument("--json", action="store_true", help="print the result as JSON")
+    own.add_argument("--print-command", action="store_true", help="show the uv command and exit")
+    own.add_argument("--source", type=Path, help="score with this patched copy of the environment")
     drafted = sub.add_parser("draft", help="write REPORT.draft.md: candidate findings for manual review")
     drafted.add_argument("env")
     over = sub.add_parser("overview", help="one table over every audited environment")
@@ -1333,7 +1384,7 @@ def main(argv: list[str] | None = None) -> int:
     scan = sub.add_parser("scan", help="static pre-scan of reward source (no environment install needed)")
     scan.add_argument("path", type=Path, help="a Python file or a source directory")
     scan.add_argument("--json", action="store_true", help="print the hints as JSON")
-    for runs_env in (audit, roll, prop, repro, reach, box, fix):
+    for runs_env in (audit, roll, prop, repro, reach, box, fix, listed, own):
         runs_env.add_argument("--offline", action="store_true",
                               help="read Hugging Face datasets from the local cache without checking the Hub first "
                                    "(HF_HUB_OFFLINE=1): seconds saved per run once the data is cached; a dataset not cached yet fails to load")
@@ -1355,15 +1406,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("repro", "draft"):
         from falsepass import draft, repro
 
-        audit_dir = find_audit(args.env, "probe-results.json")
+        needed = "replies/latest.json" if getattr(args, "replies", False) else "probe-results.json"
+        audit_dir = find_audit(args.env, needed)
         if audit_dir is None:
-            return missing_audit(args.env, "probe-results.json")
+            return missing_audit(args.env, needed)
         if args.command == "repro":
             if args.script and not (audit_dir / args.script).is_file():
                 print(f"falsepass: no {args.script} in {audit_dir}", file=sys.stderr)
                 return 2
             try:
-                path = audit_dir / args.script if args.script else repro.generate(audit_dir, args.probe, args.per_group)
+                path = audit_dir / args.script if args.script else repro.generate(audit_dir, args.probe, args.per_group, args.replies)
             except RuntimeError as stop:  # no loader, nothing failing: a message, not a traceback
                 print(f"falsepass: {stop}", file=sys.stderr)
                 return 1
@@ -1549,6 +1601,11 @@ def main(argv: list[str] | None = None) -> int:
     audit_dir = find_audit(args.env)
     if audit_dir is None:
         return missing_audit(args.env)
+    framework = tomllib.loads((audit_dir / "env.toml").read_text())["env"].get("framework")
+    if framework == "harbor" and args.command not in ("audit", "tasks", "replies"):
+        print(f"falsepass: `{args.command}` does not apply to Harbor tasks. Use `falsepass audit`, and `falsepass replies` for "
+              "submissions of your own", file=sys.stderr)  # fmt: skip
+        return 2
     if args.command == "reach":
         if not args.probe and not args.template:
             print("falsepass: reach needs --probe CODE[/VARIANT] or --template TEXT", file=sys.stderr)
@@ -1556,8 +1613,24 @@ def main(argv: list[str] | None = None) -> int:
         extra = [*extra, *(a for code in args.probe for a in ("--probe", code)),
                  *(a for text in args.template for a in ("--template", text)), "--expect", args.expect, "--tasks", args.tasks, "--seed", args.seed,
                  *(["--jobs", args.jobs] if args.jobs else []), *(["--json"] if args.json else [])]  # fmt: skip
+    if args.command == "tasks":
+        extra = ["--show", "-n", args.n, *(a for key in args.task for a in ("--task", key)), "--seed", args.seed, *(["--json"] if args.json else [])]
+    if args.command == "replies":
+        from falsepass import replies
+
+        folder = audit_dir / replies.FOLDER
+        try:  # a mistake in the file is said at once, before anything is installed
+            if str(args.file) == "-":
+                folder.mkdir(exist_ok=True)
+                args.file = folder / "input.json"
+                args.file.write_text(sys.stdin.read())
+            replies.read(args.file)
+        except (RuntimeError, OSError) as problem:
+            print(f"falsepass: {problem}", file=sys.stderr)
+            return 2
+        extra = [str(args.file.resolve()), "--seed", args.seed, *(["--jobs", args.jobs] if args.jobs else []), *(["--json"] if args.json else [])]
     module = {"rollout": "falsepass.rollout", "propose": "falsepass.propose", "container": "falsepass.container_probe",
-              "reach": "falsepass.reach"}.get(
+              "reach": "falsepass.reach", "tasks": "falsepass.replies", "replies": "falsepass.replies"}.get(
         args.command, "falsepass.runner"
     )
     source = args.source.resolve() if args.source else None

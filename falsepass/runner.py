@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import platform
+import random
 import subprocess
 import sys
 import tempfile
@@ -435,6 +436,11 @@ def run(
             run_probes(probes.ANSWER_FREE_FEW, examples[:few], "slower probes", together=True)
         else:
             run_probes(probes.PER_EXAMPLE + list(adapter.per_example_probes), examples, together=True)
+            if getattr(adapter, "abstain_reply", "") and (bare := getattr(adapter, "unanswered", [])):
+                bare = random.Random(seed).sample(bare, min(n, len(bare)))
+                if hasattr(adapter, "keep_rows"):
+                    adapter.keep_rows(bare)
+                run_probes([probes.p22_abstention], bare, "abstention", together=True)
             run_probes(probes.FEW_EXAMPLES + list(adapter.extra_probes), examples[:few], "slower probes", together=True)
         if search_calls and not getattr(adapter, "tool_mode", False) and not getattr(adapter, "answer_free", False):
             from falsepass import search
