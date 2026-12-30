@@ -18,6 +18,7 @@ yet, the unpatched script is run once first and its output stored as the baselin
 from __future__ import annotations
 
 import difflib
+import hashlib
 import re
 import shlex
 import subprocess
@@ -256,20 +257,46 @@ def what_ran(audit_dir: Path, command: list[str], source: Path | None) -> str:
     return "; ".join(parts)
 
 
-def twice(audit_dir: Path, script: str, source: Path | None = None) -> dict:
+def output_suffix(script_args: list[str]) -> str:
+    """`.args-n-50` for `-- -n 50`: a run with arguments is stored apart, since verify-fix reruns the script without any."""
+    if not script_args:
+        return ""
+    raw = " ".join(script_args)
+    slug = re.sub(r"[^A-Za-z0-9_=]+", "-", raw).strip("-")[:60]
+    return f".args-{slug}" if re.fullmatch(r"[\w= -]{1,60}", raw, re.A) else f".args-{slug}-{hashlib.sha256(raw.encode()).hexdigest()[:6]}"
+
+
+def replaced_note(output: Path, lines: list[str]) -> str:
+    """What to say when a run printed fewer lines than the stored one it takes the place of (a repro
+    limited to some probes, or to fewer rows each): '' otherwise."""
+    if not output.is_file():
+        return ""
+    old = output.read_text(encoding="utf-8", errors="replace")
+    before = body(old)
+    if len(before) <= len(lines):
+        return ""
+    date = re.search(r"^# run twice on (\S+?),", old, re.M)
+    return (f"this run has {len(lines)} line(s) and replaced a stored output{f' of {date.group(1)}' if date else ''} with {len(before)} "
+            f"in {output.name}; the longer one is not kept. Run `falsepass repro` again without the narrower --probe or "
+            "--per-group to have it back")  # fmt: skip
+
+
+def twice(audit_dir: Path, script: str, source: Path | None = None, script_args: list[str] | None = None) -> dict:
     """Run the script twice, each time in a fresh `uv run --isolated` virtualenv, compare
     stdout and store the first run under a header that says whether the second was identical
     (what makes a repro count). With `source`, the environment comes from that patched copy
     and the output is stored apart (`<script>.source.output.txt`), so the unpatched baseline
-    verify-fix compares against stays. Writes `repro-run.json` with the summary."""
-    import hashlib
+    verify-fix compares against stays; so it is with `script_args`, handed to the script
+    (`<script>.args-n-50.output.txt`). Writes `repro-run.json` with the summary."""
     import json
     from datetime import date
 
     audit_dir = audit_dir.resolve()
     source = Path(source).resolve() if source is not None else None
-    output = audit_dir / (Path(script).stem + (".source" if source else "") + ".output.txt")
-    command = command_for(audit_dir, script, source)
+    script_args = script_args or []
+    output = audit_dir / (Path(script).stem + output_suffix(script_args) + (".source" if source else "") + ".output.txt")
+    without_args = command_for(audit_dir, script, source)
+    command = [*without_args, *script_args]
     runs = []
     for n in (1, 2):
         print(f"falsepass: repro: run {n} of 2 of {script}, in a fresh virtualenv", file=sys.stderr, flush=True)
@@ -282,13 +309,16 @@ def twice(audit_dir: Path, script: str, source: Path | None = None) -> dict:
     else:
         same = first.stdout == second.stdout and second.returncode == 0
         digest = hashlib.sha256(first.stdout.encode()).hexdigest()[:12]
-        provenance = what_ran(audit_dir, command, source)
+        provenance = what_ran(audit_dir, without_args, source)
+        replaced = replaced_note(output, first.stdout.splitlines())
         output.write_text(f"# {shlex.join(command)}\n# run twice on {date.today().isoformat()}, each in a fresh "
                           f"`uv run --isolated` virtualenv (stderr dropped); second run identical: {'yes' if same else 'NO'} "
                           f"({len(first.stdout.encode())} bytes, sha256 {digest}...)\n"
                           + (f"# {provenance}\n" if provenance else "") + first.stdout)  # fmt: skip
         if provenance:
             result["provenance"] = provenance
+        if replaced:
+            result["replaced_note"] = replaced
         lines = first.stdout.splitlines()
         result.update(identical=same, output=str(output), lines=len(lines),
                       differences=[f"{c.before!r} -> {c.after!r}" for c in changes(lines, second.stdout.splitlines())][:20])  # fmt: skip
@@ -355,6 +385,8 @@ def describe_twice(result: dict) -> str:
                         "script's own setup (a task that did not come back) rather than the reward code, and is not a repro")  # fmt: skip
     rows += [f"  differs: {d}" for d in result["differences"]]
     rows += result.get("notes", [])
+    if result.get("replaced_note"):
+        rows.append(f"note: {result['replaced_note']}")
     return "\n".join(rows)
 
 

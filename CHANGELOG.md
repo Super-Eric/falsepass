@@ -16,6 +16,8 @@
 
 - The commit after the version (`0.23.1+1a2b3c4`) is given only in the tool's own repository. A falsepass/ folder copied into another git repository used to carry that repository's commit; it is `0.23.1+copy` now.
 
+- `repro --run` that prints fewer lines than the stored output it replaces (after a narrower `--probe` or `--per-group`) says so (`replaced_note` in the JSON). `repro --run --script NAME -- ARGS` passes arguments to a script of your own (MCP `script_args`) and stores that output apart, as `NAME.args-....output.txt`.
+
 ## 0.23.1 — 2026-12-28
 
 - An audit that is stopped stops, and says what it kept. (1) With a grader that never awaits (most are plain Python), SIGTERM and `--time-limit` were noticed and then forgotten: asyncio kept the stop in the task it hit and went on scoring the others, to the end of the sample if each took a while. The run now ends at once, with `stopped.md`, in every phase that scores. `--time-limit` also survives a grader with a timeout of its own (math-verify's uses the same alarm and switched ours off), and such a timeout is not taken for the limit. (2) verifiers puts its own SIGTERM handler in place as an environment is made, and its exit left no note: that handler still runs, then the run stops with its note, also while the environment is being made. (3) Ctrl-C gave the run a quarter of a second and ended in a `KeyboardInterrupt` traceback; it now has ten seconds to write its note, and the command (`falsepass demo` too) exits 130; a second Ctrl-C ends it at once. A run that does not react is ended together with the Python that `uv` started, which used to go on alone. (4) `falsepass_cancel` waits for the whole process group, not only for the command that started it, before it reports `cancelled`.

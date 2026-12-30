@@ -225,6 +225,10 @@ resolved for the environment package and its direct requirements.
 With `--source` (MCP `source`) the result carries `source` and the output is stored as
 `<script>.source.output.txt`, apart from the unpatched baseline. When every case raised, the
 result has `inconclusive` (the first exception line) and MCP returns status `inconclusive`.
+Arguments after a final `--` go to the script (`falsepass repro <env> --run --script repro.py -- --tasks 50`,
+MCP `script_args`); that output is stored apart too, as `repro.args-tasks-50.output.txt`.
+`replaced_note` is there when the run printed fewer lines than the stored output it replaced
+(a repro limited with `--probe` or `--per-group`): the longer output is not kept.
 `cases` and `reproduced` appear for scripts `falsepass repro` wrote: `reproduced` counts the
 cases that still miss what a correct verifier gives. Each line of the output is
 `<observed>  expected <bound>  <probe> <name>/<variant> on <task>`: the bound is `0`, `full`,

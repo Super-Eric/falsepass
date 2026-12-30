@@ -97,3 +97,57 @@ def test_a_row_that_must_stay_below_the_reference_is_printed_with_that_bound():
     assert [c["expected"] for c in cases] == ["<0.800000", "0", "0"]
     results[0]["score"] = results[1]["score"] = 1 / 12
     assert repro.select(results, {"b": "x"}, None, 2)[0]["expected"] == "<0.083333"  # equals an observed "0.083333"
+
+
+def _plain_audit(folder, monkeypatch, printed):
+    import subprocess
+
+    from falsepass import verify
+
+    folder.mkdir(parents=True)
+    (folder / "env.toml").write_text('[env]\nid = "o/x"\npackage = "x"\nversion = "0.1.0"\nmodule = "x"\nverifiers = "0.5.1"\n')
+    (folder / "probe-results.json").write_text('{"meta": {}, "results": []}')
+    (folder / "repro.py").write_text("")
+    calls = []
+
+    def run(command, **kwargs):
+        if command[0] == "git":  # the build version asks for the commit
+            return subprocess.CompletedProcess(command, 1, "", "")
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, "" if "-c" in command else printed[0], "")
+
+    monkeypatch.setattr(verify.subprocess, "run", run)
+    return calls
+
+
+def test_a_narrower_repro_says_what_it_replaced(tmp_path, monkeypatch):
+    from falsepass import verify
+
+    printed = ["one\ntwo\nthree\n"]
+    _plain_audit(tmp_path / "x", monkeypatch, printed)
+    assert "replaced_note" not in verify.twice(tmp_path / "x", "repro.py")
+    assert "replaced_note" not in verify.twice(tmp_path / "x", "repro.py")  # as long as before
+    printed[0] = "one\n"
+    result = verify.twice(tmp_path / "x", "repro.py")
+    assert "1 line(s)" in result["replaced_note"] and "with 3 in repro.output.txt" in result["replaced_note"]
+    assert "note: this run has 1 line(s)" in verify.describe_twice(result)
+
+
+def test_arguments_after_a_double_dash_go_to_the_script(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from falsepass import cli, verify
+
+    calls = _plain_audit(tmp_path / "audits" / "x", monkeypatch, ["one\n"])
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["repro", "x", "--run", "--script", "repro.py"]) == 0
+    assert cli.main(["repro", "x", "--run", "--script", "repro.py", "--", "--tasks", "50"]) == 0
+    folder = tmp_path / "audits" / "x"
+    stored = folder / "repro.args-tasks-50.output.txt"
+    assert stored.read_text().splitlines()[0].endswith("repro.py --tasks 50") and (folder / "repro.output.txt").is_file()
+    assert calls[-2][-2:] == ["--tasks", "50"] and calls[-1][-1] != "50"  # the version query is run without them
+    assert verify.stored_command(folder / "repro.output.txt")[-1].endswith("repro.py")
+    assert verify.output_suffix(["a/b"]) != verify.output_suffix(["a.b"])  # two argument lists, two files
+    with pytest.raises(SystemExit):
+        cli.main(["repro", "x", "--", "--tasks", "50"])
+    assert "--run --script" in capsys.readouterr().err

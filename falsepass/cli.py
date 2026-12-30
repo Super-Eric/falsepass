@@ -1223,7 +1223,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="then run it twice, each in a fresh virtualenv, compare stdout and store the first run "
                             "(<script>.output.txt, headed by the command and whether the second run was identical)")
     repro.add_argument("--script", help="with --run: run this script in the audit folder (e.g. a hand-written repro.py) "
-                                        "instead of writing repro_auto.py")
+                                        "instead of writing repro_auto.py; what follows a final `--` is passed to it, "
+                                        "and that output is stored apart (e.g. `--run --script repro.py -- --tasks 50`)")
     repro.add_argument("--json", action="store_true", help="with --run: print the result as JSON")
     repro.add_argument("--source", type=Path, help="with --run: take the environment from this patched copy (stored apart "
                                                    "from the unpatched output)")
@@ -1288,7 +1289,14 @@ def main(argv: list[str] | None = None) -> int:
         runs_env.add_argument("--offline", action="store_true",
                               help="read Hugging Face datasets from the local cache without checking the Hub first "
                                    "(HF_HUB_OFFLINE=1): seconds saved per run once the data is cached; a dataset not cached yet fails to load")
+    argv = sys.argv[1:] if argv is None else list(argv)
+    script_args: list[str] = []
+    if argv[:1] == ["repro"] and "--" in argv:  # what follows is for the script, not for falsepass
+        at = argv.index("--")
+        argv, script_args = argv[:at], argv[at + 1:]
     args, extra = parser.parse_known_args(argv)
+    if script_args and not (args.run and args.script):
+        parser.error("arguments after `--` go to a script of your own: use them with --run --script NAME")
     if extra and args.command not in ("audit", "rollout", "propose", "reach", "container"):  # only these pass options on to the run
         parser.error(f"unrecognized arguments for {args.command}: {' '.join(extra)}")
     global OFFLINE
@@ -1314,7 +1322,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.run:
                 from falsepass import verify
 
-                result = verify.twice(audit_dir, Path(path).name, args.source)
+                result = verify.twice(audit_dir, Path(path).name, args.source, script_args)
                 print(json.dumps(result, indent=1) if args.json else verify.describe_twice(result))
                 return 0 if result.get("identical") else 1
             env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]

@@ -576,6 +576,8 @@ def build():
                                                                 '["X1/denies_both_figures"] (code, or code/variant)')] = None,
                         run: Annotated[bool, _arg("true: also run the script twice in fresh virtualenvs and compare (in the background)")] = False,
                         script: Annotated[str, _arg("run an existing script in the audit folder instead, e.g. repro.py")] = "",
+                        script_args: Annotated[list[str] | None, _arg('with run=true and script: arguments for that script, e.g. ["--tasks", '
+                                                                      '"50"]; the output is stored apart')] = None,
                         source: Annotated[str, _arg("with run=true: take the environment from this patched copy (relative to "
                                                     "workdir); its output is stored apart from the unpatched one")] = "",
                         wait: Wait = 45, workdir: Workdir = ".", offline: Offline = False) -> Any:  # fmt: skip
@@ -589,12 +591,14 @@ def build():
         first is stored (headed by its command), and how many cases still fail. `script`
         runs an existing script in the audit folder instead (e.g. a hand-written repro.py)."""
         args = [a for code in probe or [] for a in ("--probe", code)] + (["--script", script] if script else [])
+        if script_args and not (run and script):
+            raise RuntimeError("script_args are passed to a script of your own: give script and run=true with them")
         if not run:
             return {"message": _ok(_run(["repro", env, *args], workdir, timeout=120))["stdout"].strip()}
         if source:
             path = Path(source).expanduser()
             args += ["--source", str((path if path.is_absolute() else Path(workdir).expanduser() / path).resolve())]
-        started = _start_audit(env, ["--run", *args, *(["--offline"] * offline)], workdir, command="repro")
+        started = _start_audit(env, ["--run", *args, *(["--offline"] * offline), *(["--", *script_args] if script_args else [])], workdir, command="repro")
         if started.get("status") == "error":
             raise RuntimeError(f"{started['error']}. {started['next']}")
         if started.get("command", "audit") != "repro":
