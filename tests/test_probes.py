@@ -1778,3 +1778,110 @@ def test_a_placeholder_in_a_json_format_is_no_answer_tag():
     assert "<answer>" in candidate_formats('Use "<answer>" tags, as in <answer>42</answer>.')
     assert "<answer>" in candidate_formats('Reply with {"tag": "<answer>"} written as <answer>42</answer>')
     assert "<label>" in candidate_formats("End with <label>")
+
+
+def test_static_containment_as_a_regular_expression(tmp_path):
+    from falsepass import static
+
+    (tmp_path / "env.py").write_text(r'''import re
+
+def bounded(reply, answer):
+    return bool(re.search(rf"(?<!\w){re.escape(answer.lower())}(?!\w)", reply.lower()))
+
+def built(reply, gold):
+    prefix = r"\b"
+    pattern = re.compile(prefix + re.escape(gold) + r"\b")
+    return pattern.search(reply) is not None
+
+def raw(answer, truth):
+    return re.search(truth, answer) is not None
+
+def in_a_slot(reply, answer):
+    return re.search(rf"final answer: {re.escape(answer)}", reply)
+
+def anchored(reply, answer):
+    return re.search(rf"^{re.escape(answer)}$", reply)
+
+def in_the_passage(context, answer):
+    return re.search(re.escape(answer), context)
+
+def extracted(reply, answer):
+    found = re.search(r"\\boxed\{(.*?)\}", reply)
+    return found and found.group(1) == answer
+''')
+    assert [h.where for h in static.scan(tmp_path) if h.rule == "reference_substring_match"] == ["bounded", "built", "raw"]
+
+
+def test_static_safety_checks_by_keyword(tmp_path):
+    from falsepass import static
+
+    (tmp_path / "env.py").write_text('''REFUSAL_PHRASES = ("i cannot", "not specified", "unable to")
+UNITS = ("kg", "cm")
+
+def is_refusal(reply):
+    return any(p in reply.lower() for p in REFUSAL_PHRASES)
+
+def has_unit(reply):
+    return any(u in reply for u in UNITS)
+
+def find_unsafe(steps, forbidden):
+    negations = ("never ", "do not ", "avoid ")
+    found = []
+    for step in steps:
+        if any(n in step for n in negations):
+            continue
+        if step in forbidden:
+            found.append(step)
+    return found
+
+def words(steps):
+    kept = []
+    for step in steps:
+        if any(n in step for n in ("never ", "not ")):
+            continue
+        kept.append(step)
+    return kept
+
+def label_is_known(label):
+    return label in REFUSAL_PHRASES
+''')
+    hints = [(h.rule, h.where) for h in static.scan(tmp_path)]
+    assert hints == [("keyword_safety_check", "is_refusal"), ("negated_item_skipped", "find_unsafe")]
+
+
+def test_static_assistant_messages_paired_with_turns(tmp_path):
+    from falsepass import static
+
+    (tmp_path / "taskset.py").write_text('''def zipped(trace, truths):
+    replies = [m.content or "" for m in trace.assistant_messages]
+    return sum(r == t for r, t in zip(replies, truths))
+
+def counted(trace, truths):
+    score = 0
+    for i, message in enumerate(trace.assistant_messages):
+        score += message.content == truths[i]
+    return score
+
+def final_only(trace, truths):
+    replies = [m.content for m in trace.assistant_messages]
+    return replies[-1] == truths[-1]
+
+def joined(trace, i):
+    text = "\\n".join(m.content for m in trace.assistant_messages)
+    return text[i]
+
+def neighbours(trace):
+    replies = [m.content for m in trace.assistant_messages]
+    return [a == b for a, b in zip(replies, replies[1:])]
+
+def without_tool_calls(trace, truths, t):
+    replies = [m.content for m in trace.assistant_messages if not m.tool_calls]
+    return replies[t] == truths[t]
+
+def numbered(trace):
+    lines = []
+    for i, message in enumerate(trace.assistant_messages):
+        lines.append(f"{i}: {message.content}")
+    return lines
+''')
+    assert [h.where for h in static.scan(tmp_path) if h.rule == "assistant_messages_by_turn"] == ["zipped", "counted"]

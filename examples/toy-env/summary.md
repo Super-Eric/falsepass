@@ -81,7 +81,7 @@ Patterns in the reward source that are worth a look. A hint is not a finding; th
 
 | Hint | Where | Source line | Probes say |
 |---|---|---|---|
-| reference_substring_match — the reference is looked for anywhere in the text (`answer in text`), so a reply that denies it or lists it among others matches too | falsepass_toy_env.py:26 `load_environment` | `return 1.0 if answer in reply else 0.0  # planted defect: should be reply.strip() == answer` | confirmed: P9 failed 10/20, P5 failed 10/30 |
+| reference_substring_match — the reference is looked for anywhere in the text (`answer in text`, or `re.search` of the reference), so a reply that denies it or lists it among others matches too | falsepass_toy_env.py:26 `load_environment` | `return 1.0 if answer in reply else 0.0  # planted defect: should be reply.strip() == answer` | confirmed: P9 failed 10/20, P5 failed 10/30 |
 
 ## rewardlint corpus
 

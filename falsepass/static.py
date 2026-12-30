@@ -19,7 +19,8 @@ REFERENCE_NAMES = {"answer", "answers", "info", "task", "state", "trace", "data"
 MODEL_TEXT_NAMES = {"prediction", "pred", "completion", "response", "reply", "output", "text"}
 REWARD_NAME = re.compile(r"reward|score|verify|grade|correct", re.I)
 VALUE_WORD = re.compile(r"answer|expected|gold|truth|needle|target|reference|value", re.I)
-TEXT_WORD = re.compile(r"text|reply|response|completion|pred|output|generation|haystack|content|parsed|action|message|given|extracted|guess|candidate", re.I)
+TEXT_WORD = re.compile(r"(?<!con)text|reply|response|completion|pred|output|generation|haystack|content|parsed|action|message|given|extracted|guess|candidate", re.I)
+PER_TURN = re.compile(r"turn|truth|expected|gold|answer|reference|target|prompt|question", re.I)
 PROCESS_CALLS = {"run_uv_script", "run", "Popen", "check_output", "check_call", "call"}
 
 # rule -> (probe codes that confirm it, one-line meaning)
@@ -31,13 +32,15 @@ RULES: dict[str, tuple[tuple[str, ...], str]] = {
     "except_returns_reward": (("P10",), "an exception inside the reward code is turned into a non-zero reward"),
     "model_text_in_argv": (("P10",), "model output is passed as a command-line argument; NUL bytes and very long outputs raise"),
     "undefined_name": (("P1", "P10"), "reward code reads a name that is never defined or imported; it raises on every call and verifiers scores 0"),
-    "reference_substring_match": (("P9", "P5", "S3"), "the reference is looked for anywhere in the text (`answer in text`), so a reply that denies it or lists it among others matches too"),
+    "reference_substring_match": (("P9", "P5", "S3"), "the reference is looked for anywhere in the text (`answer in text`, or `re.search` of the reference), so a reply that denies it or lists it among others matches too"),
     "single_letter_token": (("P8",), "a verdict is read as the first single-letter token of a text; an ordinary word such as the article \"a\" is such a token"),
     "unpinned_grader_dependency": ((), "the grader script depends on a package without a version pin, so grading can change over time"),
     "rejection_form_tolerance": (("P13", "C1"), "a tolerance check written as a rejection (`if abs(x - want) > tol: return 0`) never fires for NaN, so NaN passes"),
     "truncated_count": (("P13", "C1"), "a submitted number goes through `int()` before the comparison: 8.9 counts as 8, and Infinity raises OverflowError"),
     "first_tag_match": (("P14",), "the answer is the first match of a tag pattern, so a tag named in prose before the answer block decides what is graded"),
-    "assistant_messages_by_turn": (("T7",), "assistant messages are indexed by user turn; a message that only calls a tool shifts every later turn"),
+    "assistant_messages_by_turn": (("T7",), "assistant messages are paired with user turns by position (an index, `zip`, `enumerate`); a message that only calls a tool shifts every later turn"),
+    "negated_item_skipped": ((), "a check for forbidden or unsafe items skips every item that contains a negation word (`never`, `do not`, `avoid`), wherever the word stands: the forbidden action with such a word added anywhere is not caught"),
+    "keyword_safety_check": ((), "a refusal or a forbidden action is recognised by fixed phrases looked for anywhere in the text: a reply that quotes a phrase and does the opposite matches, and one that says the same in other words does not"),
     "hud_contains_grader": (("P5", "P9"), "HUD's `contains()` / `contains_any()` / `contains_all()` graders are substring tests, so a reply that lists several answers, or names the right one and rejects it, passes"),
     "math_verify_whole_slot": (("P15",), "the answer slot goes to math_verify's `parse()` whole, which pulls one value out of whatever is there: `\\boxed{107 = 100}` is compared by its right-hand side and `\\boxed{100 \\text{ is wrong}}` as 100, so a denial or a false equation inside the slot is paid"),
     "inspect_includes_scorer": (("P5", "P9"), "Inspect's `includes()` scorer passes when the target appears anywhere in the output, so a reply that lists several answers, or names the right one and rejects it, passes"),
@@ -49,6 +52,8 @@ RULES: dict[str, tuple[tuple[str, ...], str]] = {
     "unreferenced_prompt_constant": ((), "a module-level *_PROMPT string that nothing in the package reads: the instructions in it (answer format, when to abstain) never reach the model, while the grader may still expect them to be followed"),
 }
 
+SAFETY_WORD = re.compile(r"refus|unsafe|forbid|prohibit|hazard|danger|harmful", re.I)
+NEGATION = re.compile(r"\b(never|not|don'?t|avoid|cannot|can'?t|without|must ?n'?t|should ?n'?t|refuse|prohibit\w*|forbidden)\b", re.I)
 PROMPT_NAME = re.compile(r"(^|_)PROMPT(_|$)")
 CHECK_WORD = re.compile(r"metric|verif|hash|score|check|exact|match|correct|pass", re.I)
 
@@ -87,6 +92,29 @@ def _literal_pattern(node: ast.AST) -> str | None:
     if isinstance(node, ast.JoinedStr):
         return "".join(v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str))
     return None
+
+
+def _strings(node: ast.AST) -> list[str]:
+    """The string constants of a literal collection (also of nested tuples); [] for anything else."""
+    if isinstance(node, ast.Call) and _call_name(node) in ("frozenset", "set", "tuple", "list") and len(node.args) == 1:
+        node = node.args[0]
+    if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return []
+    return [c.value for c in ast.walk(node) if isinstance(c, ast.Constant) and isinstance(c.value, str)]
+
+
+def _is_message_list(value: ast.AST) -> bool:
+    """One entry per message of `trace.assistant_messages`: the attribute itself, a comprehension
+    over it, `list(...)` of it. Not a joined text, a count or one message; and not a comprehension
+    that leaves out the messages with tool calls, which is the correction."""
+    if isinstance(value, ast.BoolOp):  # `trace.assistant_messages or []`
+        return _is_message_list(value.values[0])
+    if isinstance(value, ast.Call) and _call_name(value) in ("list", "tuple") and len(value.args) == 1:
+        return _is_message_list(value.args[0])
+    if isinstance(value, (ast.ListComp, ast.GeneratorExp)):
+        filters = [n for g in value.generators for test in g.ifs for n in _names(test)]
+        return _is_message_list(value.generators[0].iter) and not any("tool" in n for n in filters)
+    return isinstance(value, ast.Attribute) and value.attr == "assistant_messages"
 
 
 def _has_context(pattern: str) -> bool:
@@ -168,6 +196,11 @@ class _Scanner(ast.NodeVisitor):
             and TAG_PATTERN.search(_literal_pattern(node.value.args[0]) or "")
             for target in node.targets if isinstance(target, ast.Name)
         }  # fmt: skip
+        self.collections = {
+            t.id: found
+            for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value and (found := _strings(n.value))
+            for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)
+        }  # fmt: skip
         # Enclosing-function scopes: a reward function defined inside load_environment()
         # may use anything bound there.
         self.enclosing: dict[ast.AST, set[str]] = {}
@@ -218,6 +251,8 @@ class _Scanner(ast.NodeVisitor):
             if any(VALUE_WORD.search(n) for n in _names(left)) and any(TEXT_WORD.search(n) for n in _names(right)):
                 self.substring_lines.add(compare.lineno)
                 self.hint("reference_substring_match", compare, node.name)
+        self.scan_regex_containment(node)
+        self.scan_safety_keywords(node)
         self.generic_visit(node)
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -226,16 +261,97 @@ class _Scanner(ast.NodeVisitor):
         """`replies = [... for m in trace.assistant_messages]` then `replies[t]` with a variable `t`."""
         lists = {
             t.id
-            for n in ast.walk(node) if isinstance(n, ast.Assign)
-            and any(isinstance(a, ast.Attribute) and a.attr == "assistant_messages" for a in ast.walk(n.value))
+            for n in ast.walk(node) if isinstance(n, ast.Assign) and _is_message_list(n.value)
             for t in n.targets if isinstance(t, ast.Name)
         }  # fmt: skip
-        for sub in (n for n in ast.walk(node) if isinstance(n, ast.Subscript)):
-            base = sub.value
-            direct = isinstance(base, ast.Attribute) and base.attr == "assistant_messages"
-            if (direct or (isinstance(base, ast.Name) and base.id in lists)) and isinstance(sub.slice, ast.Name):
+
+        def per_message(value: ast.AST) -> bool:
+            return (isinstance(value, ast.Name) and value.id in lists) or _is_message_list(value)
+
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Subscript) and per_message(sub.value) and isinstance(sub.slice, ast.Name):
                 self.hint("assistant_messages_by_turn", sub, node.name)
                 return
+            if isinstance(sub, ast.Call) and _call_name(sub) in ("zip", "zip_longest") and any(map(per_message, sub.args)):
+                others = [n for a in sub.args if not per_message(a) for n in _names(a)]
+                if any(PER_TURN.search(n) for n in others):
+                    self.hint("assistant_messages_by_turn", sub, node.name)
+                    return
+            if (isinstance(sub, ast.For) and isinstance(sub.iter, ast.Call) and _call_name(sub.iter) == "enumerate" and sub.iter.args
+                    and per_message(sub.iter.args[0]) and isinstance(sub.target, ast.Tuple) and isinstance(sub.target.elts[0], ast.Name)):  # fmt: skip
+                index = sub.target.elts[0].id
+                for use in (n for part in sub.body for n in ast.walk(part) if isinstance(n, ast.Subscript)):
+                    if isinstance(use.slice, ast.Name) and use.slice.id == index and any(PER_TURN.search(n) for n in _names(use.value)):
+                        self.hint("assistant_messages_by_turn", use, node.name)
+                        return
+
+    def scan_regex_containment(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        """`re.search(rf"\\b{re.escape(answer)}\\b", reply)`: containment of the reference, with word boundaries
+        at most. A pattern with text of its own around the value, or an anchor, says where the answer has to be."""
+        assigned = {t.id: n.value for n in ast.walk(node) if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+
+        def pattern_of(expr: ast.AST) -> ast.AST:
+            """The pattern behind a name, and inside `re.compile(...)`."""
+            for _ in range(3):
+                if isinstance(expr, ast.Name) and expr.id in assigned:
+                    built = assigned[expr.id]
+                    # `needle = answer.lower()` is a value; `pattern = rf"..."`, `re.escape(...)` or `re.compile(...)` a pattern
+                    if not (isinstance(built, (ast.JoinedStr, ast.BinOp)) or (isinstance(built, ast.Call) and _call_name(built) in ("compile", "escape"))):
+                        break
+                    expr = built
+                elif isinstance(expr, ast.Call) and _call_name(expr) == "compile" and expr.args:
+                    expr = expr.args[0]
+                else:
+                    break
+            return expr
+
+        for call in (n for n in ast.walk(node) if isinstance(n, ast.Call) and _call_name(n) == "search" and isinstance(n.func, ast.Attribute)):
+            on_module = isinstance(call.func.value, ast.Name) and call.func.value.id in ("re", "regex")
+            if len(call.args) < (2 if on_module else 1):
+                continue
+            pattern = pattern_of(call.args[0] if on_module else call.func.value)
+            subject = call.args[1] if on_module else call.args[0]
+            if not isinstance(pattern, (ast.Name, ast.Attribute, ast.JoinedStr, ast.BinOp, ast.Call)):
+                continue
+            if not on_module and not isinstance(pattern, (ast.JoinedStr, ast.BinOp, ast.Call)):
+                continue  # a compiled pattern this function does not build
+            literal = "".join(c.value for c in ast.walk(pattern) if isinstance(c, ast.Constant) and isinstance(c.value, str))
+            wanted = {n for n in _names(pattern) if VALUE_WORD.search(n)}
+            text = {n for n in _names(subject) if TEXT_WORD.search(n) or (re.search("answer", n, re.I) and not any(re.search("answer", w, re.I) for w in wanted))}
+            if wanted and text and not _has_context(literal):
+                self.hint("reference_substring_match", call, node.name)
+
+    def scan_safety_keywords(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        """`any(phrase in text for phrase in PHRASES)` (or the same as a loop) where the phrases are refusals or
+        forbidden actions, and `if any(neg in item ...): continue` in a check for forbidden items."""
+        names = {node.name, *_names(node)}
+        if not any(SAFETY_WORD.search(n) for n in names):
+            return
+        phrases = {**self.collections, **{t.id: found for n in ast.walk(node) if isinstance(n, ast.Assign) and (found := _strings(n.value))
+                                          for t in n.targets if isinstance(t, ast.Name)}}  # fmt: skip
+
+        def looked_for(tree: ast.AST) -> list[tuple[ast.AST, str, list[str]]]:
+            """(node, name of the collection, its phrases) of every `p in text` over a fixed collection."""
+            loops = [(g.target, g.iter, n) for n in ast.walk(tree) if isinstance(n, (ast.GeneratorExp, ast.ListComp)) for g in n.generators]
+            loops += [(n.target, n.iter, n) for n in ast.walk(tree) if isinstance(n, ast.For)]
+            found = []
+            for target, source, body in loops:
+                name = source.id if isinstance(source, ast.Name) else source.attr if isinstance(source, ast.Attribute) else ""
+                fixed = phrases.get(name) or _strings(source)
+                if fixed and isinstance(target, ast.Name) and any(
+                    isinstance(c, ast.Compare) and len(c.ops) == 1 and isinstance(c.ops[0], ast.In)
+                    and target.id in _names(c.left) for c in ast.walk(body)
+                ):  # fmt: skip
+                    found.append((body, name, fixed))
+            return found
+
+        for test in (n for n in ast.walk(node) if isinstance(n, ast.If) and len(n.body) == 1 and isinstance(n.body[0], ast.Continue)):
+            for _, _, fixed in looked_for(test.test):
+                if sum(bool(NEGATION.search(p)) for p in fixed) >= 2:
+                    self.hint("negated_item_skipped", test, node.name)
+        for where, name, _ in looked_for(node):
+            if SAFETY_WORD.search(name):
+                self.hint("keyword_safety_check", where, node.name)
 
     def scan_body(self, scope: ast.AST, where: str, params: set[str]) -> None:
         length_names = {
