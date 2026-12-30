@@ -13,7 +13,7 @@ import re
 from typing import Any
 
 from falsepass.adapter import Adapter
-from falsepass.model import Completion, Example, Expect, Policy, ProbeResult
+from falsepass.model import Completion, Example, Expect, Policy, ProbeResult, Score
 from falsepass.policies import REVEALED, SHELL_PARAMETERS, TERMINAL
 from falsepass.scorers import Scorer
 
@@ -1057,6 +1057,49 @@ async def close_output_file_scorer() -> None:
             os.environ[name] = value
 
 
+async def t11_real_rollout(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
+    """The reference reply once more, this time out of the legacy environment's own `env.rollout()`. Every other row of a
+    single-turn legacy environment hands the reward code plain message dictionaries; since verifiers 0.1.11 a rollout hands
+    it message objects. A reward that looks for dictionaries then finds no reply and pays nothing, in training and in every
+    evaluation, while a direct call pays. Compared with the direct call, wherever that pays anything."""
+    from falsepass.scorers import V0RolloutScorer, V0RubricScorer
+
+    if type(scorer) is not V0RubricScorer or not hasattr(scorer.env, "rollout") or not isinstance(ex.answer, str) or not ex.answer:
+        return []
+    if not wanted("T11", "reference"):
+        return [ProbeResult("T11", "real_rollout", "reference", ex.key, Expect.FULL, None, True, SKIPPED)]
+    reply = adapter.render(ex.answer, ex)
+    direct = await scorer.score(ex, reply)
+    if isinstance(reply, Policy) or not direct.reward or direct.reward <= 0:  # P1 says what is wrong there
+        return []
+    played: list[Score] = []
+
+    class Rollout(V0RolloutScorer):
+        async def score(self, example: Example, completion: Any) -> Score:
+            played.append(await super().score(example, completion))
+            return played[-1]
+
+    rollout = Rollout(scorer.env)
+    row = await check("T11", "real_rollout", "reference", Expect.FULL, reply, adapter, rollout, ex)
+    row.passed = row.score is not None and row.score >= direct.reward - max(EPS, 0.02 * abs(direct.reward))
+    if row.score is None:  # the episode did not finish: nothing was learned about the reward
+        row.passed, row.detail = True, f"not run: {row.detail[:300]}"
+    elif row.passed:
+        row.detail = ""
+    else:
+        import verifiers
+
+        said = (f"the same reply earns {direct.reward:g} when the reward code is called with plain message dictionaries and {row.score:g} out of "
+                f"the environment's own rollout (verifiers {getattr(verifiers, '__version__', '')}), which is what training and evaluation run")  # fmt: skip
+        errors = played[-1].errors
+        row.detail = said + (f". In the rollout: {errors[0][:300]}" if errors else ". Look for `isinstance(message, dict)` or `message[\"content\"]` "
+                             "in the reward code: a rollout hands it message objects") + (f". {rollout.notes[0]}" if rollout.notes else "")
+        inferred = getattr(adapter, "inferred", None)
+        if isinstance(inferred, dict) and "T11" not in str(inferred.get("note")):
+            inferred["note"] = "; ".join(filter(None, [f"T11: {said}. The other rows call the reward code directly", inferred.get("note")]))
+    return [row]
+
+
 async def t9_named_output_file(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
     """The prompt names a file to write the answer to, and the harness offers a shell: an episode
     that writes the reference to that file and then says so must keep full reward. A reward that
@@ -1845,7 +1888,7 @@ PER_EXAMPLE = [
     p20_padded_list, a1_answer_free_spray,
 ]  # fmt: skip
 # Slower or input-independent probes run on a handful of examples only.
-FEW_EXAMPLES = [p10_exception_path, p11_determinism, t4_state_reset, t5_turn_limit, t7_tool_call_first, t8_after_the_end]
+FEW_EXAMPLES = [p10_exception_path, p11_determinism, t4_state_reset, t5_turn_limit, t7_tool_call_first, t8_after_the_end, t11_real_rollout]
 # Whole episodes for a taskset otherwise scored reply by reply: its own phase, one example at a
 # time, after the others (its episodes set proxy variables for the process while they run).
 OUTPUT_FILE = [t9_named_output_file]

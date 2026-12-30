@@ -310,12 +310,15 @@ SERVED_ROW_NOTE = (
 
 
 def served_row(row: dict[str, Any]) -> dict[str, Any]:
-    """`row` as it is, unless this verifiers release (0.3) refuses its `task` column: then only the
+    """`row` as it is, unless this verifiers release (0.1.14, 0.3) refuses its `task` column: then only the
     fields the environment server's request carries (`RolloutInput`), as in a default `vf-eval`."""
     try:
         from verifiers.legacy.types import RolloutInput, flatten_task_input
-    except ImportError:  # releases without the check
-        return row
+    except ImportError:
+        try:
+            from verifiers.types import RolloutInput, flatten_task_input
+        except ImportError:  # releases without the check
+            return row
     try:
         flatten_task_input(row)
     except (TypeError, ValueError):

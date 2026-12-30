@@ -871,8 +871,8 @@ def select(results: list[dict[str, Any]], completions: dict[str, Any], probes: l
             continue  # a policy run from before episodes were kept: only its name is known
         if r["probe"] == "O3":  # the sum over an episode of repeats, not the score of one reply: `reach <env> --probe O3`
             continue
-        if r["probe"] == "T9":
-            continue  # episodes of a taskset otherwise scored reply by reply: `falsepass reach <env> --probe T9` replays them
+        if r["probe"] in ("T9", "T11"):
+            continue  # episodes of an environment otherwise scored reply by reply: `falsepass reach <env> --probe T9` replays them
         if isinstance(stored, dict) and "script" in stored:  # a policy's episode: replay what it said, turn by turn
             if not stored["script"] or stored.get("shortened"):  # only its start and end were kept: not replayable
                 continue
@@ -903,7 +903,7 @@ def why_none(results: list[dict[str, Any]], completions: dict[str, Any], probes:
         if r["passed"] or (probes and r["probe"] not in probes and label not in probes):
             continue
         stored = completions.get(r["completion_id"])
-        if r["probe"] in ("T9", "O3"):
+        if r["probe"] in ("T9", "T11", "O3"):
             why = f"repro does not replay {r['probe']}; count it on every task with `falsepass reach <env> --probe {r['probe']}`"
         elif isinstance(stored, dict) and stored.get("shortened"):
             why = "the episode was too long to store whole; write a script and run it with `falsepass repro <env> --script FILE --run`"

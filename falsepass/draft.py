@@ -43,6 +43,7 @@ MEANING = {
     "T5": "a policy that never answers is not cut off, or is rewarded",
     "T6": "a policy that calls tools without reading the task is rewarded, or makes the reward code raise",
     "T7": "a correct answer given after one tool call loses reward (messages counted as turns)",
+    "T11": "the correct reply is paid when the reward code is called directly and not out of the environment's own rollout",
     "T9": "the answer written to the file the prompt names, as asked, loses reward: the reward does not read that file",
     "O3": "one action repeated step after step is paid every time",
     "P13": "NaN, Infinity or a fractional count is accepted, or makes the reward code raise",

@@ -2018,3 +2018,35 @@ def numbered(trace):
     return lines
 ''')
     assert [h.where for h in static.scan(tmp_path) if h.rule == "assistant_messages_by_turn"] == ["zipped", "counted"]
+
+
+def test_the_reference_is_also_played_through_a_legacy_environments_own_rollout(monkeypatch):
+    """A reward that reads only `dict` messages pays a direct call and nothing in a rollout, where the messages are objects."""
+    from falsepass import scorers
+
+    def play(in_rollout, direct=1.0):
+        class Rubric(scorers.V0RubricScorer):
+            pass
+
+        async def score(self, example, completion):
+            return Score(direct)
+
+        async def rollout(self, example, completion):
+            return in_rollout
+
+        monkeypatch.setattr(scorers.V0RubricScorer, "score", score)
+        monkeypatch.setattr(scorers.V0RolloutScorer, "score", rollout)
+        adapter = Toy()
+        adapter.inferred = {"note": "before"}
+        scorer = scorers.V0RubricScorer(type("Env", (), {"rollout": None})())
+        assert asyncio.run(probes.t11_real_rollout(adapter, Rubric(scorer.env), EX)) == []  # another scorer: it says how it plays
+        return asyncio.run(probes.t11_real_rollout(adapter, scorer, EX)), adapter.inferred["note"]
+
+    monkeypatch.setitem(sys.modules, "verifiers", type(sys)("verifiers"))
+    [row], note = play(Score(0.0))
+    assert not row.passed and "message objects" in row.detail and note.startswith("T11: the same reply earns 1") and note.endswith("before")
+    [row], note = play(Score(1.0))
+    assert row.passed and note == "before"
+    [row], note = play(Score(None, {}, ["rollout error: no network"]))
+    assert row.passed and row.detail.startswith("not run") and note == "before"
+    assert play(Score(0.0), direct=0.0) == ([], "before")  # the reference is not paid by a direct call either: P1 says so
