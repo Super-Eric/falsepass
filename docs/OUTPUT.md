@@ -303,6 +303,9 @@ client in the source and a URL that is not local and not a data or documentation
 server, a judge service, a live API); an audit should not reach them. `reference_files` lists
 files in the package named like a known-good output (`_reference_good.ocio`, `gold.exr`), kept
 in `src/` whatever their suffix: for a repair or render task, one is often the control.
+`data_left_out` lists the data files (`file`, `bytes`) that are not in `src/` because of its
+size caps, 8 MiB a file and 32 MiB in all; the audit itself installs the whole release.
+`manual` is true when the folder holds an adapter.py, also one from before a `--force`.
 `solver_code` lists code in the package that looks like it solves the tasks: Python files under
 a folder named `gold`, `solutions` or `oracle` (`pkg/bundle/gold/ (25 Python files)`) and
 functions named like a solver (`pkg/fleet.py:156 solve`, `oracle_*`, `baseline*`, `*_solution`).

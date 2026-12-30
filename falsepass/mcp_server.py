@@ -489,6 +489,8 @@ def build():
         result = _json(_run(args, workdir, timeout=600))
         if manual:
             result["next"] = f"Fill in {result['folder']}/adapter.py, then call falsepass_audit(env={result['name']!r})"
+        elif result.get("manual"):
+            result["next"] = f"Call falsepass_audit(env={result['name']!r}): it uses the adapter.py already in the folder"
         elif result.get("automatic_likely") is False and result.get("framework") == "openenv":
             result["next"] = (f"An OpenEnv environment played through tool calls or several steps: call falsepass_init again "
                               f"with force=true and policies=true, fill in solver() and exploits() in adapter.py, then "

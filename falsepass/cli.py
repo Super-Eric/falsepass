@@ -1021,9 +1021,16 @@ def scaffold(args) -> int:
     elif kind and not kind["automatic"]:
         why = ", ".join([*kind["needs"], *([] if kind["has_reference"] else ["no reference answer found in the source"]),
                          *([] if kind["turns"] != "unknown" else ["turn structure not recognised"])])  # fmt: skip
+    left_out = ""
+    if missing := info.get("data_left_out"):
+        shown = ", ".join(f"{m['file']} ({m['bytes'] / 2**20:.1f} MiB)" for m in missing[:5]) + (", ..." if len(missing) > 5 else "")
+        left_out = (f"{len(missing)} data file(s) of the package are not in src/, over its size caps ({hub.DATA_FILE_CAP // 2**20} MiB a "
+                    f"file, {hub.DATA_TOTAL_CAP // 2**20} MiB in all): {shown}. The audit installs the whole release and has them; "
+                    "only a reader of src/ does not")  # fmt: skip
     if args.json:
         print(json.dumps({"name": name, "folder": str(audit_dir.resolve()), "framework": info.get("framework", "verifiers"),
-                          "env": {k: info[k] for k in (*keys, "vars", "env_args") if info.get(k)}, "manual": bool(args.manual),
+                          "env": {k: info[k] for k in (*keys, "vars", "env_args") if info.get(k)},
+                          "manual": bool(args.manual) or (audit_dir / "adapter.py").is_file(),
                           "automatic_likely": kind["automatic"] if kind else None,
                           # read from the source, nothing imported; {} when no class was recognised
                           **({"classes_read": openenv_support.classes_read(local)} if info.get("framework") == "openenv" else {}),
@@ -1035,6 +1042,7 @@ def scaffold(args) -> int:
                           **({"task_data_fields": hub.task_data_fields(info["sources"])} if args.manual and info.get("sources") else {}),
                           **({"automatic_unlikely_because": why} if why else {}),
                           **({"reference_files": refs} if (refs := hub.reference_files(info.get("sources") or {})) else {}),
+                          **({"data_left_out": info["data_left_out"], "data_left_out_note": left_out} if left_out else {}),
                           **({"solver_code": solvers} if (solvers := hub.solver_code(info.get("sources") or {})) else {}),
                           **({"outside_hosts": kind["outside_hosts"]} if kind and kind.get("outside_hosts") else {}),
                           **({"warning": no_export} if no_export else {}),
@@ -1047,6 +1055,8 @@ def scaffold(args) -> int:
         print(f"created {audit_dir}/env.toml and adapter.py — fill in render() and wrong_answer(), then:")
         for cls, names in fields.items():  # where the expected values live, for render()
             print(f"  task data {cls}: " + ", ".join(names))
+    elif (audit_dir / "adapter.py").is_file():
+        print(f"created {audit_dir}/env.toml — the audit uses the adapter.py already in this folder (delete it for the automatic mode):")
     elif info.get("framework") == "reward":
         print(f"created {audit_dir}/env.toml — each reply goes to the reward functions the way GRPOTrainer calls them, with "
               f"the dataset row's columns:")
@@ -1066,6 +1076,10 @@ def scaffold(args) -> int:
     elif kind and not kind["automatic"]:
         print(f"created {audit_dir}/env.toml — automatic mode may not fit ({why or kind['turns']}); try it, and if it "
               f"stops, rerun with --force --manual (or --policies for a game, simulation or tool task):")
+    elif kind and kind["turns"] == "multi-turn":
+        print(f"created {audit_dir}/env.toml — a multi-turn environment with reference answers: automatic mode gives its answer at "
+              "every turn through the environment's own loop, with generic policies. For whole games or dialogues, rerun with "
+              "--force --policies:")
     else:
         print(f"created {audit_dir}/env.toml — no adapter needed for single-turn environments with reference answers:")
     if classes_named and not args.json:
@@ -1076,6 +1090,8 @@ def scaffold(args) -> int:
     if refs := hub.reference_files(info.get("sources") or {}):
         print(f"  (files in the package named like a known-good output, copied to src/; one may serve as the control: "
               f"{', '.join(refs[:6])}{', ...' if len(refs) > 6 else ''})")
+    if left_out:
+        print(f"  ({left_out})")
     if solvers := hub.solver_code(info.get("sources") or {}):
         print(f"  (code in the package that looks like a solver, a candidate control for solver() under --policies: "
               f"{', '.join(solvers[:4])}{', ...' if len(solvers) > 4 else ''})")

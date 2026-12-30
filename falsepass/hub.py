@@ -378,6 +378,12 @@ def data_files(archive: zipfile.ZipFile, names: list[str]) -> dict[str, bytes]:
     return found
 
 
+def data_left_out(archive: zipfile.ZipFile, names: list[str], kept: dict[str, bytes]) -> list[dict]:
+    """The data files `data_files` left out because of the caps, with their sizes."""
+    return [{"file": n, "bytes": archive.getinfo(n).file_size} for n in names
+            if ".dist-info" not in n and not n.endswith("/") and not n.endswith(SOURCE_SUFFIXES + COMPILED_SUFFIXES) and n not in kept]
+
+
 def release_files(env_id: str, version: str) -> dict[str, bytes]:
     """Every file of a released wheel except its metadata, by path."""
     _, _, wheels = _wheels(env_id)
@@ -420,6 +426,7 @@ def describe(env_id: str, version: str | None = None) -> dict:
         "python": python_for(requires_python.group(1)) if requires_python else "",
         "declared": f"verifiers{requirement.group(1) or ''}{requirement.group(2)}".strip() if requirement else "",
         **({"extra": urls} if (urls := url_requirements(metadata)) else {}),
+        **({"data_left_out": left} if (left := data_left_out(archive, names, sources)) else {}),
     }
 
 

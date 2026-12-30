@@ -483,3 +483,45 @@ def test_a_folder_with_no_audit_is_not_said_to_be_running_by_the_job_that_asks(t
     (audit / "job.json").write_text(json.dumps({"state": "running", "command": "audit", "pid": 1, "started": 0}))
     assert cli.main(["repro", "only-reach"]) == 1
     assert "an audit of only-reach is still running" in capsys.readouterr().err
+
+
+def test_init_names_the_data_files_left_out_of_src(tmp_path: Path, monkeypatch, capsys):
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as wheel:
+        wheel.writestr("demo/__init__.py", "def load_environment(): pass\n")
+        wheel.writestr("demo/tasks.jsonl", "{}\n")
+        wheel.writestr("demo/answers.jsonl", "0" * 2**20)
+        wheel.writestr("demo/_native.so", "0" * 2**20)  # compiled code is never copied: not a data file
+        wheel.writestr("demo-1.0.dist-info/METADATA", "Name: demo\nRequires-Dist: verifiers>=0.1.8\n\n# demo\n")
+    monkeypatch.setattr(hub, "_wheels", lambda env_id: ("index/", "demo", {"1.0": "wheel-url"}))
+    monkeypatch.setattr(hub, "_get", lambda url: buffer.getvalue())
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["init", "o/demo", "--json"]) == 0
+    assert "data_left_out" not in json.loads(capsys.readouterr().out)
+    monkeypatch.setattr(hub, "DATA_FILE_CAP", 1000)
+    assert cli.main(["init", "o/demo", "--force", "--json"]) == 0
+    told = json.loads(capsys.readouterr().out)
+    assert told["data_left_out"] == [{"file": "demo/answers.jsonl", "bytes": 2**20}] and "size caps" in told["data_left_out_note"]
+    assert not (tmp_path / "audits" / "demo" / "src" / "demo" / "answers.jsonl").exists()
+    assert cli.main(["init", "o/demo", "--force"]) == 0
+    assert "demo/answers.jsonl (1.0 MiB)" in capsys.readouterr().out
+
+
+def test_init_does_not_call_a_multi_turn_environment_single_turn(tmp_path: Path, monkeypatch, capsys):
+    source = write_env(tmp_path / "work" / "my-env", "verifiers>=0.1.8")
+    (source / "my_env.py").write_text("import verifiers as vf\n\nclass Game(vf.MultiTurnEnv):\n    pass\n\n"
+                                      "rows = [{'question': 'q', 'answer': '4'}]\n")  # fmt: skip
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["init", str(source)]) == 0
+    said = capsys.readouterr().out
+    assert "a multi-turn environment with reference answers" in said and "single-turn" not in said
+    assert cli.main(["init", str(source), "--force", "--policies"]) == 0
+    capsys.readouterr()
+    assert cli.main(["init", str(source), "--force"]) == 0  # the adapter is still there, and the audit uses it
+    said = capsys.readouterr().out
+    assert "uses the adapter.py already in this folder" in said and "no adapter needed" not in said
+    assert cli.main(["init", str(source), "--force", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["manual"] is True
