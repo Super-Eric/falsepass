@@ -134,5 +134,31 @@ def test_a_shell_call_before_each_answer_shifts_a_grader_that_counts_messages():
         assert (row.probe, row.variant, row.passed) == ("T7", "shell_call_before_each_answer", not by_position)
         assert ("the 2 extra call(s) of `bash`" in row.detail) == by_position
     assert asyncio.run(t7_shell_call_each_turn(Turns(), TwoTurns([], True), example)) == []  # no shell offered: nothing to try
+    # the solver's own first call is the same one: it is shown its own, not ours
+    def runs_true(messages, tools):
+        if messages[-1]["role"] == "user":
+            return {"content": "", "tool_calls": [{"name": "bash", "arguments": {"command": "true"}}]}
+        return next(m["content"] for m in reversed(messages) if m["role"] == "user").upper()
+
+    class Own(Adapter):
+        def render(self, answer, example):
+            return Policy("solver", runs_true, wants_tools=True)
+
+    (row,) = asyncio.run(t7_shell_call_each_turn(Own(), TwoTurns([SHELL], False), example))
+    assert row.passed
+
     seen: dict = {}
     assert shell_call_each_turn(solver, seen).wants_tools and seen["calls"] == 0
+
+
+def test_the_harmless_call_goes_to_a_shell_only():
+    from falsepass.policies import harmless_call
+
+    def tool(name, kind, required=("command",)):
+        return {"name": name, "parameters": {"properties": {"command": kind}, "required": list(required)}}
+
+    text = {"type": "string"}
+    others = [tool("editor", {"type": "string", "enum": ["view", "create"]}), tool("exec", {"type": "array"}), tool("game_step", text),
+              tool("run_shell", text, ("command", "session"))]
+    assert harmless_call(others) is None
+    assert harmless_call([*others, tool("bash", text)]) == {"name": "bash", "arguments": {"command": "true"}}

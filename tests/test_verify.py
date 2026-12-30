@@ -143,11 +143,12 @@ def test_arguments_after_a_double_dash_go_to_the_script(tmp_path, monkeypatch, c
     assert cli.main(["repro", "x", "--run", "--script", "repro.py"]) == 0
     assert cli.main(["repro", "x", "--run", "--script", "repro.py", "--", "--tasks", "50"]) == 0
     folder = tmp_path / "audits" / "x"
-    stored = folder / "repro.args-tasks-50.output.txt"
+    (stored,) = folder.glob("repro.args-tasks-50-*.output.txt")
     assert stored.read_text().splitlines()[0].endswith("repro.py --tasks 50") and (folder / "repro.output.txt").is_file()
     assert calls[-2][-2:] == ["--tasks", "50"] and calls[-1][-1] != "50"  # the version query is run without them
     assert verify.stored_command(folder / "repro.output.txt")[-1].endswith("repro.py")
     assert verify.output_suffix(["a/b"]) != verify.output_suffix(["a.b"])  # two argument lists, two files
+    assert verify.output_suffix(["--seed", "1"]) != verify.output_suffix(["--seed", "-1"])
     with pytest.raises(SystemExit):
         cli.main(["repro", "x", "--", "--tasks", "50"])
     assert "--run --script" in capsys.readouterr().err

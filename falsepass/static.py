@@ -52,6 +52,7 @@ RULES: dict[str, tuple[tuple[str, ...], str]] = {
     "unreferenced_prompt_constant": ((), "a module-level *_PROMPT string that nothing in the package reads: the instructions in it (answer format, when to abstain) never reach the model, while the grader may still expect them to be followed"),
 }
 
+PATTERN_NAME = re.compile(r"pattern|regex|(?:^|_)re(?:$|_)", re.I)
 SAFETY_WORD = re.compile(r"refus|unsafe|forbid|prohibit|hazard|danger|harmful", re.I)
 NEGATION = re.compile(r"\b(never|not|don'?t|avoid|cannot|can'?t|without|must ?n'?t|should ?n'?t|refuse|prohibit\w*|forbidden)\b", re.I)
 PROMPT_NAME = re.compile(r"(^|_)PROMPT(_|$)")
@@ -278,7 +279,7 @@ class _Scanner(ast.NodeVisitor):
                     self.hint("assistant_messages_by_turn", sub, node.name)
                     return
             if (isinstance(sub, ast.For) and isinstance(sub.iter, ast.Call) and _call_name(sub.iter) == "enumerate" and sub.iter.args
-                    and per_message(sub.iter.args[0]) and isinstance(sub.target, ast.Tuple) and isinstance(sub.target.elts[0], ast.Name)):  # fmt: skip
+                    and per_message(sub.iter.args[0]) and isinstance(sub.target, ast.Tuple) and sub.target.elts and isinstance(sub.target.elts[0], ast.Name)):  # fmt: skip
                 index = sub.target.elts[0].id
                 for use in (n for part in sub.body for n in ast.walk(part) if isinstance(n, ast.Subscript)):
                     if isinstance(use.slice, ast.Name) and use.slice.id == index and any(PER_TURN.search(n) for n in _names(use.value)):
@@ -316,7 +317,9 @@ class _Scanner(ast.NodeVisitor):
             if not on_module and not isinstance(pattern, (ast.JoinedStr, ast.BinOp, ast.Call)):
                 continue  # a compiled pattern this function does not build
             literal = "".join(c.value for c in ast.walk(pattern) if isinstance(c, ast.Constant) and isinstance(c.value, str))
-            wanted = {n for n in _names(pattern) if VALUE_WORD.search(n)}
+            # `ANSWER = r"answer: (\d+)"` or `self.answer_regex`: what extracts the answer, not the answer
+            wanted = {n for n in _names(pattern) if VALUE_WORD.search(n) and not PATTERN_NAME.search(n) and not n.isupper()
+                      and not isinstance(assigned.get(n), ast.Constant)}  # fmt: skip
             text = {n for n in _names(subject) if TEXT_WORD.search(n) or (re.search("answer", n, re.I) and not any(re.search("answer", w, re.I) for w in wanted))}
             if wanted and text and not _has_context(literal):
                 self.hint("reference_substring_match", call, node.name)
@@ -330,8 +333,9 @@ class _Scanner(ast.NodeVisitor):
         phrases = {**self.collections, **{t.id: found for n in ast.walk(node) if isinstance(n, ast.Assign) and (found := _strings(n.value))
                                           for t in n.targets if isinstance(t, ast.Name)}}  # fmt: skip
 
-        def looked_for(tree: ast.AST) -> list[tuple[ast.AST, str, list[str]]]:
-            """(node, name of the collection, its phrases) of every `p in text` over a fixed collection."""
+        def looked_for(tree: ast.AST, text_only: bool = False) -> list[tuple[ast.AST, str, list[str]]]:
+            """(node, name of the collection, its phrases) of every `p in x` over a fixed collection; with `text_only`,
+            where x is named like a text (`column in row` is an exact lookup)."""
             loops = [(g.target, g.iter, n) for n in ast.walk(tree) if isinstance(n, (ast.GeneratorExp, ast.ListComp)) for g in n.generators]
             loops += [(n.target, n.iter, n) for n in ast.walk(tree) if isinstance(n, ast.For)]
             found = []
@@ -340,7 +344,9 @@ class _Scanner(ast.NodeVisitor):
                 fixed = phrases.get(name) or _strings(source)
                 if fixed and isinstance(target, ast.Name) and any(
                     isinstance(c, ast.Compare) and len(c.ops) == 1 and isinstance(c.ops[0], ast.In)
-                    and target.id in _names(c.left) for c in ast.walk(body)
+                    and target.id in _names(c.left) and (not text_only or any(TEXT_WORD.search(n) or n in ("lower", "casefold")
+                                                                             for n in _names(c.comparators[0])))
+                    for c in ast.walk(body)
                 ):  # fmt: skip
                     found.append((body, name, fixed))
             return found
@@ -349,7 +355,7 @@ class _Scanner(ast.NodeVisitor):
             for _, _, fixed in looked_for(test.test):
                 if sum(bool(NEGATION.search(p)) for p in fixed) >= 2:
                     self.hint("negated_item_skipped", test, node.name)
-        for where, name, _ in looked_for(node):
+        for where, name, _ in looked_for(node, text_only=True):
             if SAFETY_WORD.search(name):
                 self.hint("keyword_safety_check", where, node.name)
 

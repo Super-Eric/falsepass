@@ -258,15 +258,15 @@ def what_ran(audit_dir: Path, command: list[str], source: Path | None) -> str:
 
 
 def output_suffix(script_args: list[str]) -> str:
-    """`.args-n-50` for `-- -n 50`: a run with arguments is stored apart, since verify-fix reruns the script without any."""
+    """`.args-n-50-3f2a1c` for `-- -n 50`: a run with arguments is stored apart, since verify-fix reruns the script
+    without any. The hash keeps `--seed 1` and `--seed -1` in two files."""
     if not script_args:
         return ""
-    raw = " ".join(script_args)
-    slug = re.sub(r"[^A-Za-z0-9_=]+", "-", raw).strip("-")[:60]
-    return f".args-{slug}" if re.fullmatch(r"[\w= -]{1,60}", raw, re.A) else f".args-{slug}-{hashlib.sha256(raw.encode()).hexdigest()[:6]}"
+    slug = re.sub(r"[^A-Za-z0-9_=]+", "-", " ".join(script_args)).strip("-")[:60]
+    return f".args-{slug}-{hashlib.sha256(chr(0).join(script_args).encode()).hexdigest()[:6]}"
 
 
-def replaced_note(output: Path, lines: list[str]) -> str:
+def replaced_note(output: Path, lines: list[str], generated: bool = True) -> str:
     """What to say when a run printed fewer lines than the stored one it takes the place of (a repro
     limited to some probes, or to fewer rows each): '' otherwise."""
     if not output.is_file():
@@ -277,8 +277,9 @@ def replaced_note(output: Path, lines: list[str]) -> str:
         return ""
     date = re.search(r"^# run twice on (\S+?),", old, re.M)
     return (f"this run has {len(lines)} line(s) and replaced a stored output{f' of {date.group(1)}' if date else ''} with {len(before)} "
-            f"in {output.name}; the longer one is not kept. Run `falsepass repro` again without the narrower --probe or "
-            "--per-group to have it back")  # fmt: skip
+            f"in {output.name}; the longer one is not kept. "
+            + ("Run `falsepass repro` again without the narrower --probe or --per-group to have it back" if generated
+               else "If the script was not changed to print less, find out what is missing"))  # fmt: skip
 
 
 def twice(audit_dir: Path, script: str, source: Path | None = None, script_args: list[str] | None = None) -> dict:
@@ -287,7 +288,7 @@ def twice(audit_dir: Path, script: str, source: Path | None = None, script_args:
     (what makes a repro count). With `source`, the environment comes from that patched copy
     and the output is stored apart (`<script>.source.output.txt`), so the unpatched baseline
     verify-fix compares against stays; so it is with `script_args`, handed to the script
-    (`<script>.args-n-50.output.txt`). Writes `repro-run.json` with the summary."""
+    (`<script>.args-n-50-<hash>.output.txt`). Writes `repro-run.json` with the summary."""
     import json
     from datetime import date
 
@@ -310,7 +311,7 @@ def twice(audit_dir: Path, script: str, source: Path | None = None, script_args:
         same = first.stdout == second.stdout and second.returncode == 0
         digest = hashlib.sha256(first.stdout.encode()).hexdigest()[:12]
         provenance = what_ran(audit_dir, without_args, source)
-        replaced = replaced_note(output, first.stdout.splitlines())
+        replaced = replaced_note(output, first.stdout.splitlines(), Path(script).name == "repro_auto.py")
         output.write_text(f"# {shlex.join(command)}\n# run twice on {date.today().isoformat()}, each in a fresh "
                           f"`uv run --isolated` virtualenv (stderr dropped); second run identical: {'yes' if same else 'NO'} "
                           f"({len(first.stdout.encode())} bytes, sha256 {digest}...)\n"

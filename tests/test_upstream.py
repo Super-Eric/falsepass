@@ -183,3 +183,25 @@ def test_no_search_when_the_named_repository_holds_the_files(tmp_path: Path):
 
     [match] = upstream.locate(audit, NoSearch({"demo/env.py": "a = 1\n"}))
     assert match.verdict == "identical to the audit"
+
+
+def test_a_named_repository_with_only_some_of_the_files_does_not_end_the_search(tmp_path: Path):
+    """A helper copied from a benchmark the source links to: that repository holds one file, the package's own holds both."""
+    audit = tmp_path / "demo"
+    (audit / "src").mkdir(parents=True)
+    (audit / "env.toml").write_text('[env]\nid = "o/demo"\npackage = "demo"\nmodule = "demo"\nversion = "1"\n'
+                                    'project_urls = ["Benchmark, https://github.com/bench/original"]\n')
+    helper = "".join(f"def check_{i}(x):\n    return x == {i}\n" for i in range(12))
+    own = "from metrics import check_1\n" + "".join(f"def reward_{i}(x):\n    return check_1(x) * {i}\n" for i in range(12))
+    (audit / "src" / "metrics.py").write_text(helper)
+    (audit / "src" / "demo.py").write_text(own)
+
+    class Two(FakeGitHub):
+        def api(self, path, raw=False):
+            self.files = {"metrics.py": helper} if "bench/original" in path else {"demo/demo.py": own, "demo/metrics.py": helper}
+            if "/git/trees/" in path:
+                return {"tree": [{"path": p, "type": "blob"} for p in self.files]}
+            return super().api(path, raw)
+
+    first = upstream.locate(audit, Two({}))[0]
+    assert first.repo == "someone/envs" and first.verdict == "identical to the audit"

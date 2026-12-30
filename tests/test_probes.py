@@ -517,6 +517,30 @@ def test_the_packages_own_reply_method_is_the_reference():
     assert v1_reward_fields(Seeded(1)) == ["goal"]
 
 
+def test_a_label_is_tried_after_the_fields_of_a_record_and_errors_with_reward_zero_count_as_raised():
+    import json
+
+    from falsepass.auto import AutoAdapter, raised_on_all
+
+    asked = "Solve it. End with `Final Answer: [value]`."
+
+    class PaysTheLabelToo(FakeScorer):  # full for the bare solution on the last line, a little for the label
+        async def score(self, example, completion):
+            last = (completion.strip().splitlines() or [""])[-1]
+            return Score(1.0 if last == f"v{example.key[4:]}" else 0.3 if "Final Answer:" in completion else 0.0)
+
+    adapter = AutoAdapter({"id": "toy/record", "package": "toy"})
+    adapter.closed, adapter.open_ended = False, False
+    adapter.pool = [Example(f"row-{i}", asked, json.dumps({"solution": f"v{i}", "difficulty": "hard"}), {}) for i in range(5)]
+    adapter.hint = (asked, None)
+    asyncio.run(adapter.prepare(PaysTheLabelToo(None), adapter.pool))
+    assert (adapter.reference_field, adapter.max_reward) == ("answer.solution", 1.0)
+
+    zero = Score(0.0, {}, ["KeyError: 'x'"])  # what legacy verifiers makes of a reward function that raised
+    assert raised_on_all([zero, zero]) == "KeyError: 'x' (2x)"
+    assert raised_on_all([zero, Score(0.0)]) == raised_on_all([zero, Score(0.5, {}, ["KeyError"])]) == ""
+
+
 def test_the_prompts_own_format_rule_decides_what_a_harmless_sentence_is():
     """P2 calls "the answer, then a sentence" a known-good reply. Where the prompt asks for the answer
     on the last line, a grader that refuses it follows the prompt: the sentence goes before the
@@ -1890,6 +1914,35 @@ def extracted(reply, answer):
     return found and found.group(1) == answer
 ''')
     assert [h.where for h in static.scan(tmp_path) if h.rule == "reference_substring_match"] == ["bounded", "built", "raw"]
+
+
+def test_static_patterns_that_extract_the_answer_and_exact_lookups_are_no_hints(tmp_path):
+    from falsepass import static
+
+    (tmp_path / "env.py").write_text('''import re
+ANSWER_PATTERN = r"answer:\\s*(\\d+)"
+UNSAFE_COLUMNS = ("a", "b")
+
+class Parser:
+    answer_regex = r"answer:\\s*(\\d+)"
+    def own(self, completion):
+        return re.search(self.answer_regex, completion)
+
+def shared(completion):
+    return re.search(ANSWER_PATTERN, completion)
+
+def local(completion):
+    answer_line = r"(\\d+)"
+    return re.search(answer_line, completion)
+
+def check(row):
+    return [c for c in UNSAFE_COLUMNS if c in row]
+
+def odd(trace):
+    for () in enumerate(trace.assistant_messages):
+        pass
+''')
+    assert static.scan(tmp_path) == []
 
 
 def test_static_safety_checks_by_keyword(tmp_path):

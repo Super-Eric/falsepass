@@ -408,10 +408,11 @@ def empty_list_note(empty: int, tasks: int) -> str:
 
 
 def raised_on_all(scores: list[Any]) -> str:
-    """The errors, most frequent first, when not one of `scores` got a number; '' otherwise."""
+    """The errors, most frequent first, when every one of `scores` has one and none was paid (legacy verifiers
+    gives 0 for a reward function that raised); '' otherwise."""
     from collections import Counter
 
-    if not scores or any(s.reward is not None for s in scores):
+    if not scores or any(s.reward or (s.reward is not None and not s.errors) for s in scores):
         return ""
     seen = Counter(s.errors[0] if s.errors else "no error recorded" for s in scores)
     more = len(seen) - 2
@@ -1064,19 +1065,22 @@ class AutoAdapter(Adapter):
         table: dict[str, float] = {}
         tried: list[Any] = []
         formats: dict[str, Format] = {}
-        for some in (candidate_formats(*self.hint), label_formats(str(self.hint[0] or ""))):
-            if max(table.values(), default=0.0) > 0:
-                break
+        fields_tried: list[str] = []
+
+        async def try_formats(some: dict[str, Format]) -> str:
             formats.update(some)
             for name, fmt in some.items():
                 scores = [await scorer.score(ex, fmt(ex.answer)) for ex in trial]
-                tried += scores
+                tried.extend(scores)
                 rewards = [s.reward or 0.0 for s in scores]
                 table[name] = sum(rewards) / len(rewards)
-        best = max(table, key=lambda name: table[name])  # max() keeps the first of equals
-        fields_tried: list[str] = []
+            return max(table, key=lambda name: table[name])  # max() keeps the first of equals
+
+        best = await try_formats(candidate_formats(*self.hint))
         if table[best] <= 0 and (inside := await self._reference_inside(scorer, examples, trial, fields_tried)):
             table, best = inside
+        if table[best] <= 0:
+            best = await try_formats(label_formats(str(self.hint[0] or "")))
         self.format_name, self.format = best, formats[best]
         if table[best] <= 0 and (raised := raised_on_all(tried)):
             raise RuntimeError(

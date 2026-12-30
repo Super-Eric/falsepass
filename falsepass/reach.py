@@ -291,9 +291,9 @@ def _use_audit_format(audit_dir: Path, adapter: Any) -> None:
         return
     meta = json.loads(stored.read_text())["meta"]
     audited = meta.get("adapter") if isinstance(meta.get("adapter"), dict) else {}
-    from falsepass.auto import candidate_formats
+    from falsepass.auto import candidate_formats, label_formats
 
-    formats = candidate_formats(*adapter.hint)
+    formats = {**label_formats(str(adapter.hint[0] or "")), **candidate_formats(*adapter.hint)}
     if audited.get("format") in formats:
         adapter.format_name, adapter.format = audited["format"], formats[audited["format"]]
         adapter.inferred = {**(getattr(adapter, "inferred", None) or {}), "format": audited["format"]}

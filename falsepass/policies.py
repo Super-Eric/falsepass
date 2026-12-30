@@ -96,14 +96,19 @@ def special_numbers(script: list[str]) -> dict[str, list[dict[str, str]]]:
 
 
 SHELL_PARAMETERS = ("command", "cmd", "script")
+SHELL_NAME = re.compile(r"(?:^|[_-])(?:bash|shell|sh|zsh|terminal|cmd|command|exec)(?:$|[_-])", re.I)
 
 
 def harmless_call(tools: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """`true` through the first shell tool offered (a string parameter named command, cmd or script), or None."""
+    """`true` through the first shell tool offered, or None: a tool named for a shell whose only required parameter
+    is a string called command, cmd or script. A `command` of another tool may be an editor's or a game's move."""
     for tool in tools:
-        properties = (tool.get("parameters") or {}).get("properties") or {}
+        parameters = tool.get("parameters") or {}
+        properties = parameters.get("properties") or {}
         for key in SHELL_PARAMETERS:
-            if key in properties:
+            kind = properties.get(key)
+            if (isinstance(kind, dict) and kind.get("type", "string") == "string" and not {"enum", "const", "anyOf"} & set(kind)
+                    and not set(parameters.get("required") or []) - {key} and SHELL_NAME.search(tool["name"])):  # fmt: skip
                 return {"name": tool["name"], "arguments": {key: "true"}}
     return None
 
@@ -122,9 +127,11 @@ def shell_call_each_turn(policy: Policy, seen: dict[str, Any]) -> Policy:
         if call is not None and messages and messages[-1].get("role") == "user":
             seen.update(tool=call["name"], arguments=call["arguments"], calls=seen["calls"] + 1)
             return {"content": "", "tool_calls": [call]}
-        shown, skip = [], False
-        for m in messages:
-            skip = ours(m) if m.get("role") == "assistant" else skip and m.get("role") == "tool"
+        shown, skip, before = [], False, ""
+        for m in messages:  # ours comes right after a user message; the same call later is the solver's own
+            role = m.get("role")
+            skip = before == "user" and ours(m) if role == "assistant" else skip and role == "tool"
+            before = role
             if not skip:
                 shown.append(m)
         return policy.act(shown, tools) if policy.wants_tools else policy.act(shown)

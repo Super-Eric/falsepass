@@ -312,8 +312,9 @@ def locate(audit_dir: Path, gh: GitHub | None = None, repo: str | None = None, l
         return [_dated(compare(gh, repo, files), env)]
     with ThreadPoolExecutor(6) as pool:
         matches = list(pool.map(lambda r: compare(gh, r, files), named))
-        # A repository the package names and that still has half of its files as they were: no need to search.
-        if not any(len(m.same) * 2 >= len(files) for m in matches):
+        # A repository the package names that holds every file, half of them or more as they were: no need to search. (One
+        # that holds only some of them may be where a helper was copied from.)
+        if not any(len(m.same) + len(m.differ) >= len(files) and len(m.same) * 2 >= len(files) for m in matches):
             searched = candidates(gh, package, env.get("module", ""), owner, files, limit)
             matches += pool.map(lambda r: compare(gh, r, files), [r for r in searched if r.lower() not in {n.lower() for n in named}])
     found = sorted((m for m in matches if m.same or m.differ), key=lambda m: (len(m.same), -len(m.differ)), reverse=True)
