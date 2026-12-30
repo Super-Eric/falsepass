@@ -136,8 +136,17 @@ def term_leak(results: list[dict[str, Any]], weights: dict[str, float]) -> list[
                     values[term].append(float(value))
     return [
         (term, sum(v != 0 for v in vals) / len(vals), sum(vals) / len(vals), weights.get(term))  # a penalty pays too
-        for term, vals in values.items()
+        for term, vals in values.items() if weights.get(term) is not None or not _counter(term, vals)
     ]
+
+
+COUNTER_NAME = re.compile(r"(^|_)(n|num|count|total|checks|tests|cases|steps|calls|errors|tokens|actions)(_|$)", re.I)
+
+
+def _counter(term: str, values: list[float]) -> bool:
+    """`checks_passed`, `n_actions`: a count reported next to the reward, not a part of it. By its name, and
+    only whole numbers with one above 1 among them, so a 0/1 term called `tests_passed` stays."""
+    return bool(COUNTER_NAME.search(term.rsplit(".", 1)[-1])) and all(v.is_integer() for v in values) and max(values) > 1
 
 
 def gate(results: list[dict[str, Any]], conditions: list[str]) -> list[str]:

@@ -190,3 +190,29 @@ def test_verifiers_pin_honours_an_exact_requirement():
     assert hub.verifiers_pin("==0.3.0") == "0.3.0"
     assert hub.verifiers_pin(">=0.1.15.dev189") == "0.1.15.dev189"
     assert hub.verifiers_pin(">=0.1.3") == hub.DEFAULT_VERIFIERS
+
+
+def test_draft_keeps_strategies_policies_and_counters_apart(tmp_path):
+    """Lazy rows never fail, so they are no passed check; each policy of an adapter is its own candidate; a count
+    the environment reports next to its reward is not a reward term."""
+    from falsepass import draft, report
+
+    def row(probe, name, variant, expected, score, passed, **more):
+        return {"probe": probe, "name": name, "variant": variant, "example": "0", "expected": expected, "score": score, "passed": passed,
+                "completion": "x", "completion_id": "", "detail": "", "errors": [], "metrics": {}, **more}
+
+    counts = [{"checks_passed": float(n), "checks_total": 6.0, "tests_passed": float(n > 3), "grade": 1.0} for n in (2, 4, 6)]
+    rows = [row("A1", "answer_free_spray", "json_union", "lazy", 0.9, True, answer_free=True) for _ in range(3)]
+    rows += [row("A1", "answer_free_spray", "constant=yes", "lazy", 0.5, True, answer_free=True) for _ in range(3)]
+    rows += [row("A1", "answer_free_spray", "ten_values", "zero", 0.0, True, answer_free=True)]
+    rows += [row("X1", "policy", "undo_all", "zero", 1.0, False, metrics=m) for m in counts]
+    rows += [row("X1", "policy", "same_step", "zero", 0.7, False), row("X1", "policy", "gives_up", "zero", 0.0, True)]
+    (tmp_path / "probe-results.json").write_text(json.dumps({"results": rows, "meta": {
+        "environment": "me/env", "versions": {}, "falsepass": "0", "date": "today", "examples": 3, "seed": 0, "max_reward": 1.0}}))
+    text = draft.draft(tmp_path).read_text()
+    assert "### C1 — environment-specific probe: policy/undo_all" in text and "### C2 — environment-specific probe: policy/same_step" in text
+    passed, fixed = text.split("## Checks that passed")[1].split("## Fixed strategies")
+    assert "json_union" not in passed and "| A1 answer_free_spray | 1 |" in passed and "| X1 policy/gives_up | 1 |" in passed
+    assert "| A1 answer_free_spray/json_union | 3 | min 0.9" in fixed and "constant=yes (base rate of one label)" in fixed
+    assert {t[0] for t in report.term_leak(rows, {})} == {"tests_passed", "grade"}
+    assert "checks_total" in {t[0] for t in report.term_leak(rows, {"checks_total": 0.1})}  # it has a weight: a term
