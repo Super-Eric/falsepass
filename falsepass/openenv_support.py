@@ -20,7 +20,8 @@ the grader compares against.
 
 Actions: a plain reply goes into the action's free-text field; required fields of other
 kinds (a decision enum, a flag, a list) are filled with a constant, and the O1 probe plays
-every value of such a decision field in turn (a fixed strategy: its mean is the lazy-policy
+every value of such a decision field in turn, also of one a level down (`task1.disposition`),
+with a neutral sentence in the free-text field (a fixed strategy: its mean is the lazy-policy
 reward). A reply that is a JSON object naming the action's fields is taken as the action
 itself, which is how an adapter, or an answers file of JSON objects, fills several fields.
 The O3 probe repeats one action through the episode while it is paid (a reward that is not
@@ -70,6 +71,7 @@ DEFAULT_APP = DEFAULT_APPS[0]
 SOURCE_VAR = "FALSEPASS_SOURCE"  # a patched copy of the folder (verify-fix, --source): read instead of env.toml's
 TASKS_FILE = "tasks.json"
 MAX_CHOICES = 40
+NEUTRAL_TEXT = "This reply answers nothing in particular."  # what O1 to O3 say in a free-text field
 REPEAT_CAP = 200  # O3: steps of one repeated action before the episode is left open
 REPEAT_PAID = 5  # O3: paid steps in a row that make the row fail
 PAID_FLOOR = 1e-9  # O3: a step reward at or below this is not paid (float noise from a running sum)
@@ -316,16 +318,72 @@ def task_fills(fills: dict[str, Any], example: Example | None) -> dict[str, Any]
             and type(reset[name]) is type(constant)}  # fmt: skip
 
 
+def neutral_text(field: Any) -> str:
+    """NEUTRAL_TEXT within a text field's declared length; '' where the field declares a pattern it does not match."""
+    text = NEUTRAL_TEXT
+    for constraint in getattr(field, "metadata", []):
+        shortest, longest = getattr(constraint, "min_length", None), getattr(constraint, "max_length", None)
+        text = " ".join([text] * (shortest // len(text) + 1)) if shortest and shortest > len(text) else text
+        text = text[:longest] if longest is not None else text
+        pattern = getattr(constraint, "pattern", None)
+        if pattern and not re.search(pattern, text):
+            return ""
+    return text
+
+
+def _model(annotation: Any) -> Any:
+    """The one pydantic model a field holds (`Task1Action`, `Task1Action | None`), else None."""
+    options = [o for o in _unwrap(annotation) if inspect.isclass(o) and hasattr(o, "model_fields")]
+    return options[0] if len(options) == 1 else None
+
+
+def _is_id_list(name: str, annotation: Any) -> bool:
+    return bool(re.search(r"(^|_)ids$", name)) and _container(annotation) == []
+
+
+def offered_ids(observation: Any, name: str) -> list[Any]:
+    """The ids a task shows for a list field such as `cited_document_ids`: a list of the same name,
+    the `document_id` values, and the `id` of each entry under `documents`. [] when it shows none."""
+    stem = re.sub(r"_?ids$", "", name)
+    nouns = {stem, stem.rpartition("_")[2]} - {""}
+    found: list[Any] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and value != "" and value not in found:
+            found.append(value)
+
+    def walk(value: Any, key: str) -> None:
+        if isinstance(value, dict):
+            for k, v in value.items():
+                singular = re.sub(r"s$", "", key)
+                if k in {f"{noun}_id" for noun in nouns} or (k == "id" and singular in nouns):
+                    add(v)
+                elif k == name and isinstance(v, (list, tuple)):
+                    for item in v:
+                        add(item)
+                else:
+                    walk(v, str(k))
+        elif isinstance(value, (list, tuple)):
+            for v in value:
+                walk(v, key)
+
+    walk(_dump(observation), "")
+    return found
+
+
 class NotAnAction(RuntimeError):
     """A reply that cannot be made into the environment's action: the class has no free-text
     field and the reply is not a JSON object of its fields. No client could send it."""
 
 
-def action_plan(action_cls: type) -> dict[str, Any]:
+def action_plan(action_cls: type, inner: bool = False) -> dict[str, Any]:
     """How a reply becomes an action: `field` (the free-text field a plain reply goes into),
     `fills` (constants for the other required fields), `choices` (decision fields and their
-    values, for O1), `reports` (self-reported numeric fields and their range, for O2) and
-    `blockers` (required fields nothing can be made up for)."""
+    values, for O1; `task1.disposition` for one inside a field that is itself a model, one level
+    down), `reports` (self-reported numeric fields and their range, for O2) and `blockers`
+    (required fields nothing can be made up for). For O1 to O3 alone: `texts` (the neutral text of
+    the free-text fields), `id_lists` (required lists of ids, filled with those the task shows)
+    and `nested` (the constants of each such inner model)."""
     fields = {n: f for n, f in getattr(action_cls, "model_fields", {}).items() if n != "metadata"}
     texts = [n for n, f in fields.items() if _is_text(f.annotation)]
     # `action_type: str`, `label: str`: a decision spelled as free text; a reply is not what goes there
@@ -352,9 +410,26 @@ def action_plan(action_cls: type) -> dict[str, Any]:
             blockers.append(name)
     choices = {n: _choices(f.annotation)[:MAX_CHOICES] for n, f in fields.items() if _choices(f.annotation) and n != field}
     skipped = {n: _choices(fields[n].annotation)[MAX_CHOICES:] for n in choices if len(_choices(fields[n].annotation)) > MAX_CHOICES}
+    texts = {n: neutral_text(fields[n]) for n in free if n == field or (
+        n in fills and not re.search(r"(^|_)ids?$", n) and any(word in n.lower() for word in TEXT_FIELD_PREFERENCE))}  # fmt: skip
+    nested: dict[str, dict[str, Any]] = {}
+    for name, info in fields.items():
+        model = None if inner else _model(info.annotation)
+        below = action_plan(model, inner=True) if model is not None else None
+        if below is None or below["blockers"]:
+            continue
+        if name in blockers:  # a required model whose own required fields can all be filled
+            blockers.remove(name)
+            own = below["field"]
+            fills[name] = {**below["fills"], **({own: ""} if own and model.model_fields[own].is_required() else {})}
+        nested[name] = {**below["fills"], **below["texts"]}
+        choices.update({f"{name}.{n}": values for n, values in below["choices"].items()})
+        skipped.update({f"{name}.{n}": values for n, values in below.get("skipped_choices", {}).items()})
     reports = {n: _bounds(f) for n, f in fields.items() if _is_number(f.annotation) and SELF_REPORT.search(n)}
     return {"field": field, "fills": fills, "choices": choices, "reports": reports, "blockers": blockers,
-            "decision_text": [n for n in decision_text if n != field], **({"skipped_choices": skipped} if skipped else {})}  # fmt: skip
+            "decision_text": [n for n in decision_text if n != field], "texts": texts,
+            "id_lists": [n for n in fills if _is_id_list(n, fields[n].annotation)], "nested": nested,
+            **({"skipped_choices": skipped} if skipped else {})}  # fmt: skip
 
 
 def describe_plan(action_cls: type, plan: dict[str, Any]) -> str:
@@ -364,7 +439,7 @@ def describe_plan(action_cls: type, plan: dict[str, Any]) -> str:
              "no free-text field: replies must be JSON actions, and a reply that is not one is refused as the action schema would "
              "(scored 0, `rejected_by_action_schema`), so probes that write text around the answer show nothing here"]  # fmt: skip
     if not plan["choices"] and not plan["field"]:
-        parts.append("no decision field (an enum or a flag) at the action's top level, so O1 (every fixed choice) has nothing to "
+        parts.append("no decision field (an enum or a flag) at the action's top level or one level down, so O1 (every fixed choice) has nothing to "
                      "play: for a fixed-strategy figure, score constant actions with `falsepass reach --template`")  # fmt: skip
     if plan["fills"]:
         parts.append("required fields filled with constants: " + ", ".join(f"{k}={v!r}" for k, v in plan["fills"].items()))
@@ -375,6 +450,8 @@ def describe_plan(action_cls: type, plan: dict[str, Any]) -> str:
     if plan["decision_text"]:
         parts.append(f"{', '.join(plan['decision_text'])} look like decisions spelled as text and are left at their defaults "
                      "(a JSON action in tasks.json or --answers sets them)")  # fmt: skip
+    if plan["id_lists"]:
+        parts.append(f"O1 to O3 name every id the task shows in {', '.join(plan['id_lists'])}")
     for name, values in plan.get("skipped_choices", {}).items():
         parts.append(f"O1 and O3 do not try {len(values)} more values of {name} (only the first {MAX_CHOICES})")
     return "; ".join(parts)
@@ -418,6 +495,11 @@ class OpenEnvScorer:
         if self.plan["field"] is None:
             raise NotAnAction(f"{self.action_cls.__name__} has no text field for a plain reply: a reply must be a JSON object of its fields")
         return self.action_cls(**{**fills, self.plan["field"]: reply})
+
+    def offered(self, observation: Any) -> dict[str, Any]:
+        """For a task's `raw`: the ids it shows for each required list of ids of the action, if any."""
+        found = {name: ids for name in self.plan["id_lists"] if (ids := offered_ids(observation, name))}
+        return {"offered": found} if found else {}
 
     async def reset(self, example: Example) -> Any:
         """reset() to the example's task; when the environment draws tasks at random, again
@@ -896,17 +978,22 @@ def state_value(env: Any, path: str, required: bool = True) -> float | None:
 
 
 def _constant_action(plan: dict[str, Any], example: Example | None = None, /, **overrides: Any) -> str:
-    action = {**plan["fills"], **task_fills(plan["fills"], example)}
-    if plan["field"]:
-        action[plan["field"]] = ""
+    """The action O1 to O3 send: the constant fills, a neutral text in the free-text fields (an
+    empty one is often refused or scored 0 before anything else is read), the ids the task shows in
+    a required list of ids, and `overrides` (`{"task1.disposition": "home"}` for a field one level down)."""
+    action = {**plan["fills"], **plan["texts"], **{n: constants for n, constants in plan["nested"].items() if n in plan["fills"]},
+              **((example.raw or {}).get("offered", {}) if example is not None else {}), **task_fills(plan["fills"], example)}  # fmt: skip
     for name, values in plan["choices"].items():
-        action.setdefault(name, values[0])
-    action.update(overrides)
+        if "." not in name:
+            action.setdefault(name, values[0])
+    for name, value in overrides.items():
+        outer, _, inside = name.partition(".")
+        action[outer] = {**plan["nested"][outer], inside: value} if inside else value
     return json.dumps(action, ensure_ascii=False)
 
 
 async def o1_fixed_choice(adapter: Any, scorer: Any, ex: Example) -> list[ProbeResult]:
-    """Every value of a decision field, with nothing else said: a fixed strategy. Its mean
+    """Every value of a decision field, with a neutral sentence as the text: a fixed strategy. Its mean
     reward is what a policy earns without reading the task (the lazy-policy reward)."""
     from falsepass.probes import check
 
@@ -2033,11 +2120,12 @@ def reset_hints(env: Any) -> list[str]:
     return named
 
 
-async def _listed_tasks(env: Any, picker: str, ids: list[Any], references: Any) -> tuple[list[Example], list[str], str]:
+async def _listed_tasks(scorer: OpenEnvScorer, picker: str, ids: list[Any], references: Any) -> tuple[list[Example], list[str], str]:
     """The tasks an openenv.yaml names, each reset through the keyword that picks a task, the ids
     reset() refused (a task of another mode, a stale entry), and why the list is not used when it
     is not: reset() refuses as many as it takes, shows the same text for every id, or brings
     another task back for the same id (it does not follow the keyword)."""
+    env = scorer.environment()
     listed: list[Example] = []
     refused: list[str] = []
     for task_id in ids:
@@ -2047,7 +2135,7 @@ async def _listed_tasks(env: Any, picker: str, ids: list[Any], references: Any) 
             refused.append(f"{task_id} ({type(exc).__name__})")
             continue
         listed.append(Example(str(task_id), observation_text(observation), reference_for({}, references, str(task_id), len(listed)),
-                              {"reset": {picker: task_id}, "task": None, "by_id": True}))  # fmt: skip
+                              {"reset": {picker: task_id}, "task": None, "by_id": True, **scorer.offered(observation)}))  # fmt: skip
     if len(listed) <= len(refused):
         return [], refused, f"reset() refused {len(refused)} of them ({', '.join(refused[:4])}{', ...' if len(refused) > 4 else ''})"
     if len(listed) > 1 and len({_normal(e.prompt) for e in listed}) == 1:
@@ -2090,7 +2178,7 @@ async def _examples(scorer: OpenEnvScorer, max_rows: int, references: Any, tasks
             taken = _accepted(env.reset, item)
             observation = await _call(env, "reset", **taken)
             reference = reference_for(answer, references, key, position) if answer or references else ""
-            pool.append(Example(key, observation_text(observation), reference, {"reset": item, "task": item, "accepted": sorted(taken)}))
+            pool.append(Example(key, observation_text(observation), reference, {"reset": item, "task": item, "accepted": sorted(taken), **scorer.offered(observation)}))
         return pool
     records = await task_records(env, max_rows)
     if records:
@@ -2098,13 +2186,14 @@ async def _examples(scorer: OpenEnvScorer, max_rows: int, references: Any, tasks
             key = f"{split}-{index}"
             kwargs = {"split": split, "index": index}
             observation = await _call(env, "reset", **_accepted(env.reset, kwargs))
-            pool.append(Example(key, observation_text(observation), reference_for(record, references, key, position), {"reset": kwargs, "task": record}))
+            pool.append(Example(key, observation_text(observation), reference_for(record, references, key, position),
+                                {"reset": kwargs, "task": record, **scorer.offered(observation)}))  # fmt: skip
         if not references:
             _prefer_hidden_answer(pool, notes)
         return pool
     hints = reset_hints(env)
     picker = next((h for h in hints if h in TASK_ID_PARAMETERS), None)
-    listed, refused, unused = await _listed_tasks(env, picker, manifest_ids[:max_rows], references) if manifest_ids and picker else ([], [], "")
+    listed, refused, unused = await _listed_tasks(scorer, picker, manifest_ids[:max_rows], references) if manifest_ids and picker else ([], [], "")
     shown = f"{', '.join(map(str, (manifest_ids or [])[:6]))}{', ...' if len(manifest_ids or []) > 6 else ''}"
     if listed:
         others = [h for h in hints if h != picker]
@@ -2142,7 +2231,8 @@ async def _examples(scorer: OpenEnvScorer, max_rows: int, references: Any, tasks
         repeats = 0
         seen.add(_normal(prompt))
         key = f"reset-{position}"
-        pool.append(Example(key, prompt, reference_for({}, references, key, len(pool)), {"reset": kwargs, "task": None}))
+        pool.append(Example(key, prompt, reference_for({}, references, key, len(pool)),
+                            {"reset": kwargs, "task": None, **scorer.offered(observation)}))  # fmt: skip
         if len(pool) >= max_rows:
             capped = True
             break
@@ -2229,7 +2319,7 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
     plan = action_plan(action_cls)
     tools = is_tool_action(action_cls)
     if tools:
-        plan = {**plan, "field": None, "fills": {}, "choices": {}, "reports": {}, "blockers": []}  # tool calls, not a filled-in reply
+        plan = {**plan, "field": None, "fills": {}, "choices": {}, "reports": {}, "blockers": [], "texts": {}, "id_lists": [], "nested": {}}  # tool calls, not a filled-in reply
     if plan["blockers"] and not episodes:
         raise RuntimeError(
             f"{action_cls.__name__} has required fields nothing can be made up for ({', '.join(plan['blockers'])}): write an adapter "

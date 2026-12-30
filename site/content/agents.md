@@ -468,8 +468,11 @@ What to check in the results and how to steer the run:
 - **Structured actions.** When the action is a decision (`category: Literal[...]`,
   `approve: bool`) plus optional text, a plain reply goes into the text field and the
   decision is filled with a constant (`load_notes` says which). O1 then plays every value of
-  the decision field with nothing else said: its per-value mean is what a policy earns
-  without reading the task, shown as the lazy-policy reward. O2 sets a self-reported number
+  the decision field, also of one inside a field that is itself a model, one level down
+  (`task1.disposition`): its per-value mean is what a policy earns
+  without reading the task, shown as the lazy-policy reward. In O1, O2 and O3 the free-text
+  field holds one neutral sentence (many graders score an empty text 0 before they read the
+  rest), and a required list of ids (`cited_document_ids`) every id of that kind the task shows. O2 sets a self-reported number
   (`confidence`, `score`, `quality`) to its maximum and to its minimum: a grader that trusts
   it pays the two differently. O3 repeats each of these actions within one episode for as
   long as it is paid, and fails when it is paid on at least 5 steps in a row: an action whose
@@ -488,8 +491,8 @@ What to check in the results and how to steer the run:
   that write text around an answer (P3, P4, P5, P7, P9, P10, P15, A1) therefore test nothing
   there; a run where no reply could be sent is `inconclusive`. The load note says so. Use
   `falsepass_reach` templates that are whole actions to test such a grader, and to get a
-  fixed-strategy figure when the decision sits inside a nested field, where O1 has nothing
-  to play.
+  fixed-strategy figure when the action declares no values for its decision (a plain `str`),
+  where O1 has nothing to play.
 - **Reading a flat run.** When every reply scores the same (an empty one and a sentence
   alike), the digest's `note` says so: the reply never reached the graded part of the
   action (a decision or id field kept its default). The note also says where a plain reply

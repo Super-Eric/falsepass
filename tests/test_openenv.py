@@ -94,7 +94,8 @@ def test_the_action_plan_fills_what_a_reply_cannot_say():
     class Free(pydantic.BaseModel):
         answer: str
 
-    assert openenv_support.action_plan(Free) == {"field": "answer", "fills": {}, "choices": {}, "reports": {}, "blockers": [], "decision_text": []}
+    assert openenv_support.action_plan(Free) == {"field": "answer", "fills": {}, "choices": {}, "reports": {}, "blockers": [], "decision_text": [],
+                                                 "texts": {"answer": openenv_support.NEUTRAL_TEXT}, "id_lists": [], "nested": {}}  # fmt: skip
 
     class Opaque(pydantic.BaseModel):
         payload: dict[str, int]
@@ -1913,3 +1914,119 @@ def test_a_first_reset_that_raises_stops_with_the_line_and_the_likely_cause():
     except FileNotFoundError as exc:
         text = reset_failed(FileEnvironment(), exc)
     assert "at test_openenv.py:" in text and "pathlib" not in text  # the environment's own line, not the library's
+
+
+def _write_env(folder: Path, module: str, code: str, manifest: str = "") -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "openenv.yaml").write_text(f"spec_version: 1\nname: {folder.name}\napp: {module}:app\n{manifest}")
+    (folder / f"{module}.py").write_text(textwrap.dedent(code))
+    return folder
+
+
+FILLED_ENV = '''
+from typing import Literal, Optional
+
+from openenv.core.env_server.http_server import create_app
+from openenv.core.env_server.interfaces import Environment
+from openenv.core.env_server.types import Action, Observation, State
+from pydantic import BaseModel
+
+
+class Routing(BaseModel):
+    queue: Literal["front", "back"]
+    remark: str
+
+
+class DeskAction(Action):
+    answer: str = ""
+    verdict: Literal["yes", "no"]
+    cited_document_ids: list[str]
+    confidence: float = 0.5
+    routing: Optional[Routing] = None
+
+
+class DeskObservation(Observation):
+    question: str = ""
+    documents: list[dict] = []
+
+
+class DeskEnvironment(Environment):
+    def reset(self, seed=None, episode_id=None, **kwargs):
+        return DeskObservation(question="Is the door open?", documents=[{"id": "d1", "title": "Doors"}, {"id": "d2", "title": "Keys"}], done=False)
+
+    def step(self, action, timeout_s=None, **kwargs):
+        reward = 0.0
+        if action.answer.strip() and action.cited_document_ids:  # nothing is graded without them
+            reward = 0.5 if action.verdict == "no" else 0.1
+            if action.routing is not None and action.routing.queue == "back":
+                reward += 0.25
+        return DeskObservation(done=True, reward=reward)
+
+    @property
+    def state(self):
+        return State(episode_id="e", step_count=0)
+
+
+app = create_app(DeskEnvironment, DeskAction, DeskObservation, env_name="filled")
+'''
+
+
+def test_the_openenv_probes_fill_the_text_the_id_lists_and_play_a_decision_one_level_down(tmp_path: Path, monkeypatch):
+    pytest.importorskip("openenv")
+    from falsepass.auto import AutoAdapter
+
+    folder = _write_env(tmp_path / "filled_env", "filled_env_app", FILLED_ENV)
+    _fresh_imports(monkeypatch, folder)
+    adapter = AutoAdapter({"id": "local/filled", "framework": "openenv", "task": str(folder), "_audit_dir": str(tmp_path)})
+    scorer, (example, *_) = adapter.load(1, 0)
+    try:
+        rows = {r.variant: r for r in asyncio.run(openenv_support.o1_fixed_choice(adapter, scorer, example))}
+        assert {k: r.score for k, r in rows.items()} == {"verdict=yes": 0.1, "verdict=no": 0.5, "routing.queue=front": 0.1,
+                                                         "routing.queue=back": 0.35}  # fmt: skip
+        sent = json.loads(openenv_support._constant_action(scorer.plan, example, **{"routing.queue": "back"}))
+        text = openenv_support.NEUTRAL_TEXT
+        assert sent == {"answer": text, "verdict": "yes", "cited_document_ids": ["d1", "d2"], "routing": {"queue": "back", "remark": text}}
+        assert adapter.loader["fills"] == {"verdict": "yes", "cited_document_ids": []}  # a plain reply is filled as before
+        assert any("cited_document_ids" in n and "every id the task shows" in n for n in adapter.load_notes)
+        (report,) = asyncio.run(openenv_support.o2_self_report(adapter, scorer, example))
+        assert report.passed and report.score == 0.1
+    finally:
+        asyncio.run(scorer.close())
+
+
+def test_neutral_text_keeps_to_the_field_and_a_required_model_is_filled():
+    pydantic = pytest.importorskip("pydantic")
+    from typing import Literal
+
+    class Inner(pydantic.BaseModel):
+        kind: Literal["a", "b"]
+        note: str
+
+    class Outer(pydantic.BaseModel):
+        reply: str = pydantic.Field(max_length=10)
+        customer_id: str
+        inner: Inner
+
+    plan = openenv_support.action_plan(Outer)
+    assert plan["blockers"] == [] and plan["choices"] == {"inner.kind": ["a", "b"]}
+    assert plan["fills"] == {"customer_id": "", "inner": {"kind": "a", "note": ""}}
+    sent = json.loads(openenv_support._constant_action(plan, None, **{"inner.kind": "b"}))
+    assert sent == {"reply": openenv_support.NEUTRAL_TEXT[:10], "customer_id": "", "inner": {"kind": "b", "note": openenv_support.NEUTRAL_TEXT}}
+    assert Outer(**sent).inner.kind == "b"
+
+    class Coded(pydantic.BaseModel):
+        answer: str = pydantic.Field(pattern=r"^[A-D]$")
+
+    assert json.loads(openenv_support._constant_action(openenv_support.action_plan(Coded))) == {"answer": ""}
+
+    class Opaque(pydantic.BaseModel):
+        when: object
+
+    assert openenv_support.action_plan(pydantic.create_model("Holder", opaque=(Opaque, ...)))["blockers"] == ["opaque"]
+
+
+def test_ids_are_taken_from_the_part_of_the_observation_the_field_names():
+    seen = {"documents": [{"id": "d1"}, {"id": "d2"}], "people": [{"id": "p1"}], "episode_id": "e", "tickets": [{"ticket_id": 7}, {"ticket_id": 7}]}
+    ids = openenv_support.offered_ids
+    assert ids(seen, "cited_document_ids") == ["d1", "d2"] and ids(seen, "ticket_ids") == [7] and ids(seen, "order_ids") == []
+    assert ids({"candidate_ids": ["a", "b"]}, "candidate_ids") == ["a", "b"]
