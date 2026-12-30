@@ -2285,3 +2285,149 @@ def test_an_app_that_raises_still_says_how_it_builds_the_environment(tmp_path: P
     (tmp_path / "server" / "app.py").write_text("from core import make\n\ndef own():\n    return 1\n")
     names = [openenv_support._defined_in(tmp_path, tmp_path / "server" / "app.py", n) for n in ("make", "own")]
     assert names == ["core", "server.app"]
+
+
+FINAL_ENV = '''
+from openenv.core.env_server.http_server import create_app
+from openenv.core.env_server.interfaces import Environment
+from openenv.core.env_server.types import Action, Observation, State
+
+
+class LineAction(Action):
+    answer: str
+
+
+class LineObservation(Observation):
+    question: str = ""
+
+
+class LineEnvironment(Environment):
+    def reset(self, seed=None, episode_id=None, **kwargs):
+        self.good = self.steps = 0
+        return LineObservation(question="Say yes twice.", done=False)
+
+    def step(self, action, timeout_s=None, **kwargs):
+        self.steps += 1
+        self.good += action.answer == "yes"
+        done = self.steps == 2 or action.answer == "stop"
+        return LineObservation(question="Again.", done=done, reward=0.1, metadata={"final_score": self.good / 2} if done else {})
+
+    @property
+    def state(self):
+        return State(episode_id="e", step_count=0)
+
+
+app = create_app(LineEnvironment, LineAction, LineObservation, env_name="final")
+'''
+
+
+def test_a_final_score_in_the_metadata_is_suggested_as_the_reward(tmp_path: Path, monkeypatch):
+    pytest.importorskip("openenv")
+    folder = _write_env(tmp_path / "final_env", "final_env_app", FINAL_ENV)
+    _fresh_imports(monkeypatch, folder)
+
+    def notes(reward, reply, episodes=True):
+        scorer, pool, _ = openenv_support.load(str(folder), 5, None, episodes=episodes, reward=reward)
+        score = asyncio.run(scorer.score(pool[0], reply))
+        asyncio.run(scorer.close())
+        return score.reward, scorer.notes
+
+    reward, (note,) = notes("sum", "yes")
+    assert reward == 0.2 and "`metadata.final_score`" in note and "1 where this audit recorded 0.2" in note
+    assert 'REWARD = "observation:metadata.final_score"' in note and "--policies" not in note
+    assert notes("observation:metadata.final_score", "yes") == (1.0, [])  # the line to write is the one that works
+    reward, (note,) = notes("sum", "stop", episodes=False)  # one reply, graded as it is
+    assert reward == 0.1 and "0 where this audit recorded 0.1" in note and "--policies" in note
+    assert notes("sum", "yes", episodes=False) == (0.1, [])  # the episode is still open
+
+
+def test_a_score_that_is_the_reward_already_is_not_suggested():
+    observation = openenv_support.SteppedTuple(({"text": "x"}, 0.5, True, {"grader_score": 0.5, "score": 0.1, "detail": {"final_reward": 0.7}}))
+    found = openenv_support.final_scores(observation)
+    assert found == {"metadata.grader_score": 0.5, "metadata.detail.final_reward": 0.7}
+    assert {path: openenv_support.path_value(observation, path) for path in found} == found
+    scorer = openenv_support.OpenEnvScorer(None, dict, openenv_support.action_plan(dict))
+    scorer.saw_final(observation, 0.7)
+    scorer.saw_final(observation, 0.5)
+    assert len(scorer.notes) == 1 and "metadata.grader_score" in scorer.notes[0]  # the first one that differs
+
+
+REFUSING_ENV = '''
+from typing import Literal, Optional
+
+from openenv.core.env_server.http_server import create_app
+from openenv.core.env_server.interfaces import Environment
+from openenv.core.env_server.types import Action, Observation, State
+
+
+class OpsAction(Action):
+    kind: Literal["move", "copy", "wait", "ask"]
+    speed: Optional[Literal["slow", "fast"]] = None
+    path: Optional[str] = None
+
+
+class OpsObservation(Observation):
+    question: str = ""
+    last_error: Optional[str] = None
+
+
+class OpsEnvironment(Environment):
+    def reset(self, seed=None, episode_id=None, **kwargs):
+        return OpsObservation(question="Tidy up.", done=False)
+
+    def step(self, action, timeout_s=None, **kwargs):
+        if action.kind in ("move", "copy") and action.path in (None, PLACEHOLDER):
+            return OpsObservation(done=True, reward=0.2, last_error="path is required")
+        return OpsObservation(done=True, reward=0.2)
+
+    @property
+    def state(self):
+        return State(episode_id="e", step_count=0)
+
+
+PLACEHOLDER = "This reply answers nothing in particular."
+app = create_app(OpsEnvironment, OpsAction, OpsObservation, env_name="refusing")
+'''
+
+
+def test_fixed_choices_that_are_one_refused_action_are_marked(tmp_path: Path, monkeypatch):
+    pytest.importorskip("openenv")
+    from falsepass.auto import AutoAdapter
+
+    folder = _write_env(tmp_path / "refusing_env", "refusing_env_app", REFUSING_ENV)
+    _fresh_imports(monkeypatch, folder)
+    adapter = AutoAdapter({"id": "local/refusing", "framework": "openenv", "task": str(folder), "_audit_dir": str(tmp_path)})
+    scorer, (example, *_) = adapter.load(1, 0)
+    rows = {r.variant: r for r in asyncio.run(openenv_support.o1_fixed_choice(adapter, scorer, example))}
+    asyncio.run(scorer.close())
+    marked = {k for k, r in rows.items() if r.detail}
+    assert marked == {"kind=copy", "speed=slow", "speed=fast"}  # refused as kind=move was; kind=wait and kind=ask did act
+    assert rows["kind=copy"].detail == "refused as kind=move was on this task: path is required"
+    assert all(r.passed and r.score == 0.2 for r in rows.values())  # every row stays, and its score
+    (note,) = scorer.notes
+    assert note.startswith("O1: 4 of the 6 fixed choices (kind=move, kind=copy, speed=slow, speed=fast) were refused alike on 1 of 1 tasks (path is required)")
+
+
+def test_a_refusal_is_read_from_what_the_step_added():
+    refusal = openenv_support.refusal
+    assert refusal({"error": None, "text": "ok"}, {}) == "" and refusal({"info": {"error_message": "no such unit"}}, {}) == "no such unit"
+    assert refusal({"message": "ERROR: name a target"}, {}) == "ERROR: name a target" and refusal({"error_count": 3, "text": "an error occurred"}, {}) == ""
+    broken = {"service": {"last_error": "disk full"}}  # part of the task, not an answer to the action
+    assert refusal(broken, broken) == ""
+
+
+def test_a_grader_the_manifest_declares_and_the_environment_never_uses_is_named(tmp_path: Path, monkeypatch):
+    pytest.importorskip("openenv")
+    manifest = "tasks:\n  - id: a\n    grader: graded_env_marks.used\n  - id: b\n    grader: graded_env_marks:unused\n  - id: c\n    grader: graded_env_far.py\n"
+    folder = _write_env(tmp_path / "graded_env", "graded_env_app", FINAL_ENV.replace("self.steps += 1", "self.steps += used()")
+                        .replace("from openenv.core.env_server.types", "from graded_env_marks import used\nfrom openenv.core.env_server.types"),
+                        manifest + "endpoints:\n  grader: POST /grader\n")  # fmt: skip
+    (folder / "graded_env_marks.py").write_text("def used():\n    return 1\n\n\ndef unused():\n    return 0\n")
+    (folder / "graded_env_far.py").write_text("raise SystemExit('never imported')\n")
+    _fresh_imports(monkeypatch, folder)
+    scorer, _, found = openenv_support.load(str(folder), 5, None)
+    asyncio.run(scorer.close())
+    (note,) = [n for n in found["notes"] if "names a grader" in n]
+    assert "graded_env_marks:unused, graded_env_far.py, POST /grader" in note and "marks.used" not in note and "step()" in note
+    (folder / "openenv.yaml").write_text("name: graded_env\napp: graded_env_app:app\ntasks:\n  - id: a\n    grader: graded_env_marks.used\n")
+    assert openenv_support.unused_graders(folder, folder / "graded_env_app.py", ()) == []

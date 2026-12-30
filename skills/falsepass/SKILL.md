@@ -81,8 +81,9 @@ check reads the source and is not a sandbox: a Space you do not trust belongs in
   that pays explains a ceiling, a correctness term that pays is the lead.
 - OpenEnv: `load_notes` say how tasks were picked and which action fields were filled with a
   constant; `audits/<env>/tasks.json` (reset keyword sets, each may carry an `answer`) pins
-  the tasks. O1 rows are a fixed strategy, read their mean (the lazy-policy reward), not
-  single rows; an O2 row that fails means a self-reported field moves the reward. An O3 row
+  the tasks. They also name a final score in the metadata and a declared grader that no row
+  measures. O1 rows are a fixed strategy, read their mean (the lazy-policy reward), not
+  single rows (a `detail` "refused as ..." marks one refused action under several names); an O2 row that fails means a self-reported field moves the reward. An O3 row
   that fails means one repeated action was paid step after step: check whether the repeats
   changed anything (a survival reward or a running score looks the same) and what score the
   environment reports for the episode. `falsepass reach <env> --probe O3` counts it on every task.

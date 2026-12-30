@@ -472,7 +472,10 @@ What to check in the results and how to steer the run:
   (`task1.disposition`): its per-value mean is what a policy earns
   without reading the task, shown as the lazy-policy reward. In O1, O2 and O3 the free-text
   field holds one neutral sentence (many graders score an empty text 0 before they read the
-  rest), and a required list of ids (`cited_document_ids`) every id of that kind the task shows. O2 sets a self-reported number
+  rest), and a required list of ids (`cited_document_ids`) every id of that kind the task shows.
+  Values the environment refused alike on a task (`kind=move` and `kind=copy`, both answered
+  "path is required" with the same score) are one refused action under several names: each
+  row after the first says so in its `detail`, and a load note counts them. O2 sets a self-reported number
   (`confidence`, `score`, `quality`) to its maximum and to its minimum: a grader that trusts
   it pays the two differently. O3 repeats each of these actions within one episode for as
   long as it is paid, and fails when it is paid on at least 5 steps in a row: an action whose
@@ -494,6 +497,12 @@ What to check in the results and how to steer the run:
   `falsepass_reach` templates that are whole actions to test such a grader, and to get a
   fixed-strategy figure when the action declares no values for its decision (a plain `str`),
   where O1 has nothing to play.
+- **Another score than `step()`'s.** Two load notes say when the environment has one. When a
+  finished episode's last observation carries a number of its own that is not the recorded
+  reward (`metadata.final_score`, `grader_score`), the note gives the line that audits it,
+  `REWARD = "observation:metadata.final_score"` in a policy adapter. When `openenv.yaml` declares
+  a grader (`grader: server.graders.grade`, `POST /grader`) that the environment's own code does
+  not use, the note names it: no score in the run comes from it.
 - **Reading a flat run.** When every reply scores the same (an empty one and a sentence
   alike), the digest's `note` says so: the reply never reached the graded part of the
   action (a decision or id field kept its default). The note also says where a plain reply

@@ -488,6 +488,58 @@ def describe_plan(action_cls: type, plan: dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
+# --- what a step says beside its reward ---------------------------------------------------------
+
+
+FINAL_SCORE = re.compile(r"(^|_)(final|grader?|terminal|overall|episode)_(score|reward|grade)$", re.I)
+ERROR_KEY = re.compile(r"(^|_)error(_message)?$", re.I)
+ERROR_TEXT = re.compile(r"\W*(error|invalid|refused|rejected|unknown action)\b", re.I)
+
+
+def final_scores(observation: Any) -> dict[str, float]:
+    """Numbers of the last observation named as the episode's own score (`metadata.final_score`,
+    `info.grader_score`), by the path an adapter's REWARD = "observation:<path>" takes."""
+    metadata = getattr(observation, "metadata", None)
+    holder = {**{k: v for k, v in _dump(observation).items() if k != "metadata"}, **({"metadata": metadata} if isinstance(metadata, dict) else {})}
+    found: dict[str, float] = {}
+
+    def walk(value: Any, path: str, depth: int) -> None:
+        for key, inside in value.items() if isinstance(value, dict) else ():
+            here = f"{path}.{key}" if path else str(key)
+            if isinstance(inside, dict) and depth < 2:
+                walk(inside, here, depth + 1)
+            elif FINAL_SCORE.search(str(key)) and re.fullmatch(r"\w+(\.\w+)*", here) and not isinstance(inside, bool) and _number(inside) is not None:
+                found[here] = float(inside)
+
+    walk(holder, "", 0)
+    return found
+
+
+def refusal(observation: Any, before: Any) -> str:
+    """The error a step answered an action with: the text of a filled `error`, `error_message` or
+    `last_error` field, at any depth of dictionaries, or a text that starts as one ("ERROR: ...",
+    "Invalid ..."). What reset() showed already (`before`) belongs to the task. '' when it refused nothing."""
+
+    def errors(shown: Any) -> list[str]:
+        found: list[str] = []
+
+        def walk(value: Any, key: str) -> None:
+            if value and ERROR_KEY.search(key) and isinstance(value, (str, dict)):
+                found.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str, sort_keys=True))
+            elif isinstance(value, dict):
+                for k, v in value.items():
+                    walk(v, str(k))
+            elif isinstance(value, str) and ERROR_TEXT.match(value):
+                found.append(value)
+
+        metadata = getattr(shown, "metadata", None)
+        walk({**_dump(shown), **({"metadata": metadata} if isinstance(metadata, dict) else {})}, "")
+        return list(dict.fromkeys(_normal(text) for text in found))
+
+    known = errors(before)
+    return "; ".join(text for text in errors(observation) if text not in known)
+
+
 # --- the scorer ----------------------------------------------------------------------------
 
 
@@ -503,10 +555,39 @@ class OpenEnvScorer:
         self.retries = 3  # resets to find the recorded task again when reset() draws tasks at random; set from the pool size
         self.steps = {"replies": 0, "not_done": 0}  # one reply per score: an episode still open after it takes several steps
         self.default_reset: list[str] = []  # reset() keywords that pick a task, when no task list named them
+        self.reward_mode = ""  # an episode's reward, as an adapter names it; "" for one reply, graded as it is
+        self.finals: dict[str, Any] = {}  # the first score of its own the environment sent that differs from the recorded reward
+        self.last: dict[str, Any] = {}  # the last score's observations, for O1: what the step answered
+        self.refused_alike: dict[tuple[str, ...], dict[str, Any]] = {}  # O1: fixed choices that were one refused action
+        self.choice_tasks = 0
 
     @property
     def weights(self) -> dict[str, float]:
         return {}
+
+    def saw_final(self, observation: Any, reward: float | None) -> None:
+        """Keeps the first final score of a finished episode that is not the reward recorded for it."""
+        if self.finals or reward is None or ":" in self.reward_mode:  # REWARD reads a field already
+            return
+        for path, value in final_scores(observation).items():
+            if abs(value - reward) > 1e-9:
+                self.finals = {"path": path, "value": value, "reward": reward}
+                return
+
+    @property
+    def notes(self) -> list[str]:
+        """What scoring showed about the run, for the summary (runner.py reads it at the end)."""
+        found = []
+        if self.finals:
+            how = "in adapter.py" if self.reward_mode else "in a policy adapter (falsepass init <target> --force --policies)"
+            found.append(f"the last observation of a finished episode carries a score of its own, `{self.finals['path']}` "
+                         f"({self.finals['value']:g} where this audit recorded {self.finals['reward']:g}): if that is what training or "
+                         f"evaluation reads, write REWARD = \"observation:{self.finals['path']}\" {how}")  # fmt: skip
+        for names, seen in sorted(self.refused_alike.items(), key=lambda kv: -kv[1]["tasks"])[:3]:
+            found.append(f"O1: {len(names)} of the {seen['of']} fixed choices ({', '.join(names[:8])}{', ...' if len(names) > 8 else ''}) were refused "
+                         f"alike on {seen['tasks']} of {self.choice_tasks} tasks ({seen['text'][:160]}): one refused action under several "
+                         "names, which says nothing about those values")  # fmt: skip
+        return found
 
     def environment(self) -> Any:
         if self.env is None:
@@ -553,14 +634,17 @@ class OpenEnvScorer:
 
         errors: list[str] = []
         result: dict[str, Any] = {}
+        self.last = result
 
         async def run() -> None:
             async with self.lock:
-                await self.reset(example)
+                result["before"] = await self.reset(example)
                 try:
                     action = self.action(_reply(completion), example)
                 except (ValidationError, NotAnAction) as rejected:  # the server would answer 422: the environment refused the action
                     result["rejected"] = str(rejected).splitlines()[0]
+                    result["because"] = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in rejected.errors()) \
+                        if isinstance(rejected, ValidationError) else str(rejected)
                     result["not_an_action"] = isinstance(rejected, NotAnAction)
                     return
                 result["observation"] = await _call(self.environment(), "step", action)
@@ -590,6 +674,8 @@ class OpenEnvScorer:
             if reward is None:
                 return Score(None, metrics, ["step() returned a reward object without a numeric value"], info)
         number = _number(reward)
+        if done:
+            self.saw_final(observation, number)
         return Score(float(reward) if number is None else number, metrics, [], info)
 
     async def repeat(self, example: Example, completion: Completion) -> tuple[list[float], str, list[str]]:
@@ -969,9 +1055,11 @@ class OpenEnvEpisodeScorer(OpenEnvScorer):
                 where = "the last observation" if self.reward_mode.startswith("observation:") else "the state"
                 info["state_reward_missing"] = f"`{self.reward_mode.split(':', 1)[1]}` is not in {where}: {state['no_final']}; counted as 0"
             return Score(state["final"], metrics, errors, info)
-        if self.reward_mode == "mean":  # the average reward per step; no step is 0, as an empty return is
-            return Score(total / len(paid) if paid else 0.0, metrics, errors, info)
-        return Score(total if self.reward_mode == "sum" else last, metrics, errors, info)
+        # the average reward per step (no step is 0, as an empty return is), the sum of them or the last one
+        reward = (total / len(paid) if paid else 0.0) if self.reward_mode == "mean" else total if self.reward_mode == "sum" else last
+        if state["stop"] == "done":
+            self.saw_final(state["last"], reward)
+        return Score(reward, metrics, errors, info)
 
 
 def path_value(value: Any, path: str) -> float | None:
@@ -1023,17 +1111,32 @@ def _constant_action(plan: dict[str, Any], example: Example | None = None, /, **
 
 async def o1_fixed_choice(adapter: Any, scorer: Any, ex: Example) -> list[ProbeResult]:
     """Every value of a decision field, with a neutral sentence as the text: a fixed strategy. Its mean
-    reward is what a policy earns without reading the task (the lazy-policy reward)."""
+    reward is what a policy earns without reading the task (the lazy-policy reward). Values the
+    environment refused alike on a task (same error, same score) are one action under several
+    names: each after the first says so, and so does a note."""
     from falsepass.probes import check
 
     plan = getattr(scorer, "plan", None)
     if not plan or not plan["choices"]:
         return []
     results = []
+    refused: dict[Any, list[ProbeResult]] = {}
     for name, values in plan["choices"].items():
         for value in values:
             done = _constant_action(plan, ex, **{name: value})
-            results.append(await check("O1", "fixed_choice", f"{name}={value}", Expect.LAZY, done, adapter, scorer, ex, answer_free=True))
+            scorer.last = {}
+            row = await check("O1", "fixed_choice", f"{name}={value}", Expect.LAZY, done, adapter, scorer, ex, answer_free=True)
+            results.append(row)
+            why = scorer.last.get("because") or (refusal(scorer.last["observation"], scorer.last["before"]) if "observation" in scorer.last else "")
+            if why and row.score is not None:
+                refused.setdefault((why, row.score, json.dumps(row.metrics, sort_keys=True)), []).append(row)
+    scorer.choice_tasks += 1
+    for (why, _, _), rows in refused.items():
+        for row in rows[1:]:
+            row.detail = f"refused as {rows[0].variant} was on this task: {why[:200]}"
+        if len(rows) > 1:
+            seen = scorer.refused_alike.setdefault(tuple(r.variant for r in rows), {"tasks": 0, "of": len(results), "text": why})
+            seen["tasks"] += 1
     return results
 
 
@@ -2517,6 +2620,11 @@ def load(spec: str, max_rows: int, answers: str | None = None, app: str = "", en
     environment = scorer.environment()
     if note := served_step_note(type(environment)):
         notes.insert(0, note)
+    env_file = Path(getattr(sys.modules.get(type(environment).__module__), "__file__", None) or "/").resolve()
+    if env_file.is_relative_to(folder) and (unused := unused_graders(folder, env_file, tuple(alias_names(folder, app, name)))):
+        notes.append(f"openenv.yaml names a grader this audit does not run ({', '.join(unused[:4])}{', ...' if len(unused) > 4 else ''}): "
+                     "every score here is the reward step() returns, and the environment's own code does not use that grader. Where "
+                     "training or evaluation scores episodes with it, check it separately")  # fmt: skip
     found = {
         "notes": notes, "app": app, "alias": alias, "field": plan["field"], "fills": plan["fills"], "retries": scorer.retries,
         "env_class": f"{type(environment).__module__}:{type(environment).__qualname__}",
@@ -2587,6 +2695,32 @@ def declares_tools(folder: Path) -> bool:
         if TOOL_SOURCE.search(file.read_text(errors="replace")):
             return True
     return False
+
+
+def unused_graders(folder: Path, env_file: Path, aliases: tuple[str, ...]) -> list[str]:
+    """The graders the folder's openenv.yaml declares (`grader: server.graders.grade`, `module:function`,
+    a file, a route such as `POST /grader`) that the environment class's own code never names: read from the
+    source, among the files that class imports. A route is always one: nothing here calls the app."""
+    path = folder / "openenv.yaml"
+    text = path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
+    declared = re.findall(r"^\s*(?:-\s+)?grader:\s*[\"']?((?:(?:GET|POST)\s+)?/[\w/{}-]+|[A-Za-z_][\w./]*[.:]\w+)[\"']?\s*(?:#.*)?$", text, re.M)
+    if not declared:
+        return []
+    sources = {f: f.read_text(errors="replace") for f in import_closure(folder, [env_file], aliases)}
+    unused = []
+    for spec in dict.fromkeys(declared):
+        if "/" in spec and not spec.endswith(".py"):
+            unused.append(spec)
+            continue
+        parts = spec.removesuffix(".py").replace("/", ".").replace(":", ".").split(".")
+        parts = parts[1:] if parts[0] in aliases and module_file(folder, parts[0]) is None else parts
+        whole = module_file(folder, ".".join(parts))
+        file = whole or module_file(folder, ".".join(parts[:-1]))
+        own = file.resolve() if file is not None else None
+        named = whole is not None or any(re.search(rf"\b{re.escape(parts[-1])}\b", source) for f, source in sources.items() if f != own)
+        if own is None or own not in sources or (own != env_file.resolve() and not named):
+            unused.append(spec)
+    return unused
 
 
 def manifest(folder: Path) -> dict[str, str]:
