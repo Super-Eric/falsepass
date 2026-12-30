@@ -682,7 +682,8 @@ The output is a list of leads. Before an agent reports anything:
    scores that one row, and the reference as a control, on every task (`--tasks N` for a
    sample) and writes the counts and failing task keys to `audits/<env>/reach/` (a second
    run of the same rows replaces the file: copy it first to compare two runs). It covers
-   the per-example probes (P1–P9, P13–P20, A1, X1), T9, the tool-mode rows T5, T6 and T10
+   the per-example probes (P1–P9, P13–P20, A1, X1), T9, T11 (legacy environments: the
+   reference out of the environment's own rollout), the tool-mode rows T5, T6 and T10
    (whose control is its own `reference` row), and OpenEnv's O1–O3 (A1's `json_most_common` and `json_union` are
    built from the tasks reach counts, so they can differ from the audit's replies: `first_completion`
    shows them). A count is for the completion the

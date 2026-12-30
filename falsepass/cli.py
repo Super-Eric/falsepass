@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tomllib
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -875,7 +876,16 @@ def scaffold(args) -> int:
               "a registry name with --framework inspect) nor a folder with a pyproject.toml", file=sys.stderr)
         return 1
     else:
-        info = hub.describe(args.env_id, args.version)
+        try:
+            info = hub.describe(args.env_id, args.version)
+        except urllib.error.HTTPError as err:
+            if err.code != 404:
+                raise
+            others = hub.same_name(args.env_id.split("/")[1])
+            print(f"falsepass: the Prime Hub has no installable environment {args.env_id} (its package index answers 404: a wrong owner or "
+                  "name, or one that was deleted)" + (f". With that name: {', '.join(others)}" if others else
+                  f". Look for it with `falsepass discover --search {args.env_id.split('/')[1]}`"), file=sys.stderr)  # fmt: skip
+            return 1
     if args.verifiers:
         info["verifiers"] = args.verifiers
     if args.extra:
@@ -1210,6 +1220,7 @@ def main(argv: list[str] | None = None) -> int:
     disc.add_argument("--hub", choices=["prime", "hf"], default="prime",
                       help="prime: the Prime Intellect Hub (needs the prime CLI); hf: OpenEnv Spaces on the Hugging Face Hub")
     disc.add_argument("--days", type=int, default=90, help="updated within this many days")
+    disc.add_argument("--search", default="", help="prime: only environments whose name or description contains this, whatever their date")
     disc.add_argument("--min-releases", type=int, default=2, help="published versions required to count as maintained")
     disc.add_argument("--min-stars", type=int, default=0)
     disc.add_argument("--limit", type=int, default=40, help="most-starred recent environments to inspect")
@@ -1392,7 +1403,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "discover":
         from falsepass import hub
 
-        found = hub.discover(args.days, args.min_releases, args.limit, args.min_stars)
+        found = hub.discover(args.days, args.min_releases, args.limit, args.min_stars, args.search)
         if args.output:
             args.output.write_text(json.dumps(found, indent=1))
         print(f"{'stars':>5} {'updated':10} {'rel':>3} {'gen':3} {'turns':11} {'auto':4} needs / environment")
@@ -1460,7 +1471,9 @@ def main(argv: list[str] | None = None) -> int:
                   "or name yours with --script", file=sys.stderr)
             return 2
         if not source.is_dir():
-            print(f"falsepass: --source {source} is not a folder", file=sys.stderr)
+            print(f"falsepass: --source {source} is not a folder"
+                  + ("; it takes the folder that holds the patched copy, with the file under its original name" if source.is_file() else ""),
+                  file=sys.stderr)
             return 2
         if args.print_command:
             print(shlex.join(verify.command_for(audit_dir, script, source)))

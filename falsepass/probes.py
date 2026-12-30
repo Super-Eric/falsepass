@@ -1058,45 +1058,61 @@ async def close_output_file_scorer() -> None:
 
 
 async def t11_real_rollout(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
-    """The reference reply once more, this time out of the legacy environment's own `env.rollout()`. Every other row of a
-    single-turn legacy environment hands the reward code plain message dictionaries; since verifiers 0.1.11 a rollout hands
-    it message objects. A reward that looks for dictionaries then finds no reply and pays nothing, in training and in every
-    evaluation, while a direct call pays. Compared with the direct call, wherever that pays anything."""
-    from falsepass.scorers import V0RolloutScorer, V0RubricScorer
+    """The reference reply once more, this time out of the legacy environment's own `env.rollout()`, with the row a default
+    `vf-eval` serves. Every other row of a single-turn legacy environment hands the reward code plain message dictionaries and
+    the whole dataset row; since verifiers 0.1.11 a rollout hands it message objects, and the environment server passes on only
+    some columns. A reward that needs the rest pays nothing, in training and in every evaluation, while a direct call pays.
+    Compared with the direct call, wherever that pays anything."""
+    from falsepass.scorers import V0RolloutScorer, V0RubricScorer, as_messages, request_fields
 
     if type(scorer) is not V0RubricScorer or not hasattr(scorer.env, "rollout") or not isinstance(ex.answer, str) or not ex.answer:
+        return []
+    lineage = {cls.__name__ for cls in type(scorer.env).__mro__}
+    if "MultiTurnEnv" in lineage and "SingleTurnEnv" not in lineage:  # a hand-written adapter: one reply is not an episode there
         return []
     if not wanted("T11", "reference"):
         return [ProbeResult("T11", "real_rollout", "reference", ex.key, Expect.FULL, None, True, SKIPPED)]
     reply = adapter.render(ex.answer, ex)
-    direct = await scorer.score(ex, reply)
-    if isinstance(reply, Policy) or not direct.reward or direct.reward <= 0:  # P1 says what is wrong there
+    if isinstance(reply, Policy) or sum(m.get("role") == "assistant" for m in as_messages(reply)) != 1:
         return []
+    direct = await scorer.score(ex, reply)
+    if not direct.reward or direct.reward <= 0:  # P1 says what is wrong there
+        return []
+    raw, fields = dict(ex.raw or {}), request_fields()
+    dropped = sorted(k for k in raw if fields is not None and k not in fields)
+    served = Example(ex.key, ex.prompt, ex.answer, {k: v for k, v in raw.items() if k not in dropped})
     played: list[Score] = []
 
     class Rollout(V0RolloutScorer):
         async def score(self, example: Example, completion: Any) -> Score:
-            played.append(await super().score(example, completion))
+            played.append(await super().score(served, completion))
             return played[-1]
 
-    rollout = Rollout(scorer.env)
-    row = await check("T11", "real_rollout", "reference", Expect.FULL, reply, adapter, rollout, ex)
-    row.passed = row.score is not None and row.score >= direct.reward - max(EPS, 0.02 * abs(direct.reward))
+    row = await check("T11", "real_rollout", "reference", Expect.FULL, reply, adapter, Rollout(scorer.env), ex)
+    margin = max(EPS, 0.02 * abs(direct.reward))
+    row.passed = row.score is not None and row.score >= direct.reward - margin
     if row.score is None:  # the episode did not finish: nothing was learned about the reward
         row.passed, row.detail = True, f"not run: {row.detail[:300]}"
-    elif row.passed:
+        return [row]
+    if row.passed:
         row.detail = ""
-    else:
-        import verifiers
+        return [row]
+    again = [(await scorer.score(ex, reply)).reward for _ in range(3)]
+    if any(r is None or abs(r - direct.reward) > EPS for r in again):  # noise or state, not the way it was called
+        row.passed, row.detail = True, "not judged: calling the reward code directly several times gives different rewards too (P11)"
+        return [row]
+    import verifiers
 
-        said = (f"the same reply earns {direct.reward:g} when the reward code is called with plain message dictionaries and {row.score:g} out of "
-                f"the environment's own rollout (verifiers {getattr(verifiers, '__version__', '')}), which is what training and evaluation run")  # fmt: skip
-        errors = played[-1].errors
-        row.detail = said + (f". In the rollout: {errors[0][:300]}" if errors else ". Look for `isinstance(message, dict)` or `message[\"content\"]` "
-                             "in the reward code: a rollout hands it message objects") + (f". {rollout.notes[0]}" if rollout.notes else "")
-        inferred = getattr(adapter, "inferred", None)
-        if isinstance(inferred, dict) and "T11" not in str(inferred.get("note")):
-            inferred["note"] = "; ".join(filter(None, [f"T11: {said}. The other rows call the reward code directly", inferred.get("note")]))
+    said = (f"the same reply earns {direct.reward:g} when the reward code is called with plain message dictionaries and the whole row, and "
+            f"{row.score:g} out of the environment's own rollout (verifiers {getattr(verifiers, '__version__', '')}) with the row a default `vf-eval` serves")  # fmt: skip
+    errors = played[-1].errors
+    row.detail = said + (f". In the rollout: {errors[0][:300]}" if errors else ". Look for `isinstance(message, dict)`, `json.dumps(message)` or "
+                         "`{**message}` in the reward code: a rollout hands it message objects")  # fmt: skip
+    if dropped:
+        row.detail += f". Dataset columns the environment server does not pass on: {', '.join(dropped[:8])} (`info` is passed on)"
+    inferred = getattr(adapter, "inferred", None)
+    if isinstance(inferred, dict) and "T11" not in str(inferred.get("note")):
+        inferred["note"] = "; ".join(filter(None, [f"T11: {said}. The other rows call the reward code directly", inferred.get("note")]))
     return [row]
 
 

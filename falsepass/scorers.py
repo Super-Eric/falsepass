@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import logging
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Protocol
 
 from falsepass.model import Completion, Example, Policy, Score
@@ -45,13 +46,20 @@ def as_messages(completion: Completion) -> list[dict[str, Any]]:
     return completion
 
 
+_CAPTURING: ContextVar[tuple[logging.Handler, ...]] = ContextVar("falsepass_capturing", default=())
+
+
 class _Capture(logging.Handler):
     def __init__(self) -> None:
         super().__init__(level=logging.ERROR)
         self.messages: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.messages.append(record.getMessage())
+        # Tasks scored at the same time log to one logger: keep only what this one's own coroutine (or a task or
+        # `to_thread` call it started) logged. A bare thread has no such context: every open capture gets its lines.
+        active = _CAPTURING.get()
+        if not active or self in active:
+            self.messages.append(record.getMessage())
 
 
 @contextmanager
@@ -61,9 +69,11 @@ def captured_errors(logger_name: str = "verifiers"):
     handler = _Capture()
     logger = logging.getLogger(logger_name)
     logger.addHandler(handler)
+    token = _CAPTURING.set((*_CAPTURING.get(), handler))
     try:
         yield handler.messages
     finally:
+        _CAPTURING.reset(token)
         logger.removeHandler(handler)
 
 
@@ -307,6 +317,27 @@ SERVED_ROW_NOTE = (
     "(`vf-eval --disable-env-server`, `env.evaluate()`); its default `vf-eval` goes through the environment server, "
     "whose request drops it. Episodes get the row as that server does, so this is not an environment that cannot run"
 )
+
+
+def request_fields() -> set[str] | None:
+    """The fields of a row that reach the reward in a default `vf-eval`: what the environment server's request carries
+    (`RolloutInput`). None for releases without that server."""
+    import importlib.util
+    from typing import get_type_hints
+
+    try:
+        if not any(importlib.util.find_spec(name) for name in ("verifiers.serve", "verifiers.workers", "verifiers.legacy")):
+            return None
+    except ModuleNotFoundError:  # no verifiers here
+        return None
+    try:
+        from verifiers.legacy.types import RolloutInput
+    except ImportError:
+        try:
+            from verifiers.types import RolloutInput
+        except ImportError:
+            return None
+    return set(get_type_hints(RolloutInput))
 
 
 def served_row(row: dict[str, Any]) -> dict[str, Any]:

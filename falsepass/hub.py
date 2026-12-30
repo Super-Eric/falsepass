@@ -600,9 +600,23 @@ def discover_spaces(days: int = 90, limit: int = 40, tag: str = "openenv") -> li
     ]  # fmt: skip
 
 
-def discover(days: int = 90, min_releases: int = 2, limit: int = 40, min_stars: int = 0) -> list[dict]:
+def same_name(name: str) -> list[str]:
+    """Hub environments whose name contains `name`, for a slug that does not exist; [] without the `prime` CLI."""
+    import json
+    import subprocess
+
+    try:
+        out = subprocess.run(["prime", "env", "list", "--search", name, "-n", "5", "--output", "json"], capture_output=True, text=True, timeout=20)
+        rows = json.loads(out.stdout).get("environments", [])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    return [r["environment"] for r in rows if name.lower().replace("_", "-") in r["environment"].lower().replace("_", "-")]
+
+
+def discover(days: int = 90, min_releases: int = 2, limit: int = 40, min_stars: int = 0, search: str = "") -> list[dict]:
     """Public Hub environments with a maintenance record: updated within `days` and at
-    least `min_releases` published versions. Uses the `prime` CLI for the listing."""
+    least `min_releases` published versions. Uses the `prime` CLI for the listing. `search`: name or
+    description contains it, whatever the date."""
     import json
     import subprocess
     from datetime import datetime, timedelta, timezone
@@ -611,11 +625,12 @@ def discover(days: int = 90, min_releases: int = 2, limit: int = 40, min_stars: 
     recent: list[dict] = []
     for page in range(1, 30):
         out = subprocess.run(
-            ["prime", "env", "list", "--sort", "updated_at", "--order", "desc", "-n", "100", "-p", str(page), "--output", "json"],
+            ["prime", "env", "list", "--sort", "updated_at", "--order", "desc", "-n", "100", "-p", str(page), "--output", "json",
+             *(["--search", search] if search else [])],
             capture_output=True, text=True, check=True,
         ).stdout  # fmt: skip
         rows = json.loads(out).get("environments", [])
-        fresh = [r for r in rows if r["updated_at"][:10] >= cutoff]
+        fresh = [r for r in rows if search or r["updated_at"][:10] >= cutoff]
         recent += fresh
         if len(fresh) < len(rows) or not rows:
             break

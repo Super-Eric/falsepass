@@ -1626,6 +1626,7 @@ def test_repro_says_why_no_row_can_be_replayed():
                 "passed": passed, "completion_id": cid}  # fmt: skip
 
     stored = {"t": {"script": [1]}, "cut": {"script": [1], "shortened": True}}
+    assert [c["probe"] for c in repro.select([row("T11", "t")], stored, None, 2)] == ["T11"]
     assert "reach <env> --probe T9" in repro.why_none([row("T9", "t")], stored, ["T9"])
     assert "too long to store whole" in repro.why_none([row("X1", "cut")], stored, ["X1/v"])
     assert "not stored" in repro.why_none([row("P10", "")], stored, None)
@@ -2024,23 +2025,30 @@ def test_the_reference_is_also_played_through_a_legacy_environments_own_rollout(
     """A reward that reads only `dict` messages pays a direct call and nothing in a rollout, where the messages are objects."""
     from falsepass import scorers
 
-    def play(in_rollout, direct=1.0):
+    def play(in_rollout, direct=1.0, reply=None, raw=None, bases=()):
+        directs = iter(direct) if isinstance(direct, list) else None
         class Rubric(scorers.V0RubricScorer):
             pass
 
         async def score(self, example, completion):
-            return Score(direct)
+            return Score(next(directs) if directs else direct)
 
         async def rollout(self, example, completion):
+            served.append(example.raw)
             return in_rollout
 
         monkeypatch.setattr(scorers.V0RubricScorer, "score", score)
         monkeypatch.setattr(scorers.V0RolloutScorer, "score", rollout)
         adapter = Toy()
         adapter.inferred = {"note": "before"}
-        scorer = scorers.V0RubricScorer(type("Env", (), {"rollout": None})())
-        assert asyncio.run(probes.t11_real_rollout(adapter, Rubric(scorer.env), EX)) == []  # another scorer: it says how it plays
-        return asyncio.run(probes.t11_real_rollout(adapter, scorer, EX)), adapter.inferred["note"]
+        if reply is not None:
+            adapter.render = lambda answer, example: reply
+        scorer = scorers.V0RubricScorer(type("Env", bases, {"rollout": None})())
+        ex = Example(EX.key, EX.prompt, EX.answer, raw)
+        assert asyncio.run(probes.t11_real_rollout(adapter, Rubric(scorer.env), ex)) == []  # another scorer: it says how it plays
+        return asyncio.run(probes.t11_real_rollout(adapter, scorer, ex)), adapter.inferred["note"]
+
+    served = []
 
     monkeypatch.setitem(sys.modules, "verifiers", type(sys)("verifiers"))
     [row], note = play(Score(0.0))
@@ -2050,3 +2058,80 @@ def test_the_reference_is_also_played_through_a_legacy_environments_own_rollout(
     [row], note = play(Score(None, {}, ["rollout error: no network"]))
     assert row.passed and row.detail.startswith("not run") and note == "before"
     assert play(Score(0.0), direct=0.0) == ([], "before")  # the reference is not paid by a direct call either: P1 says so
+    [row], note = play(Score(0.8), direct=[1.0, 1.0, 0.9, 1.0])  # a reward that differs from call to call
+    assert row.passed and row.detail.startswith("not judged") and note == "before"
+    two = [{"role": "assistant", "content": "a"}, {"role": "user", "content": "go on"}, {"role": "assistant", "content": "42"}]
+    assert play(Score(0.0), reply=two) == ([], "before")  # one model turn is not that reply
+    assert play(Score(0.0), bases=(type("MultiTurnEnv", (), {}),)) == ([], "before")
+    monkeypatch.setattr(scorers, "request_fields", lambda: {"prompt", "answer", "info"})
+    [row], _ = play(Score(0.6, {}, ["missing 1 required positional argument: 'gold'"]), raw={"answer": "42", "gold": "42"})
+    assert served[-1] == {"answer": "42"} and "missing 1 required" in row.detail and "does not pass on: gold" in row.detail
+
+
+def test_the_packages_own_reply_is_taken_only_where_it_is_paid_more():
+    from falsepass.auto import AutoAdapter
+
+    def audit(own, paid, name="gold_reply", tag=""):
+        adapter = AutoAdapter({"id": "toy/own", "package": "toy"})
+        adapter.pool, adapter.hint = [Example(str(i), f"task {i}", f"{i}0", object()) for i in range(5)], ("Answer.", None)
+        adapter.load_notes = ["the reference is the field `target`"]
+        adapter.field_notes, adapter.own_replies = list(adapter.load_notes), ([own(i) for i in range(5)], name, tag)
+        adapter._classify_pool()
+        asyncio.run(adapter.prepare(FakeScorer(paid), adapter.pool[:5]))
+        return adapter
+
+    # `expected_response` describes the reply: the field, which is paid, stays the reference
+    kept = audit(lambda i: "a single integer on the last line", lambda text, answer: float(text.strip().endswith("0")), "expected_response")
+    assert [ex.answer for ex in kept.pool] == ["00", "10", "20", "30", "40"] and "field `target`" in kept.inferred["note"]
+    # one of several expected fields earns nothing; the package's own reply does
+    own = audit(lambda i: f'{{"n": {i}}}', lambda text, answer: float('{"n":' in text and "<answer>" in text), tag="answer")
+    assert own.pool[1].answer == '{"n": 1}' and "gold_reply()` returns" in own.inferred["note"] and "field `target`" not in own.inferred["note"]
+
+
+def test_errors_logged_by_tasks_scored_at_the_same_time_stay_apart():
+    import logging
+    import threading
+
+    from falsepass.scorers import captured_errors
+
+    async def one(name, inner):
+        with captured_errors("toy-rubric") as errors:
+            await asyncio.sleep(0)
+            logging.getLogger("toy-rubric").error("%s failed", name)
+            await asyncio.create_task(inner(name))
+            await asyncio.sleep(0.01)
+        return errors
+
+    async def in_a_task(name):
+        await asyncio.to_thread(logging.getLogger("toy-rubric").error, "%s failed in a thread", name)
+
+    async def both():
+        return await asyncio.gather(one("a", in_a_task), one("b", in_a_task))
+
+    assert asyncio.run(both()) == [["a failed", "a failed in a thread"], ["b failed", "b failed in a thread"]]
+    with captured_errors("toy-rubric") as errors:  # a bare thread knows no capture: its line is kept, not lost
+        thread = threading.Thread(target=logging.getLogger("toy-rubric").error, args=("from a thread",))
+        thread.start()
+        thread.join()
+    assert errors == ["from a thread"]
+
+
+def test_what_a_real_run_does_differently_is_said_first(tmp_path):
+    import json
+
+    from falsepass import draft
+
+    def row(probe, passed, detail="", expected="zero"):
+        return {"probe": probe, "name": "n", "variant": "v", "example": "t", "expected": expected, "score": 1.0, "passed": passed, "detail": detail,
+                "completion": "x", "completion_id": "", "errors": [], "metrics": {}, "answer_free": False}  # fmt: skip
+
+    adapter = {"format": "bare", "answers": "open", "validity": "ok", "note": "", "cannot_start": "TypeError: stop"}
+    meta = {"environment": "t/e", "date": "d", "falsepass": "0", "versions": {}, "examples": 1, "seed": 0, "max_reward": 1.0, "adapter": adapter}
+    payload = {"meta": meta, "results": [row("P5", False), row("T11", False, "1 and 0.6", "full"), row("T11", True, "not run: x", "full")]}
+    told = report.digest(payload)
+    assert list(told)[:2] == ["status", "real_runs"] and "TypeError: stop" in told["real_runs"] and "1 of 1 tasks (1 and 0.6)" in told["real_runs"]
+    assert [f["probe"] for f in told["failing"]] == ["T11", "P5"]
+    (tmp_path / "probe-results.json").write_text(json.dumps(payload))
+    text = draft.draft(tmp_path).read_text()
+    assert text.index("C1 — no episode") < text.index("C2 — the correct reply is paid when") < text.index("### C3")
+    assert "real_runs" not in report.digest({"meta": {**meta, "adapter": "hand-written"}, "results": [row("P5", False)]})

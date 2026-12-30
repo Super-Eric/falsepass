@@ -311,7 +311,7 @@ def v1_own_replies(tasks: list[Any]) -> tuple[list[str], str, str]:
     import inspect
 
     cls = type(tasks[0])
-    for name in dir(cls):
+    for name in sorted(dir(cls), key=lambda n: (not n.startswith("gold"), n)):
         method = getattr(cls, name, None)
         if (not OWN_REPLY.fullmatch(name) or not inspect.isfunction(method) or inspect.iscoroutinefunction(method)
                 or method.__module__.startswith("verifiers") or len(inspect.signature(method).parameters) != 1):  # fmt: skip
@@ -464,6 +464,9 @@ class AutoAdapter(Adapter):
         self.format_name, self.format = "bare", (lambda a: a)
         self.inferred: dict[str, Any] = {}
         self.load_notes: list[str] = []  # how the environment was found, when not the usual way
+        self.own_replies: tuple[list[str], str, str] = ([], "", "")  # v1: what the package's own reply method returns, per task of the pool
+        self.cannot_start = ""  # v1: why verifiers cannot start an episode of this taskset, when it cannot
+        self.field_notes: list[str] = []  # the load notes about the field the reference was taken from
 
     # --- loading -------------------------------------------------------------------
     def load(self, n: int, seed: int) -> tuple[Scorer, list[Example]]:
@@ -675,16 +678,15 @@ class AutoAdapter(Adapter):
             return self._load_v1_episodes(tasks, episodic)
         extra = tuple(v1_reward_fields(tasks[0])) if tasks else ()
         references, empty = v1_references(tasks, extra)
-        own, own_name, own_tag = v1_own_replies(tasks) if tasks and references[0][1] != "answer" else ([], "", "")
-        if own:
-            references, empty = [(text, "", False) for text in own], 0
-            self.load_notes.append(f"the reference is what the package's own `{type(tasks[0]).__name__}.{own_name}()` returns"
-                                   + (f", without the <{own_tag}> tag around it" if own_tag else ""))  # fmt: skip
+        if tasks and references[0][1] != "answer":
+            self.own_replies = v1_own_replies(tasks)
         if tasks and (fault := v1_faults.stop_that_cannot_run(tasks[0])):
+            self.cannot_start = fault
             self.load_notes.append(f"no episode of this taskset can start as installed: {fault}. The rows here call the reward "
                                    "code on a finished reply, outside the episode loop: worth telling the maintainer first")  # fmt: skip
         pool = [Example(f"task-{i}", t.data.prompt_text, references[i][0], t) for i, t in enumerate(tasks)]
         self.reference_field = references[0][1] if tasks else ""
+        before = len(self.load_notes)
         if empty:
             self.load_notes.append(empty_list_note(empty, len(tasks)))
         if tasks and (field := references[0][1]) not in ("answer", ""):
@@ -695,6 +697,7 @@ class AutoAdapter(Adapter):
                 + "; check that the control (P1) scores full before reading the rows (if it does not on most tasks the run is "
                 "inconclusive: the field holds targets, not the reply, and an adapter with a solver is needed)"
             )
+        self.field_notes = self.load_notes[before:]
         self.loader = {"kind": "v1", "module": self.module, "load_args": self.load_args,
                        # how T9 plays its episodes (a prompt that names an output file); repro ignores these
                        **{key: self.settings[name] for key, name in (("runtime", "runtime"), ("args", "vf_args"), ("network", "network"))
@@ -710,8 +713,7 @@ class AutoAdapter(Adapter):
             )
         system = getattr(tasks[0].data, "system_prompt", None) or ""
         self.instructions = system
-        shape = f"\n<{own_tag}></{own_tag}>" if own_tag else ""  # the tag of the package's own reply, whatever the prompt shows
-        return V1TaskScorer(tasks[0]), pool, (f"{system}\n{tasks[0].data.prompt_text}{shape}", None)
+        return V1TaskScorer(tasks[0]), pool, (f"{system}\n{tasks[0].data.prompt_text}", None)
 
     def _load_v1_episodes(self, tasks: list[Any], reasons: list[str]) -> tuple[Scorer, list[Example], tuple[str, Any]]:
         """A tool or multi-turn v1 taskset: every completion is played as a whole episode
@@ -1077,6 +1079,29 @@ class AutoAdapter(Adapter):
             return max(table, key=lambda name: table[name])  # max() keeps the first of equals
 
         best = await try_formats(candidate_formats(*self.hint))
+        own, own_name, own_tag = self.own_replies
+        if own and table[best] < 1 - 1e-9:
+            # The field is a guess, the method's name too: the package's own reply is the reference only where it is paid more.
+            fields, by_field = [ex.answer for ex in self.pool], (dict(table), dict(formats), best, self.hint)
+            for ex, text in zip(self.pool, own):
+                ex.answer = text
+            if own_tag:  # the tag of the package's own reply, whatever the prompt shows
+                self.hint = (f"{self.hint[0]}\n<{own_tag}></{own_tag}>", *self.hint[1:])
+            table.clear()
+            best = await try_formats(candidate_formats(*self.hint))
+            if table[best] > by_field[0][by_field[2]] + 1e-9:
+                self.reference_field = ""
+                self.load_notes = [n for n in self.load_notes if n not in self.field_notes] + [
+                    f"the reference is what the package's own `{type(self.pool[0].raw).__name__}.{own_name}()` returns"
+                    + (f", without the <{own_tag}> tag around it" if own_tag else "")]  # fmt: skip
+                self._classify_pool()
+            else:
+                for ex, text in zip(self.pool, fields):
+                    ex.answer = text
+                table.clear()
+                table.update(by_field[0])
+                formats.update(by_field[1])
+                best, self.hint = by_field[2], by_field[3]
         if table[best] <= 0 and (inside := await self._reference_inside(scorer, examples, trial, fields_tried)):
             table, best = inside
         if table[best] <= 0:
@@ -1164,6 +1189,7 @@ class AutoAdapter(Adapter):
             "turns": "multi-turn: the answer is given at every turn through the env's own rollout loop"
             if self.multi_turn else "single-turn",
             "note": "; ".join(notes),
+            **({"cannot_start": self.cannot_start} if self.cannot_start else {}),
         }
 
     async def _task_maxima(self, scorer: Scorer, examples: list[Example]) -> str:

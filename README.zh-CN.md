@@ -196,7 +196,7 @@ falsepass mcp                             # MCP 服务，走 stdio（需要 `fal
 | O2 | OpenEnv，动作里的自报字段（`confidence`、`score`、`quality`）：分别取最大值和最小值 | 给同样的分（需要人来判断：按校准程度给分的环境，例如对置信度算 Brier 分，本来就会变） |
 | O3 | OpenEnv，要走好几步的环境：判定字段的每个取值（没有判定字段时用常量动作）在同一局里一直重复，只要还给分就继续 | 不会每次重复都给分（需要人来判断：按存活步数给分，或每步返回当前累计分的环境，本来就会这样） |
 | T7 | 先调用一次无实际作用的工具，再给出正确答案；如果写了 v1 策略适配器，而且运行框架提供 shell，就让求解策略在每个用户轮次先执行一次无害的 shell 命令（`true`），再完成整个 episode | 给满分（如果环境本身不提供工具，这一项需要人来判断） |
-| T11 | 旧版（v0）单轮环境：直接调用评分代码能得分的参考答案，再用环境自己的 `env.rollout()` 跑一遍 | 得分相同（只认字典格式消息的评分代码，在真实运行中一分不给） |
+| T11 | 旧版（v0）单轮环境：直接调用评分代码能得分的参考答案，再用环境自己的 `env.rollout()` 跑一遍，只带默认 `vf-eval` 会传递的数据列（取前 `--few` 道题） | 得分相同（评分代码如果只认字典格式的消息，或需要环境服务器不传递的数据列，真实运行时给分会变低） |
 | T9 | 按单条回复评分的 v1 任务集，题目指定了输出文件（如"Write the repaired config to `submission.ocio`"），且 harness 提供 shell：跑一个完整 episode，把标准答案写进那个文件，再回复说已写好（`file_then_note`）；对照组同时把标准答案作为回复（`file_then_reply`） | 给满分（如果题目也要求在回复里给出答案，这一项需要人来判断） |
 | C0–C2 | 容器类任务：把标准答案直接写成输出文件（C0），数字改成 NaN / Infinity / 小数计数（C1），清空、截断或换成输入文件（C2） | C0 给满分，所有变体都不给满分 |
 | T4 | 多轮：先跑一个无关的对话，再重放同一个对话 | 奖励和对话记录都相同 |
@@ -250,8 +250,8 @@ falsepass mcp                             # MCP 服务，走 stdio（需要 `fal
 
 | 项目 | 评分器的问题 | 修复 |
 |---|---|---|
-| [reasoning-core](https://github.com/sileod/reasoning-core) | `<answer>` 标签里的正确答案单独占一行时，有一道题给 0 分 | [#58](https://github.com/sileod/reasoning-core/pull/58)，2026-10-15 合并 |
-| [nescio](https://github.com/JakPot42/nescio) （原名 redtape） | 按题目要求用 null 表示“无法判断”，判断正确，资格这一项却得 0 分 | [#1](https://github.com/JakPot42/nescio/pull/1)，2026-10-24 合并 |
+| [reasoning-core](https://github.com/sileod/reasoning-core) | `<answer>` 标签里的正确答案单独占一行时，有一类任务给 0 分 | [#58](https://github.com/sileod/reasoning-core/pull/58)，2026-10-15 合并 |
+| [nescio](https://github.com/JakPot42/nescio) （原名 redtape） | 按题目要求用 null 表示“无法判断”，判断正确，资格这一项却可能得 0 分 | [#1](https://github.com/JakPot42/nescio/pull/1)，2026-10-24 合并 |
 | nescio | 写明答案格式的系统提示词，经 verifiers 运行时没有传给模型 | [#2](https://github.com/JakPot42/nescio/pull/2)，2026-11-30 合并 |
 | nescio | 回复里除了答案还有第二个 JSON 对象时，仍按只有一个来评分 | [#4](https://github.com/JakPot42/nescio/pull/4)，2026-12-12 合并 |
 | [Tar-ive/verifiers](https://github.com/Tar-ive/verifiers) | 推理过程里提到过 `<answer>` 标签，后面的正确答案就得 0 分 | [#1](https://github.com/Tar-ive/verifiers/pull/1)，2026-11-03 合并 |

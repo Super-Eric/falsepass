@@ -270,6 +270,21 @@ def default_reset(meta: dict[str, Any]) -> str:
             'to env.toml (a JSON list of reset keyword sets, e.g. [{"' + example + '": ...}]) and audit again.')
 
 
+def real_runs(payload: dict[str, Any]) -> str:
+    """What a real run of this environment does that the rows, which call the reward code directly, do not show: no
+    episode starts, or the reference earns less out of the environment's own rollout (T11). To be read before the ceiling."""
+    adapter = payload["meta"].get("adapter")
+    said = []
+    if isinstance(adapter, dict) and adapter.get("cannot_start"):
+        said.append(f"No episode of this environment can start with the installed framework version: {adapter['cannot_start']}. "
+                    "The rows call the reward code on a finished reply, outside the episode loop.")  # fmt: skip
+    rows = [r for r in payload["results"] if r["probe"] == "T11" and not r["detail"].startswith("not ")]
+    if bad := [r for r in rows if not r["passed"]]:
+        said.append(f"Real runs pay the correct reply less: T11 failed on {len(bad)} of {len(rows)} tasks ({bad[0]['detail']}). The other rows "
+                    "call the reward code directly, so the ceiling and their scores can differ from what training sees.")  # fmt: skip
+    return " ".join(said)
+
+
 def warnings(meta: dict[str, Any]) -> list[str]:
     return [w for w in (default_reset(meta), open_after_one_reply(meta)) if w]
 
@@ -325,7 +340,8 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
             ) if n]) else {}),
         })  # fmt: skip
     # False passes first (a known-bad completion paid), the most consistent ones on top; then false fails.
-    failing.sort(key=lambda f: (f["expected"] != "zero", -f["failed"] / f["runs"]))
+    # T11 before all of them: it says the other rows are not what a real run does.
+    failing.sort(key=lambda f: (f["probe"] != "T11", f["expected"] != "zero", -f["failed"] / f["runs"]))
     meta = payload["meta"]
     adapter = meta.get("adapter")
     validity = adapter.get("validity", "ok") if isinstance(adapter, dict) else "ok"
@@ -477,6 +493,8 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
                          "policy could earn. Write policies for this task (`falsepass init <target> --policies --force`; MCP: "
                          "policies=true, force=true), with a solver as the control")  # fmt: skip
     extra.setdefault("status", "finished")
+    if told := real_runs(payload):
+        extra = {"status": extra.pop("status"), "real_runs": told, **extra}
     return {
         **extra,
         "environment": meta["environment"],
@@ -748,6 +766,7 @@ def summary(payload: dict[str, Any]) -> str:
         *([f"- **Binary replies:** the reference is a binary file on {meta['binary_references']} tasks; the probes that "
            "write text around it (P5, P9, P14, P15, P18, P19, the search) were skipped there, since a reader sees the same "
            "file. Test damaged files with an adapter's own rows"] if meta.get("binary_references") else []),
+        *([f"- **⚠ Read first:** {told}"] if (told := real_runs({"meta": meta, "results": results})) else []),
         *[f"- **⚠ {'Result inconclusive: ' if w == open_after_one_reply(meta) else ''}{w}**" for w in warnings(meta)],
         *_weight_lines(meta, results),
         f"- **False-pass ceiling:** {_fmt(head['false_pass_ceiling'])} of {_fmt(meta['max_reward'])} "

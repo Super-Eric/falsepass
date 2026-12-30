@@ -42,7 +42,9 @@ solver as the control and task-aware exploits, `--policies` writes a v1 skeleton
 rows on tasks where refusing is right are marked `no_control` and not counted. A v1 taskset
 scored reply by reply whose prompt names an output file gets T9: the reference written to that
 file through the harness's shell, then a reply saying so; 0 there with the control
-(`file_then_reply`) at full means the reward reads the reply, not the file. A package's
+(`file_then_reply`) at full means the reward reads the reply, not the file. A legacy single-turn environment
+gets T11: the reference out of its own rollout; less than the direct call pays means real runs score differently from every
+other row, so report that first. A package's
 own step-by-step solver plays as the control (T7 then repeats it with a harmless shell call before each answer: less
 reward means messages are counted as turns) through `falsepass.policies.sequential`; wrong
 episodes under per-rule partial credit are judged `Expect.BELOW_REFERENCE` against it.

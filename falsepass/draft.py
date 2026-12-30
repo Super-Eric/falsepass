@@ -165,11 +165,22 @@ def draft(audit_dir: Path) -> Path:
     lines += ["", "## Candidate findings", ""]
     number = 0
 
-    def rank(item: tuple[tuple[str, str], list[dict[str, Any]]]) -> tuple[bool, float]:
-        # known-bad rows that were paid first, the best paid on top; then correct replies that were refused
+    if isinstance(adapter, dict) and adapter.get("cannot_start"):
+        number += 1
+        lines += [
+            f"### C{number} — no episode of this environment can start with the installed framework version  [severity: TODO]",
+            "",
+            f"- Observed: {adapter['cannot_start']}",
+            "- Confirm: run one task the way its users do (`vf-eval`, `eval`) on this version and on the versions the package declares; "
+            "name the versions in the report.",
+            "- Cause: TODO", "- Impact on training: TODO", "- Suggested fix: TODO", "",
+        ]  # fmt: skip
+
+    def rank(item: tuple[tuple[str, str], list[dict[str, Any]]]) -> tuple[bool, bool, float]:
+        # T11 first: the other rows call the reward code directly, and real runs score differently. Then known-bad rows that were paid first, the best paid on top; then correct replies that were refused
         missed = [r for r in item[1] if not r["passed"]]
         paid = max((r["score"] or 0.0 for r in missed), default=0.0)
-        return (bool(missed) and missed[0]["expected"] in ("full", "stable"), -paid)
+        return (not (missed and item[0][0] == "T11"), bool(missed) and missed[0]["expected"] in ("full", "stable"), -paid)
 
     for (probe, name), rows in sorted(groups.items(), key=rank):
         failed = [r for r in rows if not r["passed"]]

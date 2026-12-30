@@ -99,6 +99,10 @@ Everything an audit writes lives in `audits/<env>/` (or the folder given with `-
 - `submit_not_paid_tasks` (only when it happened): tasks where T10's control, the reference submitted
   through the finishing tool, was not paid. Its row is marked `no_control` and `passed`, the other T10
   variants are not run there, and nothing on that task counts; these rows are not in `no_control`.
+- T11 (`real_rollout/reference`, legacy single-turn environments): a failed row means the reference earns less out of the
+  environment's own `env.rollout()`, with the row a default `vf-eval` serves, than when the reward code is called directly, as
+  every other row does. `detail` has both rewards, the error raised in the rollout if any, and the dataset columns that were not
+  passed on. `not run: ...` and `not judged: ...` (the reward differs from call to call) are marked `passed` and say nothing.
 - `no_control`: a known-bad tool-policy row (T5, T6) on a task where refusing or doing
   nothing is the right answer: declared by the adapter (`refusal_tasks`, filled from
   `refusing_is_right` in the `init --policies` skeleton for v1), or inferred when "Done."
@@ -122,6 +126,8 @@ step's reward: a grade of the first item where each step grades a new one); othe
 the run before it, and `latest_run` says so with the reason (`summary` output starts with
 the same line). `audited_copy` names the folder when the run used `--source`, so its numbers
 are not the release's (the release's last results are then in `release-run/` next to them).
+`real_runs`, right after `status`, is there when real runs differ from the rows below it: no episode of the environment can start
+with the installed framework version, or the correct reply earns less out of the environment's own rollout (T11). Read it first.
 `reward_scale_note` is there when the rubric's positive weights add up to more than the
 reference earned: `max_reward` is what the reference earned, and a figure above it is a
 reply that earned a term the reference does not. A finished run of task-blind policies (no control) adds `facts_that_hold`, `not_counted` and

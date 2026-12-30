@@ -702,13 +702,14 @@ def build():
                            limit: Annotated[int, _arg("at most this many environments")] = 40,
                            hub: Annotated[str, _arg('"prime" (the Prime Intellect Hub; needs the prime CLI) or "hf" (OpenEnv Spaces '
                                                     'on the Hugging Face Hub)')] = "prime",
+                           search: Annotated[str, _arg("prime: only names or descriptions that contain this, whatever their date")] = "",
                            workdir: Workdir = ".") -> Any:  # fmt: skip
         """Recently maintained environments: `hub` "prime" (the Prime Intellect Hub, with what
         each needs: sandbox, tools, LLM judge, API key, an outside service its code calls,
         reference answers; needs the `prime`
         CLI) or "hf" (OpenEnv Spaces on the Hugging Face Hub, most liked first, each with
         the `hf:owner/space` target for falsepass_init; the public listing only)."""
-        args = ["discover", "--days", str(days), "--limit", str(limit), "--hub", hub]
+        args = ["discover", "--days", str(days), "--limit", str(limit), "--hub", hub, *(["--search", search] if search else [])]
         return {"table": _ok(_run(args, workdir, timeout=900))["stdout"]}
 
     return server
