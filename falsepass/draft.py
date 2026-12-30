@@ -291,8 +291,7 @@ def overview(audits: Path) -> str:
             name = title.removeprefix("# Audit:").split("@")[0].strip()
             how = "scripted policies, no probe run"
             if (audit_dir / "stopped.md").is_file():  # an automatic run was tried and stopped: say why, in short
-                reason = (audit_dir / "stopped.md").read_text().strip().splitlines()[-1]
-                how += f"; automatic run stopped: {reason[:90]}{'…' if len(reason) > 90 else ''}"
+                how += f"; automatic run stopped: {report.stop_cause(audit_dir / 'stopped.md').replace('|', '/')}"
             rows.append(f"| `{name}` | {how} | — | — | — | — | — | — | {status} |")
             continue
         payload = json.loads((audit_dir / "probe-results.json").read_text())

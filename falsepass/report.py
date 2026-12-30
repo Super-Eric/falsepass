@@ -192,14 +192,30 @@ def tools_all_failed(meta: dict[str, Any]) -> dict[str, Any] | None:
 MAX_UNWEIGHTED_TERMS = 8
 
 
+def stop_reason(stopped: Path) -> str:
+    """What `stopped.md` says after its title and version line: the reason, blank lines of a long one included."""
+    text = stopped.read_text(encoding="utf-8").strip()
+    head, _, rest = text.partition("\n\n")
+    return (rest.partition("\n\n")[2] if head.startswith("# Audit stopped") else text).strip() or text
+
+
+def stop_cause(stopped: Path, limit: int = 90) -> str:
+    """The reason in one short line, for a table: its first line, from the named error on when that comes
+    after the cut (what follows an error, a help link or a list of options, is not the cause)."""
+    line = stop_reason(stopped).split("\n", 1)[0].strip()
+    error = re.search(r"\b(\w+\.)*[A-Z]\w*(Error|Exception|Timeout)\b", line)
+    if error and error.end() > limit:
+        line = line[error.start():]
+    return line if len(line) <= limit else line[:limit] + "…"
+
+
 def stopped_since(audit_dir: Path) -> dict[str, str] | None:
     """The run that stopped after the stored results were written, or None. A run that
     completes removes `stopped.md`, so a file there is from a later run."""
     stopped, results = audit_dir / "stopped.md", audit_dir / "probe-results.json"
     if not stopped.is_file() or (results.is_file() and stopped.stat().st_mtime < results.stat().st_mtime):
         return None
-    reason = stopped.read_text(encoding="utf-8").strip().split("\n\n")[-1]
-    return {"status": "stopped", "reason": reason[:1000], "note": "the numbers below are from the run before it"}
+    return {"status": "stopped", "reason": stop_reason(stopped)[:1000], "note": "the numbers below are from the run before it"}
 
 
 def digest_terms(leaks: list[tuple[str, float, float, Any]]) -> list[tuple[str, float, float, Any]]:

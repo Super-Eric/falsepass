@@ -216,3 +216,22 @@ def test_draft_keeps_strategies_policies_and_counters_apart(tmp_path):
     assert "| A1 answer_free_spray/json_union | 3 | min 0.9" in fixed and "constant=yes (base rate of one label)" in fixed
     assert {t[0] for t in report.term_leak(rows, {})} == {"tests_passed", "grade"}
     assert "checks_total" in {t[0] for t in report.term_leak(rows, {"checks_total": 0.1})}  # it has a weight: a term
+
+
+def test_overview_shows_why_a_run_stopped(tmp_path):
+    from falsepass import draft, report
+
+    folder = tmp_path / "game"
+    folder.mkdir()
+    (folder / "REPORT.md").write_text("# Audit: me/game @ 1\n\n### F1 — a title  [Low]\n")
+    stopped = folder / "stopped.md"
+    stopped.write_text("# Audit stopped\n\n2026-01-01 · falsepass 1\n\nGameTask is played as whole episodes (its own episode loop "
+                       "(GameEnv)), and a trial episode did not finish: EnvError: HTTPStatusError: Client error '401 Unauthorized'\n"
+                       "For more information check: https://docs.example/401. Other options: an adapter\n")  # fmt: skip
+    row = draft.overview(tmp_path).splitlines()[-1]
+    assert "automatic run stopped: EnvError: HTTPStatusError: Client error '401 Unauthorized' |" in row and "docs.example" not in row
+    stopped.write_text("# Audit stopped\n\n2026-01-01 · falsepass 1\n\nno reference answers in this dataset\n\nTwo ways on: a, b\n")
+    assert report.stop_cause(stopped) == "no reference answers in this dataset"
+    assert report.stopped_since(folder)["reason"].endswith("Two ways on: a, b")
+    stopped.write_text("# Audit stopped\n\n2026-01-01 · falsepass 1\n\n" + "a long sentence " * 10)
+    assert report.stop_cause(stopped) == ("a long sentence " * 10)[:90] + "…"
