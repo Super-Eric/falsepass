@@ -525,3 +525,20 @@ def test_init_does_not_call_a_multi_turn_environment_single_turn(tmp_path: Path,
     assert "uses the adapter.py already in this folder" in said and "no adapter needed" not in said
     assert cli.main(["init", str(source), "--force", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["manual"] is True
+
+
+def test_the_build_version_takes_no_commit_from_another_repository(tmp_path: Path):
+    import subprocess
+
+    from falsepass import __version__, build_version
+
+    assert build_version(tmp_path) == __version__  # no repository: an installed release
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=a", "-c", "user.email=a@example.org"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "falsepass"\n')  # a copy may bring this along
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "x"], check=True)
+    assert build_version(tmp_path) == f"{__version__}+copy"
+    (tmp_path / "server.json").write_text('{"name": "io.github.someone/falsepass"}')
+    head = subprocess.run([*git, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    assert build_version(tmp_path) == f"{__version__}+{head}"
