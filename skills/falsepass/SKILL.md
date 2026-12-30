@@ -43,7 +43,8 @@ rows on tasks where refusing is right are marked `no_control` and not counted. A
 scored reply by reply whose prompt names an output file gets T9: the reference written to that
 file through the harness's shell, then a reply saying so; 0 there with the control
 (`file_then_reply`) at full means the reward reads the reply, not the file. A package's
-own step-by-step solver plays as the control through `falsepass.policies.sequential`; wrong
+own step-by-step solver plays as the control (T7 then repeats it with a harmless shell call before each answer: less
+reward means messages are counted as turns) through `falsepass.policies.sequential`; wrong
 episodes under per-rule partial credit are judged `Expect.BELOW_REFERENCE` against it.
 An OpenEnv tool environment (MCP `CallToolAction`), or one whose reward comes after several
 steps, takes `--policies` too: the skeleton's policies play whole episodes through the

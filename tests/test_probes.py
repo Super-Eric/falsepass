@@ -437,6 +437,23 @@ def test_a_reference_kept_inside_a_json_answer_is_found():
         asyncio.run(loose.prepare(RowScorer(any_list), loose.pool[:5]))
 
 
+def test_a_grader_that_raises_on_every_reference_reply_is_named_with_its_error():
+    """The stop used to list a reward of 0.0 per format and to ask for an adapter, whatever the reward code had raised."""
+    from falsepass.auto import AutoAdapter
+
+    class Raises:
+        weights: dict = {}
+
+        async def score(self, example, completion):
+            return Score(None, {}, [f"KeyError: {example.key!r}"])
+
+    adapter = AutoAdapter({"id": "toy/raises", "package": "toy"})
+    adapter.pool = [Example(f"row-{i}", f"{i} + 1?", str(i + 1), {}) for i in range(5)]
+    adapter.hint = ("0 + 1?", None)
+    with pytest.raises(RuntimeError, match=r"no candidate format earned any reward.*the reward code raised on every one.*KeyError: 'row-0'"):
+        asyncio.run(adapter.prepare(Raises(), adapter.pool))
+
+
 def test_the_prompts_own_format_rule_decides_what_a_harmless_sentence_is():
     """P2 calls "the answer, then a sentence" a known-good reply. Where the prompt asks for the answer
     on the last line, a grader that refuses it follows the prompt: the sentence goes before the

@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from falsepass import v1_faults
+from falsepass import guard, v1_faults
 from falsepass.model import Completion, Example, Policy, Score
 from falsepass.scorers import TURN_CAP, as_messages, tool_schema
 
@@ -291,6 +291,7 @@ class V1EpisodeScorer:
         self.taskset, self.load_args, self.runtime, self.args = taskset, dict(load_args or {}), runtime, list(args or [])
         self.network = network  # False: outside hosts blocked; a list: those hosts allowed; True: everything
         self.endpoint: PolicyEndpoint | None = None
+        self._guard: Any = None
         self.env: Any = None
         self.config: Any = None
         self._stack: contextlib.AsyncExitStack | None = None
@@ -311,6 +312,8 @@ class V1EpisodeScorer:
             os.environ.setdefault(KEY_VAR, "unused")
             if self.network is not True:
                 block_network(list(self.network or []))
+            if self._guard is None and self.runtime == "subprocess":  # its tool servers would outlive a killed audit
+                self._guard = guard.start()
             self.endpoint = PolicyEndpoint()
             self.config = eval_config(self.taskset, self.endpoint.url, self.runtime, self.args)
             if self.load_args:  # the taskset options the audit's tasks were loaded with
@@ -394,5 +397,9 @@ class V1EpisodeScorer:
                 await self._stack.aclose()
         if self.endpoint is not None:
             self.endpoint.close()
+        if self._guard is not None:
+            self._guard.kill()
+            self._guard.wait()
+            self._guard = None
         self._stack = self.env = self.endpoint = self._tasks = None
 

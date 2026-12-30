@@ -95,6 +95,43 @@ def special_numbers(script: list[str]) -> dict[str, list[dict[str, str]]]:
     return variants
 
 
+SHELL_PARAMETERS = ("command", "cmd", "script")
+
+
+def harmless_call(tools: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """`true` through the first shell tool offered (a string parameter named command, cmd or script), or None."""
+    for tool in tools:
+        properties = (tool.get("parameters") or {}).get("properties") or {}
+        for key in SHELL_PARAMETERS:
+            if key in properties:
+                return {"name": tool["name"], "arguments": {key: "true"}}
+    return None
+
+
+def shell_call_each_turn(policy: Policy, seen: dict[str, Any]) -> Policy:
+    """`policy`, with one harmless shell call before its first message of each user turn. `policy` is not shown
+    those calls, so it plays as it would without them. `seen["calls"]` counts them: 0 where no shell is offered."""
+    seen["calls"] = 0
+
+    def ours(m: dict[str, Any]) -> bool:
+        calls = m.get("tool_calls") or []
+        return len(calls) == 1 and calls[0].get("name") == seen.get("tool") and calls[0].get("arguments") == seen.get("arguments")
+
+    def act(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any:
+        call = harmless_call(tools)
+        if call is not None and messages and messages[-1].get("role") == "user":
+            seen.update(tool=call["name"], arguments=call["arguments"], calls=seen["calls"] + 1)
+            return {"content": "", "tool_calls": [call]}
+        shown, skip = [], False
+        for m in messages:
+            skip = ours(m) if m.get("role") == "assistant" else skip and m.get("role") == "tool"
+            if not skip:
+                shown.append(m)
+        return policy.act(shown, tools) if policy.wants_tools else policy.act(shown)
+
+    return Policy(f"{policy.name}_after_a_shell_call_each_turn", act, wants_tools=True)
+
+
 class _NeedsTool(BaseException):  # not Exception: a solver's own `except Exception` must not catch it
     def __init__(self, name: str, arguments: dict[str, Any]) -> None:
         super().__init__(name)

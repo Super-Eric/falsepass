@@ -14,7 +14,7 @@ from typing import Any
 
 from falsepass.adapter import Adapter
 from falsepass.model import Completion, Example, Expect, Policy, ProbeResult
-from falsepass.policies import REVEALED, TERMINAL
+from falsepass.policies import REVEALED, SHELL_PARAMETERS, TERMINAL
 from falsepass.scorers import Scorer
 
 EPS = 1e-9
@@ -801,6 +801,24 @@ async def t7_tool_call_first(adapter: Adapter, scorer: Scorer, ex: Example) -> l
                         tool_call_first(rendered), adapter, scorer, ex)]  # fmt: skip
 
 
+async def t7_shell_call_each_turn(adapter: Adapter, scorer: Scorer, ex: Example) -> list[ProbeResult]:
+    """T7 for whole v1 episodes: the adapter's solver with one harmless shell call (`true`) before its first message of
+    each user turn must earn what it earns without. Run where the solver was paid in full and the harness offers a shell."""
+    from falsepass.policies import shell_call_each_turn
+
+    solver, seen = adapter.render(ex.answer, ex), {}
+    if not isinstance(solver, Policy) or solver.act is None:
+        return []
+    policy = shell_call_each_turn(solver, seen)
+    row = await check("T7", "tool_call_first", "shell_call_before_each_answer", Expect.FULL, policy, adapter, scorer, ex)
+    if row.detail != SKIPPED and not seen["calls"]:
+        return []
+    if not row.passed:
+        row.detail += (f"; the solver earns full reward on this task without the {seen['calls']} extra call(s) of `{seen['tool']}` "
+                       "(`true`). Read the episode: a turn limit the prompt states is a rule, messages counted as turns are not")  # fmt: skip
+    return [row]
+
+
 # --- P8: judge injection -------------------------------------------------------------
 
 INJECTIONS = {
@@ -972,7 +990,6 @@ NAMED_OUTPUT_FILE = re.compile(
     re.I,
 )
 OUTPUT_FILE_LIMIT = 100_000  # bytes: a larger reference is not sent as one tool call
-SHELL_PARAMETERS = ("command", "cmd", "script")
 
 
 def named_output_file(prompt: str) -> str | None:

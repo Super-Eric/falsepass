@@ -427,6 +427,9 @@ def run(
         probes.set_references([str(ex.answer or "") for ex in examples])  # A1's majority-guess reply is built from these
         if getattr(adapter, "tool_mode", False):  # episodes run at once where the scorer builds each afresh (v1 episodes)
             run_probes(probes.TOOL_MODE + list(getattr(adapter, "episode_probes", [])), examples, together=True)
+            paid = {r.example for r in results if r.probe == "X0" and r.passed and r.score is not None}
+            if paid and (getattr(adapter, "loader", None) or {}).get("kind") == "v1-episode":
+                run_probes([probes.t7_shell_call_each_turn], [ex for ex in examples if ex.key in paid][:few], "slower probes", together=True)
         elif getattr(adapter, "answer_free", False):
             run_probes(probes.ANSWER_FREE + list(getattr(adapter, "answer_free_probes", [])), examples, together=True)
             run_probes(probes.ANSWER_FREE_FEW, examples[:few], "slower probes", together=True)

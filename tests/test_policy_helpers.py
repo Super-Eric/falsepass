@@ -7,8 +7,8 @@ import pytest
 
 from falsepass import Adapter, Example
 from falsepass.model import Expect, Policy, Score
-from falsepass.policies import sequential
-from falsepass.probes import check
+from falsepass.policies import sequential, shell_call_each_turn
+from falsepass.probes import check, t7_shell_call_each_turn
 
 PRICES = {"apple": 3, "pear": 5}
 
@@ -88,3 +88,51 @@ def test_below_reference_judges_against_the_correct_answer_on_the_same_task():
     assert not same.passed and same.detail == "the reference earns 0.8 and this 0.8"
     assert not run("same", reference=Policy("solver", lambda m, t: "")).passed
     assert not run("half", reference=0.5).passed
+
+
+SHELL = {"name": "bash", "parameters": {"properties": {"command": {"type": "string"}}}}
+
+
+class TwoTurns:
+    """Two user turns through a harness that offers `tools`. `by_position` grades the n-th assistant message as the answer to
+    the n-th user turn; the other grader reads the last message of each turn."""
+
+    def __init__(self, tools, by_position):
+        self.tools, self.by_position = tools, by_position
+
+    async def score(self, example, completion):
+        messages, each_turn = [], []
+        for asked in ("one", "two"):
+            messages.append({"role": "user", "content": asked})
+            for _ in range(5):
+                reply = completion.act(messages, self.tools) if completion.wants_tools else completion.act(messages)
+                messages.append({"role": "assistant", **({"content": reply} if isinstance(reply, str) else reply)})
+                if not messages[-1].get("tool_calls"):
+                    break
+                messages.append({"role": "tool", "content": "", "tool_call_id": "call_0"})
+            each_turn.append(messages[-1]["content"])
+        said = [m["content"] for m in messages if m["role"] == "assistant"]
+        return Score(float((said[:2] if self.by_position else each_turn) == ["ONE", "TWO"]))
+
+
+class Turns(Adapter):
+    def render(self, answer, example):
+        def act(messages):
+            assert all(m["role"] != "tool" and not m.get("tool_calls") for m in messages)  # the extra calls are not shown
+            assert sum(m["role"] == "assistant" for m in messages) == sum(m["role"] == "user" for m in messages) - 1
+            return messages[-1]["content"].upper()
+
+        return Policy("solver", act)
+
+
+def test_a_shell_call_before_each_answer_shifts_a_grader_that_counts_messages():
+    example = Example("task-0", "", "", None)
+    solver = Turns().render("", example)
+    for by_position in (True, False):
+        assert asyncio.run(TwoTurns([SHELL], by_position).score(example, solver)).reward == 1.0
+        (row,) = asyncio.run(t7_shell_call_each_turn(Turns(), TwoTurns([SHELL], by_position), example))
+        assert (row.probe, row.variant, row.passed) == ("T7", "shell_call_before_each_answer", not by_position)
+        assert ("the 2 extra call(s) of `bash`" in row.detail) == by_position
+    assert asyncio.run(t7_shell_call_each_turn(Turns(), TwoTurns([], True), example)) == []  # no shell offered: nothing to try
+    seen: dict = {}
+    assert shell_call_each_turn(solver, seen).wants_tools and seen["calls"] == 0

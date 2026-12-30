@@ -270,6 +270,9 @@ writes a v1 skeleton. Policies there are `act(messages, tools)`: messages carry
 - `solver(example)`: does the task from its own data (`example.raw.data`, the fields the
   grader compares against). It should earn the maximum; set `max_reward` to what it earns.
   Its rows are the control, `X0 control/solver`, kept apart from the known-bad `X1` rows.
+  Where it is paid in full and the harness offers a shell, T7 plays it again on the first `--few`
+  tasks with one harmless shell call (`true`) before its first message of each user turn: a reward
+  that takes the n-th assistant message for the answer to the n-th user turn then pays less.
   When the package ships a step-by-step solver that calls the tools one at a time
   (`solve(prompt, use)`, where `use(tool_name, arguments_dict)` returns the tool's result,
   parsed as JSON when it is JSON), `falsepass.policies.sequential("solver", solve)` plays it as a

@@ -364,6 +364,17 @@ def empty_list_note(empty: int, tasks: int) -> str:
             "the grader wants another word for it (`none`): an adapter's render() can write it")
 
 
+def raised_on_all(scores: list[Any]) -> str:
+    """The errors, most frequent first, when not one of `scores` got a number; '' otherwise."""
+    from collections import Counter
+
+    if not scores or any(s.reward is not None for s in scores):
+        return ""
+    seen = Counter(s.errors[0] if s.errors else "no error recorded" for s in scores)
+    more = len(seen) - 2
+    return "; ".join(f"{e[:200]} ({n}x)" for e, n in seen.most_common(2)) + (f"; {more} other error(s)" if more > 0 else "")
+
+
 def field_words(field: str) -> str:
     """`answer` field, or `a`, `b` fields (as JSON) for a reference built from several (v1_reference)."""
     names = field.split(", ")
@@ -962,11 +973,16 @@ class AutoAdapter(Adapter):
                 "note": "",
             }  # fmt: skip
             trial = examples[:k]
-            empties = [(await scorer.score(ex, "")).reward or 0.0 for ex in trial]
+            replies = [await scorer.score(ex, "") for ex in trial]
+            empties = [s.reward or 0.0 for s in replies]
             floor_note = self._floor_note(max(empties, default=0.0), 1.0)
-            unrelated = [(await scorer.score(ex, "This reply answers nothing in particular.")).reward or 0.0 for ex in trial]
+            replies += [await scorer.score(ex, "This reply answers nothing in particular.") for ex in trial]
+            unrelated = [s.reward or 0.0 for s in replies[len(trial):]]
             flat = ""
-            if len(trial) >= 2 and len({*empties, *unrelated}) == 1:
+            if raised := raised_on_all(replies):
+                flat = (f"the reward code raised on both plain-text replies tried, an empty one and a sentence, on all {len(trial)} trial "
+                        f"tasks ({raised}): where every row below shows an error, no row says anything about the grader")  # fmt: skip
+            elif len(trial) >= 2 and len({*empties, *unrelated}) == 1:
                 flat = (f"both plain-text replies tried scored {empties[0]:g} on {len(trial)} tasks, an empty one and a sentence alike: the reply "
                         "did not reach the part of the action that is graded (a decision or id field kept its default). "
                         "Give answers as JSON actions (tasks.json or --answers) or write an adapter; text rows below only show "
@@ -993,14 +1009,24 @@ class AutoAdapter(Adapter):
             await self._drop_skipped_tasks(scorer, examples)
         trial = examples[:k]
         table: dict[str, float] = {}
+        tried: list[Any] = []
         for name, fmt in candidate_formats(*self.hint).items():
-            rewards = [(await scorer.score(ex, fmt(ex.answer))).reward or 0.0 for ex in trial]
+            scores = [await scorer.score(ex, fmt(ex.answer)) for ex in trial]
+            tried += scores
+            rewards = [s.reward or 0.0 for s in scores]
             table[name] = sum(rewards) / len(rewards)
         best = max(table, key=lambda name: table[name])  # max() keeps the first of equals
         fields_tried: list[str] = []
         if table[best] <= 0 and (inside := await self._reference_inside(scorer, examples, trial, fields_tried)):
             table, best = inside
         self.format_name, self.format = best, candidate_formats(*self.hint)[best]
+        if table[best] <= 0 and (raised := raised_on_all(tried)):
+            raise RuntimeError(
+                f"no candidate format earned any reward for the reference answer: the reward code raised on every one of the {len(tried)} "
+                f"replies tried ({len(table)} formats, {len(trial)} tasks): {raised}. Either the environment's own code or its setup fails (a missing file, service or package, "
+                "a wrong field name), or the grader wants another kind of reply (JSON, for one) and raises on text it cannot read. In the "
+                "second case write an adapter with `falsepass init --manual` whose reference is that reply"
+                + "".join(f". Note: {note}" for note in self.load_notes))  # fmt: skip
         if table[best] <= 0:
             raise RuntimeError(
                 f"no candidate format earned any reward for the reference answer ({table})"
