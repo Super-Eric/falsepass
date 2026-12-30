@@ -2672,6 +2672,60 @@ def other_release(declared: list[str], installed: str) -> str:
             f"\"{declared[0]}\"`) and run the audit again")
 
 
+def named_versions(folder: Path) -> dict[str, tuple[set[str], str]]:
+    """The exact versions the folder's own files name, per package: (versions, file). The `pip install
+    name==version` of its Dockerfile first (that is what the Space runs), then its uv.lock, for openenv and the
+    folder's direct requirements only. openenv's own dependencies are left out: its release decides those."""
+    found: dict[str, tuple[set[str], str]] = {}
+    lock = folder / "uv.lock"
+    if lock.is_file():
+        import tomllib
+
+        try:
+            packages = tomllib.loads(lock.read_text(errors="replace")).get("package", [])
+        except (tomllib.TOMLDecodeError, OSError):
+            packages = []
+        direct = {requirement_name(d) for d in requirements(folder)}
+        release = locked_openenv(folder).partition("==")[0]
+        for package in packages:
+            name, version = requirement_name(str(package.get("name", ""))), package.get("version")
+            if version and (name == release or (name in direct and name not in ("openenv", "openenv-core"))):
+                found.setdefault(name, (set(), "uv.lock"))[0].add(version)
+    docker = next((d for d in (folder / "Dockerfile", folder / "server" / "Dockerfile") if d.is_file()), None)
+    if docker is not None:
+        text = re.sub(r"\\\s*\n", " ", re.sub(r"^\s*#.*\n?", "", _read_text(docker), flags=re.M))
+        pins: dict[str, set[str]] = {}
+        for line in text.splitlines():
+            if re.search(r"\bpip3?\s+install\b", line):
+                for name, version in re.findall(r"(?<![\w./-])([A-Za-z][\w.-]*)(?:\[[^\]]*\])?==([\w.+!]+)", line):
+                    pins.setdefault(requirement_name(name), set()).add(version)
+        if pins.keys() & {"openenv", "openenv-core"}:
+            found = {k: v for k, v in found.items() if k not in ("openenv", "openenv-core")}
+        found.update({name: (versions, "Dockerfile") for name, versions in pins.items()})
+    return {k: v for k, v in found.items() if k not in OPENENV_DEPENDENCIES}
+
+
+def other_versions(folder: Path, installed: Any) -> str:
+    """One line when the folder's Dockerfile or uv.lock names other versions than the audit ran with
+    (openenv, torch, a metric library); '' when none differs. `installed(package)`: its version, or ''."""
+    differ = []
+    for name, (versions, file) in sorted(named_versions(folder).items(), key=lambda kv: (not kv[0].startswith("openenv"), kv[1][1], kv[0])):
+        here = installed(name)
+        if here and here.partition("+")[0] in {v.partition("+")[0] for v in versions}:
+            continue
+        ran = f"here {here}" if here else "not installed here"
+        if name in ("openenv", "openenv-core") and not here:
+            other = "openenv" if name == "openenv-core" else "openenv-core"
+            ran = f"here {other} {installed(other)}" if installed(other) else ran
+        differ.append(f"{name} {' or '.join(sorted(versions))} ({file}; {ran})")
+    if not differ:
+        return ""
+    more = f" and {len(differ) - 6} more" if len(differ) > 6 else ""
+    return (f"the environment's own files name other versions than this audit ran with: {', '.join(differ[:6])}{more}. A model or a "
+            "metric may score differently, or fail to load, under another version. To audit under theirs, pin them in env.toml "
+            "(`openenv`, `extra`) and run the audit again")  # fmt: skip
+
+
 def requirement_name(requirement: str) -> str:
     """`fastapi==0.115.2` -> `fastapi`, `huggingface_hub[cli]>=0.20` -> `huggingface-hub`."""
     return re.split(r"[\[<>=!~;@\s]", requirement.strip(), 1)[0].lower().replace("_", "-")

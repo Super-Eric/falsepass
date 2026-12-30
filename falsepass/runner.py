@@ -504,7 +504,11 @@ def run(
             hints = [h for h in hints if h["where"].split(" ")[0] not in others.get(h["file"], set())]
     timings = watch.summary(jobs if parallel else 1)
     settings = env_settings(audit_dir)
-    release_note = ""
+    release_note = versions_note = ""
+    if settings.get("framework") == "openenv" and settings.get("source") and Path(settings["source"]).is_dir():
+        from falsepass import openenv_support
+
+        versions_note = openenv_support.other_versions(Path(settings["source"]), lambda p: "" if (v := _version(p)) == "not installed" else v)
     if settings.get("framework") == "openenv" and _version("openenv") != "not installed":
         from falsepass import openenv_support
 
@@ -551,8 +555,8 @@ def run(
         "results": [r.to_dict() for r in results],
         "rewardlint": lint,
     }
-    if release_note:
-        payload["meta"]["notes"] = [*payload["meta"].get("notes", []), release_note]
+    if release_note or versions_note:
+        payload["meta"]["notes"] = [*payload["meta"].get("notes", []), *(n for n in (release_note, versions_note) if n)]
     if kept := keep_release_run(out, bool(payload["meta"].get("source"))):
         payload["meta"]["notes"] = [*payload["meta"].get("notes", []), kept]
         print(f"falsepass: {kept}", file=sys.stderr, flush=True)

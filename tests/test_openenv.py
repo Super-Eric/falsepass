@@ -2167,3 +2167,22 @@ def test_a_plain_class_with_dictionary_actions_is_driven_and_replayed(tmp_path: 
     assert '(it takes task_id, scenario_id: [{"task_id": "...", "scenario_id": "..."}, ...])' in str(stopped.value)
     assert "The folder's openenv.yaml lists 1 task ids" in str(stopped.value)
     assert _replayed(tmp_path / "audits" / "dict", "local/dict", folder, found, pool, sent) == ["0.900000", "0.100000"]
+
+
+def test_versions_the_folders_own_files_name_and_the_audit_does_not_use_are_said(tmp_path: Path):
+    (tmp_path / "requirements.txt").write_text("openenv-core>=0.2\ntorch>=2\nrouge-score\nnumpy\n")
+    assert openenv_support.other_versions(tmp_path, lambda p: "9") == ""  # neither a lock nor a Dockerfile
+    entries = [("openenv-core", "0.2.3"), ("torch", "2.14.1"), ("numpy", "1.26.4"), ("rouge-score", "0.1.2"), ("fastapi", "0.110.0"), ("idna", "3.0")]
+    (tmp_path / "uv.lock").write_text("version = 1\n" + "".join(f'\n[[package]]\nname = "{n}"\nversion = "{v}"\n' for n, v in entries))
+    here = {"openenv": "1.2.0", "torch": "2.16.0", "numpy": "1.26.4", "fastapi": "0.120.0", "idna": "4.0"}
+    note = openenv_support.other_versions(tmp_path, lambda p: here.get(p, ""))
+    # openenv and the direct requirements; not openenv's own dependencies, nor what another package brought along
+    assert "openenv-core 0.2.3 (uv.lock; here openenv 1.2.0), rouge-score 0.1.2 (uv.lock; not installed here), torch 2.14.1 (uv.lock; here 2.16.0)." in note
+    assert "fastapi" not in note and "idna" not in note and "numpy" not in note and "\n" not in note
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12\n# RUN pip install torch==1.0\nRUN pip install --no-cache-dir \\\n  torch==2.4.0+cpu \\\n"
+                                         "  --index-url https://download.pytorch.org/whl/cpu\nENV A=b==c\n")
+    note = openenv_support.other_versions(tmp_path, lambda p: here.get(p, ""))
+    assert "torch 2.4.0+cpu (Dockerfile; here 2.16.0)" in note and "2.14.1" not in note  # what the Space's image installs
+    here.update({"openenv-core": "0.2.3", "torch": "2.4.0", "rouge-score": "0.1.2"})
+    del here["openenv"]
+    assert openenv_support.other_versions(tmp_path, lambda p: here.get(p, "")) == ""

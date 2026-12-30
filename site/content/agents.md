@@ -560,7 +560,10 @@ What to check in the results and how to steer the run:
   release, under which most Spaces import. When uv cannot install it together with the
   folder's own requirements, `audit` tries once more with the release in the folder's
   `uv.lock` (`openenv_locked` in env.toml; the `openenv` line is rewritten and the run says
-  so); otherwise it names the env.toml lines that decide (`openenv`, `extra`, `python`). An
+  so); otherwise it names the env.toml lines that decide (`openenv`, `extra`, `python`). When
+  the audit did run, one load note names the versions in the folder's Dockerfile (`pip install
+  torch==2.4.0`) or `uv.lock` that it did not use, for openenv and the folder's direct
+  requirements: read it before trusting a score that a model or a metric library computes. An
   app that raises while loading (anything but an import error) is reported with the frame
   it raised at: inside an installed package, the versions installed may not be the
   Space's, and its `uv.lock` or Dockerfile names the ones to pin in `extra`. `init --json`
