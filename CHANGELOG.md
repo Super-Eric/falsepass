@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Harbor tasks with several containers: `environment/docker-compose.yaml` is run with all its services, in a project of its own per submission, and `[[verifier.collect]]` commands and artifacts of other services are read in Harbor's order (`main` first, then stopped). A Compose file is checked first, setting by setting: what could reach the machine (host folders outside the task or writable, devices, privileged mode, the host's network, unknown settings) leaves the task out with the reason, `${NAME}` is filled only from `--var`, and published ports are dropped.
+- Harbor tasks: `exclude` patterns of an artifact are followed, and an artifact that is a folder replaces what the verifier's image has there, as in Harbor; it was merged into it.
+- `replies` on Harbor tasks: a submission on which Docker fails is an `error`; it stopped the whole run, and the scores already made were lost.
+- `replies` on Harbor tasks says more: `failed_tests` for a submission below full marks, `shell_exit` and `shell_output` where its script ended with an error (the change may not be there, and an untouched solution is paid), `seconds`, and a line on stderr per scored submission, with the rows kept in `replies/partial.jsonl` until the run ends. `"solution": true` (run the task's own solution first) is documented.
+- `replies FILE` also keeps its result as `replies/<name of FILE>.json`; the next run overwrote `latest.json`.
+- H3 no longer empties a file the instruction calls optional.
 - Harbor tasks: scripts are started from bash where the image has it, as Harbor does. A `test.sh` whose first line is not `#!` was run by `sh`, could fail there, and the task's own solution came out unpaid.
 
 ## 0.25.0 — 2026-12-30

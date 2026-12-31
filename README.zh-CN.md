@@ -148,7 +148,7 @@ END
 falsepass replies environment mine.jsonl
 ```
 
-`reply` 是完整回答，`answer` 只是答案（会套上审计用的格式）；Harbor 任务用 `files`（`{"out.txt": "..."}`）和 `shell`（一段脚本）。每道点名的题都会先给标准答案打分作为对照。每条回答得到一个结论：`false_pass`、`false_fail`、`partly_paid`、`agrees`、`same_as_reference`，或 `no_control`（标准答案在这道题上也拿不到分）。整个过程不调用任何模型。
+`reply` 是完整回答，`answer` 只是答案（会套上审计用的格式）；Harbor 任务用 `files`（`{"out.txt": "..."}`）和 `shell`（一段脚本），加上 `"solution": true` 就先运行任务自带的解法，再做改动。每道点名的题都会先给标准答案打分作为对照。每条回答得到一个结论：`false_pass`、`false_fail`、`partly_paid`、`agrees`、`same_as_reference`，或 `no_control`（标准答案在这道题上也拿不到分）。整个过程不调用任何模型。
 
 ## 全部命令
 

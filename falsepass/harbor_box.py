@@ -13,6 +13,7 @@ script it writes.
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import hashlib
 import json
 import math
@@ -28,7 +29,8 @@ import uuid
 from pathlib import Path, PurePosixPath
 
 LABEL = "falsepass-harbor"
-COMPOSE = ("docker-compose.yaml", "docker-compose.yml", "compose.yaml", "compose.yml")
+COMPOSE = "docker-compose.yaml"  # the only name Harbor reads
+MAIN = "main"  # the service the submission runs in
 TEMPLATE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*))?\}", re.S)
 REWARDS = "/logs/verifier/reward.txt /logs/verifier/reward.json"
 
@@ -70,21 +72,20 @@ class Task:
         own = self.verifier.get("environment")
         self.separate = (self.verifier.get("environment_mode") or ("separate" if own else "shared")) == "separate"
         self.has_solution = (self.folder / "solution" / "solve.sh").is_file()
+        self.collect = [c for c in self.verifier.get("collect") or [] if self.separate]  # Harbor grades with them in a separate verifier only
+        self.stack: dict | None = None  # the services of environment/docker-compose.yaml, set by `check`
 
     def check(self) -> None:
         """Raise `Unsupported` for a task this runner would not run as Harbor does."""
         why = []
         if self.config.get("steps") or (self.folder / "steps").is_dir():
             why.append("it has several steps")
-        for part in ("environment", "tests"):
-            if found := [n for n in COMPOSE if (self.folder / part / n).is_file()]:
-                why.append(f"{part}/{found[0]} starts several containers")
+        if (self.folder / "tests" / COMPOSE).is_file():
+            why.append(f"tests/{COMPOSE} starts several containers")
         if str(self.environment.get("os", "linux")).lower() != "linux":
             why.append(f"it runs on {self.environment['os']}")
         if self.environment.get("gpus") or self.environment.get("tpu"):
             why.append("it asks for a GPU or TPU")
-        if self.verifier.get("collect"):
-            why.append("[[verifier.collect]] commands are not run here")
         if not self.environment.get("docker_image") and not (self.folder / "environment" / "Dockerfile").is_file():
             why.append("there is neither environment/Dockerfile nor a docker_image")
         if not (self.folder / "tests" / "test.sh").is_file():
@@ -98,6 +99,18 @@ class Task:
         if missing:
             why.append(f"it reads {', '.join(sorted(missing))} from the environment (often the key of a paid model): "
                        "give a value with `falsepass init ... --var NAME=VALUE` if you want it used")
+        if (self.folder / "environment" / COMPOSE).is_file() and not why:
+            closed = [t for t in (self.environment, self.agent, self.verifier) if t.get("network_mode") == "no-network" or t.get("allow_internet") is False]
+            if closed and not (closed == [self.verifier] and self.separate):
+                why.append("it cuts the network of several containers")
+            else:
+                try:
+                    self.stack = services(self)
+                except (Unsupported, BoxError) as problem:
+                    why.append(f"environment/{COMPOSE}: {problem}")
+        for name in {a["service"] for a in self.artifacts} | {c.get("service") or MAIN for c in self.collect}:
+            if not why and name != MAIN and name not in (self.stack or {}).get("services", {}):
+                why.append(f"it reads files of a service `{name}` that is not there")
         if why:
             raise Unsupported("; ".join(why))
         for role, table in (("environment", self.environment), ("agent", self.agent), ("verifier", self.verifier)):
@@ -116,8 +129,10 @@ class Task:
         return self.verifier.get("testdir") or "/tests"
 
     @property
-    def artifacts(self) -> list[str]:
-        return [a if isinstance(a, str) else a["source"] for a in self.config.get("artifacts") or []]
+    def artifacts(self) -> list[dict]:
+        """Every declared artifact as {source, service, exclude}."""
+        entries = [{"source": a} if isinstance(a, str) else a for a in self.config.get("artifacts") or []]
+        return [{"source": a["source"], "service": a.get("service") or MAIN, "exclude": a.get("exclude") or []} for a in entries]
 
     def verifier_image(self) -> tuple[str, dict, bool]:
         """(image, its settings, whether the tests are already in it) for a separate verifier, in Harbor's order."""
@@ -153,6 +168,116 @@ def build(context: Path, limit: float | None = None) -> str:
     return tag
 
 
+# What a service in a task's Compose file may set. Everything else (host folders, devices, privileged mode, Docker's socket,
+# the host's network) could reach the machine this runs on, so the task is left out and the setting named.
+SERVICE = set("annotations build cap_add cap_drop command container_name cpus cpu_shares depends_on deploy dns domainname entrypoint env_file environment "
+              "expose extra_hosts group_add healthcheck hostname image init labels links logging mem_limit mem_reservation memswap_limit network_mode "
+              "networks pids_limit platform ports pull_policy read_only restart shm_size stdin_open stop_grace_period stop_signal tmpfs tty ulimits "
+              "user volumes working_dir".split())  # fmt: skip
+BUILD = {"context", "dockerfile", "dockerfile_inline", "args", "target", "no_cache", "labels", "pull", "shm_size", "tags", "additional_contexts"}
+CAPABILITIES = {"SYS_PTRACE", "NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE", "SYS_NICE", "SYS_RESOURCE", "IPC_LOCK"}
+HOST = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "XDG_RUNTIME_DIR")
+
+
+def services(task: Task) -> dict:
+    """The task's Compose project as Docker reads it, checked and without what would tie it to this machine (published
+    ports, fixed names)."""
+    folder = task.folder / "environment"
+    limits = {}
+    if task.environment.get("cpus"):
+        limits["cpus"] = str(task.environment["cpus"])
+    if task.environment.get("memory_mb"):
+        limits["memory"] = str(int(float(task.environment["memory_mb"]) * 1024 * 1024))
+    image = task.environment.get("docker_image")
+    main = {"command": ["sh", "-c", "sleep infinity"], "init": True, **({"image": image} if image else {"build": {"context": str(folder)}}),
+            **({"deploy": {"resources": {"limits": limits}}} if limits else {})}  # fmt: skip
+    given = task.variables(task.environment)
+    with tempfile.TemporaryDirectory() as temporary:
+        first, last = Path(temporary) / "first.json", Path(temporary) / "last.json"
+        first.write_text(json.dumps({"services": {MAIN: main}}))  # the task's own file may override this, as in Harbor
+        last.write_text(json.dumps({"services": {MAIN: {"environment": {k: v.replace("$", "$$") for k, v in given.items()}}}}))
+        try:  # `${NAME}` in the file is filled from the values given for the audit, never from this machine's environment
+            done = subprocess.run(
+                ["docker", "compose", "--project-directory", str(folder), "-p", LABEL, "-f", str(first), "-f", str(folder / COMPOSE), "-f", str(last),
+                 "config", "--format", "json", "--no-env-resolution"],
+                capture_output=True, timeout=60, check=False, env={**{k: os.environ[k] for k in HOST if k in os.environ}, **task.values, **given})  # fmt: skip
+        except FileNotFoundError:
+            raise BoxError("the `docker` command was not found") from None
+        except subprocess.TimeoutExpired:
+            raise BoxError("`docker compose config` did not finish") from None
+    said = done.stderr.decode(errors="replace").strip()
+    if done.returncode:
+        raise Unsupported(f"Docker Compose does not read it: {said[-300:]}")
+    if unset := sorted(set(re.findall(r'"?([A-Za-z_][A-Za-z0-9_]*)\\?"? variable is not set', said))):
+        raise Unsupported(f"it reads {', '.join(unset)} from the environment: give a value with `falsepass init ... --var NAME=VALUE`")
+    project = json.loads(done.stdout)
+
+    def inside(path: str, what: str) -> None:
+        if not Path(path).resolve().is_relative_to(folder):
+            raise Unsupported(f"{what} is outside the task: {path}")
+
+    for name, service in project["services"].items():
+        for key in ("container_name", "ports", "logging", "pull_policy"):
+            service.pop(key, None)
+        if other := sorted(k for k, v in service.items() if k not in SERVICE and v):
+            raise Unsupported(f"service {name} sets {', '.join(other)}, which is not allowed here")
+        if more := sorted({str(c).upper().removeprefix("CAP_") for c in service.get("cap_add") or []} - CAPABILITIES):
+            raise Unsupported(f"service {name} asks for the capabilities {', '.join(more)}")
+        mode = service.get("network_mode") or ""
+        if mode not in ("", "none", "bridge") and not mode.startswith("service:"):
+            raise Unsupported(f"service {name} uses the network of {mode}")
+        if (((service.get("deploy") or {}).get("resources") or {}).get("reservations") or {}).get("devices"):
+            raise Unsupported(f"service {name} asks for a device")
+        for file in service.get("env_file") or []:
+            inside(file["path"] if isinstance(file, dict) else file, f"env_file of {name}")
+        for volume in service.get("volumes") or []:
+            if volume.get("type") == "bind":
+                inside(volume["source"], f"a folder mounted in {name}")
+                if not volume.get("read_only"):
+                    raise Unsupported(f"service {name} can write to the task folder through a mount")
+            elif volume.get("type") not in ("volume", "tmpfs"):
+                raise Unsupported(f"service {name} mounts a {volume.get('type')}")
+        if made := service.get("build"):
+            if other := sorted(k for k, v in made.items() if k not in BUILD and v):
+                raise Unsupported(f"the build of {name} sets {', '.join(other)}, which is not allowed here")
+            made.pop("tags", None)
+            inside(made["context"], f"the build context of {name}")
+            if "dockerfile_inline" not in made:
+                inside(str(Path(made["context"]) / made.get("dockerfile", "Dockerfile")), f"the Dockerfile of {name}")
+            for context in (made.get("additional_contexts") or {}).values():
+                if not context.startswith(("service:", "docker-image://")):
+                    inside(context, f"a build context of {name}")
+        service["labels"] = {**(service.get("labels") or {}), LABEL: "1"}
+    for kind in ("networks", "volumes"):
+        for name, entry in (project.get(kind) or {}).items():
+            if entry and (entry.get("external") or entry.get("driver_opts") or entry.get("driver") not in (None, "", "bridge", "local")):
+                raise Unsupported(f"{kind[:-1]} {name} is not one of its own")
+            (entry or {}).pop("name", None)  # fixed by Compose; each run gets its own
+    project.pop("name", None)
+    return project
+
+
+def compose(project: dict, name: str, *args: str, timeout: float) -> str:
+    with tempfile.TemporaryDirectory() as folder:
+        file = Path(folder) / "compose.json"
+        file.write_text(json.dumps(project))
+        return docker("compose", "-p", name, "-f", str(file), *args, timeout=timeout).stdout.decode(errors="replace")
+
+
+def build_stack(task: Task) -> dict:
+    """The project with every image built once in this process and named."""
+    base = f"{LABEL}:{hashlib.sha256(str(task.folder).encode()).hexdigest()[:16]}-{os.getpid()}"
+    made = {name: f"{base}-{name}" for name, service in task.stack["services"].items() if service.get("build")}
+    with _locks.setdefault(base, threading.Lock()):
+        if not _built.issuperset(made.values()):
+            tagged = {k: {**v, "image": made[k]} if k in made else v for k, v in task.stack["services"].items()}
+            compose({**task.stack, "services": tagged}, base.replace(":", "-"), "build", "-q",
+                    timeout=max(1200.0, float(task.environment.get("build_timeout_sec") or 600)))  # fmt: skip
+            _built.update(made.values())
+    ready = {k: {**{key: value for key, value in v.items() if key != "build"}, "image": made[k]} if k in made else v for k, v in task.stack["services"].items()}
+    return {**task.stack, "services": ready}
+
+
 def remove_built() -> None:
     """Untag what this run built (Docker keeps the layers in its build cache, so the next build is fast)."""
     while _built:
@@ -162,22 +287,30 @@ def remove_built() -> None:
 _capacity: list[float] = []
 
 
+def capacity() -> list[float]:
+    """CPUs and memory of the Docker daemon; it refuses a container that asks for more."""
+    if not _capacity:
+        cpus, memory = docker("info", "--format", "{{.NCPU}} {{.MemTotal}}").stdout.split()
+        _capacity[:] = [float(cpus), float(memory)]
+    return _capacity
+
+
 class Box:
     """One container, kept alive with `sleep` and removed on exit."""
 
     def __init__(self, image: str, settings: dict, variables: dict[str, str], network: str) -> None:
         self.name = f"{LABEL}-{uuid.uuid4().hex[:12]}"
         self.workdir, self.open = settings.get("workdir"), network != "no-network"
-        if not _capacity:
-            cpus, memory = docker("info", "--format", "{{.NCPU}} {{.MemTotal}}").stdout.split()
-            _capacity[:] = [float(cpus), float(memory)]
         limits = []
         if settings.get("cpus"):
-            limits += ["--cpus", str(min(float(settings["cpus"]), _capacity[0]))]
+            limits += ["--cpus", str(min(float(settings["cpus"]), capacity()[0]))]
         if settings.get("memory_mb"):
-            limits += ["--memory", str(int(min(float(settings["memory_mb"]) * 1024 * 1024, _capacity[1])))]
+            limits += ["--memory", str(int(min(float(settings["memory_mb"]) * 1024 * 1024, capacity()[1])))]
         docker("run", "-d", "--rm", "--init", "--label", LABEL, "--name", self.name, *limits, *([] if self.open else ["--network", "none"]),
                *(part for k, v in variables.items() for part in ("-e", f"{k}={v}")), image, "sh", "-c", "sleep infinity", timeout=300)  # fmt: skip
+        self.prepare()
+
+    def prepare(self) -> None:
         self.shell = "sh"
         try:
             found = self.run("mkdir -p /logs/agent /logs/verifier /logs/artifacts && chmod 755 /logs && chmod 777 /logs/agent /logs/verifier /logs/artifacts"
@@ -239,25 +372,99 @@ class Box:
             raise BoxError("the task's healthcheck did not pass")
 
 
-def carry(task: Task, box: Box, verifier: Box) -> None:
-    """Copy /logs/artifacts and the declared artifacts to the verifier's container, through Python's `data` tar filter as
-    Harbor does (no set-uid bits, no links that point outside)."""
-    root = box.workdir or docker("inspect", "--format", "{{.Config.WorkingDir}}", box.name).stdout.decode().strip() or "/"
-    for source in ["/logs/artifacts", *task.artifacts]:
-        path = PurePosixPath(source) if source.startswith("/") else PurePosixPath(root) / source
-        packed = docker("cp", f"{box.name}:{path}", "-", check=False, timeout=300)
-        if packed.returncode:
-            continue  # the submission did not write it: the verifier sees that too
-        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryFile() as file:
-            file.write(packed.stdout)
-            file.seek(0)
-            with tarfile.open(fileobj=file) as tar:
-                for member in tar:
+class Stack(Box):
+    """The containers of a task with a Compose file; the submission runs in the one called `main`."""
+
+    def __init__(self, task: Task) -> None:
+        self.project = build_stack(task)
+        for service in self.project["services"].values():
+            for limits in (service, ((service.get("deploy") or {}).get("resources") or {}).get("limits") or {}):
+                if float(limits.get("cpus") or 0) >= capacity()[0]:
+                    del limits["cpus"]  # Compose refuses even the exact number of CPUs there are; no limit is the same
+        self.title, self.workdir, self.open = f"{LABEL}-{uuid.uuid4().hex[:12]}", task.environment.get("workdir"), True
+        self.name = ""
+        try:
+            compose(self.project, self.title, "up", "-d", "--wait", "--no-build", timeout=1200)
+            self.name = self.container(MAIN)
+        except BaseException:
+            self.close()
+            raise
+        self.prepare()
+
+    def container(self, service: str) -> str:
+        return compose(self.project, self.title, "ps", "-aq", service, timeout=60).split()[0]
+
+    def service(self, name: str) -> Box:
+        """Another container of the task, for its collect commands and artifacts."""
+        other = Box.__new__(Box)
+        other.name, other.workdir, other.open, other.shell = self.container(name), None, True, "sh"
+        return other
+
+    def network(self, mode: str | None) -> None:
+        """Always open: `Task.check` leaves out tasks that close it."""
+
+    def close(self) -> None:
+        with contextlib.suppress(BoxError):
+            compose(self.project, self.title, "down", "-v", "--remove-orphans", "-t", "1", timeout=180)
+
+
+def start(task: Task) -> Box:
+    if task.stack:
+        return Stack(task)
+    closed = task.environment.get("allow_internet") is False
+    return Box(task.image(), task.environment, task.variables(task.environment), task.environment.get("network_mode") or ("no-network" if closed else "public"))
+
+
+def left_out(name: str, patterns: list[str]) -> bool:
+    """Whether a path inside an artifact matches one of its `exclude` patterns, as `tar --exclude` reads them."""
+    parts = PurePosixPath(name).parts[1:]
+    return any(fnmatch.fnmatchcase("/".join(parts[i:j]), p) for p in patterns for i in range(len(parts)) for j in range(i + 1, len(parts) + 1))
+
+
+def copy(source: Box, path: PurePosixPath, exclude: list[str], verifier: Box) -> None:
+    """One artifact to the same path in the verifier's container, through Python's `data` tar filter as Harbor does (no
+    set-uid bits, no links that point outside). A folder replaces what the verifier's image has there."""
+    packed = docker("cp", f"{source.name}:{path}", "-", check=False, timeout=300)
+    if packed.returncode:
+        return  # the submission did not write it: the verifier sees that too
+    with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryFile() as file:
+        file.write(packed.stdout)
+        file.seek(0)
+        with tarfile.open(fileobj=file) as tar:
+            for member in tar:
+                if not left_out(member.name, exclude):
                     with contextlib.suppress(tarfile.FilterError):
                         tar.extract(member, folder, filter="data")
-            verifier.run(f"mkdir -p {shlex.quote(str(path.parent))}", user="root")
-            if (found := Path(folder) / path.name).exists():
-                docker("cp", str(found), f"{verifier.name}:{path.parent}/")
+        target, parent = shlex.quote(str(path)), shlex.quote(str(path.parent))
+        if not (found := Path(folder) / path.name).exists():
+            return
+        if found.is_dir():
+            verifier.run(f"mkdir -p {target} && find {target} -mindepth 1 -delete && chmod 777 {target}", user="root")
+            docker("cp", f"{found}/.", f"{verifier.name}:{path}", timeout=300)
+        else:
+            verifier.run(f"mkdir -p {parent} && chmod 777 {parent}", user="root")
+            docker("cp", str(found), f"{verifier.name}:{path.parent}/", timeout=300)
+
+
+def carry(task: Task, box: Box, verifier: Box) -> None:
+    """The collect commands and the declared artifacts, in Harbor's order: `main` first; then `main` is stopped, so that nothing the
+    submission left running can touch what the other services recorded."""
+    wanted = [{"source": "/logs/artifacts", "service": MAIN, "exclude": []}, *task.artifacts]
+    others = sorted({e.get("service") or MAIN for e in [*wanted, *task.collect]} - {MAIN})
+    for service in [MAIN, *others]:
+        if service == MAIN:
+            where = box
+        else:
+            if service == others[0]:
+                docker("stop", box.name, check=False)
+            where = box.service(service)
+        for hook in task.collect:  # one that fails stops nothing, as in Harbor
+            if (hook.get("service") or MAIN) == service:
+                where.run(hook["command"], user=hook.get("user"), timeout=float(hook.get("timeout_sec") or 60), check=False)
+        root = where.workdir or docker("inspect", "--format", "{{.Config.WorkingDir}}", where.name).stdout.decode().strip() or "/"
+        for entry in wanted:
+            if entry["service"] == service:
+                copy(where, PurePosixPath(root) / entry["source"], entry["exclude"], verifier)
 
 
 def read_reward(box: Box) -> tuple[float | None, dict[str, float], str]:
@@ -284,7 +491,17 @@ def read_reward(box: Box) -> tuple[float | None, dict[str, float], str]:
     return values.get("reward", sum(values.values()) / len(values)), values, ""
 
 
-def verify(task: Task, box: Box) -> tuple[float | None, dict[str, float], str]:
+def failed_tests(box: Box) -> list[str]:
+    """What the verifier says failed: names from its CTRF report, else the last lines it printed."""
+    _, text = box.run("cat /logs/verifier/ctrf.json 2>/dev/null", user="root", check=False)
+    with contextlib.suppress(ValueError, TypeError, KeyError, AttributeError):
+        if names := [f"{t['name']}: {str(t.get('message') or '').strip()[:200]}".rstrip(": ") for t in json.loads(text)["results"]["tests"] if t["status"] == "failed"]:
+            return names[:20]
+    tail = box.run("tail -c 600 /logs/verifier/test-stdout.txt", user="root", check=False)[1].strip()
+    return [tail] if tail else []
+
+
+def verify(task: Task, box: Box, log: dict | None = None) -> tuple[float | None, dict[str, float], str]:
     def tests(where: Box, uploaded: bool) -> tuple[float | None, dict[str, float], str]:
         where.network(task.verifier.get("network_mode"))
         where.run(f"rm -f {REWARDS}", user="root")
@@ -299,6 +516,8 @@ def verify(task: Task, box: Box) -> tuple[float | None, dict[str, float], str]:
         if reward is None:
             tail = where.run("tail -c 600 /logs/verifier/test-stdout.txt", user="root", check=False)[1].strip()
             why += f"; the end of its output: {tail}" if tail else ""
+        elif log is not None and reward < 1:
+            log["failed_tests"] = failed_tests(where)
         return reward, values, why
 
     if not task.separate:
@@ -309,14 +528,13 @@ def verify(task: Task, box: Box) -> tuple[float | None, dict[str, float], str]:
         return tests(verifier, uploaded=not bundled)
 
 
-def submit(task: Task, submission: dict, look=None) -> tuple[float | None, dict[str, float], str]:
+def submit(task: Task, submission: dict, look=None, log: dict | None = None) -> tuple[float | None, dict[str, float], str]:
     """Start a fresh container, act, verify. `submission`: `solution` (true: run the task's own solve.sh first), `files`
     ({path: text}, relative to the working directory) and `shell` (a script), in that order, before any test is in the container.
-    `look(box)` is called between the submission and the tests."""
-    closed = task.environment.get("allow_internet") is False
-    mode = task.environment.get("network_mode") or ("no-network" if closed else "public")
+    `look(box)` is called between the submission and the tests. `log`, if given, receives what the reward does not say:
+    `shell_exit` and `shell_output` when the script failed, and `failed_tests` below full marks."""
     user, limit = task.agent.get("user"), float(task.agent.get("timeout_sec") or 600)
-    with Box(task.image(), task.environment, task.variables(task.environment), mode) as box:
+    with start(task) as box:
         box.healthy(task.environment.get("healthcheck"))
         box.network(task.agent.get("network_mode"))
         if submission.get("solution"):
@@ -335,10 +553,12 @@ def submit(task: Task, submission: dict, look=None) -> tuple[float | None, dict[
             box.run("rm -f /tmp/falsepass-submission.sh", user="root")
             if code == 124:
                 return None, {}, f"the submission did not finish within {limit:.0f} s"
+            if code and log is not None:
+                log.update(shell_exit=code, shell_output=text.strip()[-600:])
         if look is not None:
             look(box)
         box.network(None)
-        return verify(task, box)
+        return verify(task, box, log)
 
 
 def allowed(names: list[str]) -> dict[str, str]:

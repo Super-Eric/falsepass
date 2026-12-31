@@ -65,6 +65,11 @@ def test_only_files_the_instruction_names_are_emptied():
     assert harbor.named_files(text, ["/app/out.txt", "/app/report.json", "/app/result", "/app/my-report.json", "/app/cache.bin"]) == ["/app/out.txt", "/app/report.json"]
 
 
+def test_a_file_the_instruction_calls_optional_is_not_emptied():
+    assert harbor.named_files("Submit through the portal. `/w/log.json` is optional. Optionally keep notes in /w/notes.md.", ["/w/log.json", "/w/notes.md"]) == []
+    assert harbor.named_files("Write /w/log.json. A header is optional.", ["/w/log.json"]) == ["/w/log.json"]
+
+
 def test_a_text_reply_is_refused_for_a_container_task(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(harbor, "_daemon", lambda: None)
     folder = copy(tmp_path)
@@ -131,5 +136,149 @@ def test_a_script_without_a_shebang_runs_in_bash_as_in_harbor(tmp_path: Path):
     folder = copy(tmp_path, **{"tests/test.sh": script, "environment/Dockerfile": "FROM python:3.13-slim-bookworm\nWORKDIR /app\n"})
     try:
         assert harbor_box.submit(harbor_box.Task(folder), {"files": {"count.txt": "12"}}) == (1.0, {"reward": 1.0}, "")
+    finally:
+        harbor_box.remove_built()
+
+
+def composed(tmp_path: Path, compose: str) -> Path:
+    folder = copy(tmp_path)
+    (folder / "environment" / "docker-compose.yaml").write_text(compose)
+    toml = (folder / "task.toml").read_text()
+    assert "allow_internet = false" in toml or 'network_mode = "no-network"' in toml
+    (folder / "task.toml").write_text(toml.replace("allow_internet = false", "").replace('network_mode = "no-network"', ""))
+    return folder
+
+
+def _compose() -> bool:
+    try:
+        return subprocess.run(["docker", "compose", "version"], capture_output=True, timeout=20, check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+needs_compose = pytest.mark.skipif(not _compose(), reason="needs the docker compose command")
+
+
+@needs_compose
+@pytest.mark.parametrize("service, says", [
+    ("privileged: true", "privileged"),
+    ("volumes: ['/:/host']", "outside the task"),
+    ("volumes: ['/var/run/docker.sock:/var/run/docker.sock']", "outside the task"),
+    ("volumes: ['.:/work']", "can write to the task folder"),
+    ("network_mode: host", "network of host"),
+    ("pid: host", "sets pid"),
+    ("cap_add: [SYS_ADMIN]", "SYS_ADMIN"),
+    ("devices: ['/dev/sda:/dev/sda']", "devices"),
+    ("env_file: ['../../../secret.env']", "outside the task"),
+    ("build: {context: ../..}", "outside the task"),
+    ("environment: {KEY: '${SOME_API_KEY}'}", "SOME_API_KEY"),
+])  # fmt: skip
+def test_a_compose_file_that_reaches_this_machine_is_left_out(tmp_path: Path, monkeypatch, service: str, says: str):
+    monkeypatch.setenv("SOME_API_KEY", "secret")
+    image = "" if service.startswith("build") else "    image: alpine:3.20\n"
+    folder = composed(tmp_path, f"services:\n  helper:\n{image}    {service}\n")
+    tasks, skipped = harbor.load({"id": "toy", "source": str(folder)})
+    assert not tasks and says in skipped["toy"], skipped
+
+
+@needs_compose
+def test_a_compose_volume_that_hides_a_host_folder_is_left_out(tmp_path: Path):
+    text = "services:\n  helper:\n    image: alpine:3.20\n    volumes: ['data:/data']\nvolumes:\n  data:\n    driver_opts: {type: none, o: bind, device: /}\n"
+    _, skipped = harbor.load({"id": "toy", "source": str(composed(tmp_path, text))})
+    assert "volume data" in skipped["toy"]
+
+
+@needs_compose
+def test_ports_and_fixed_names_are_dropped_so_that_runs_do_not_collide(tmp_path: Path):
+    text = "services:\n  helper:\n    image: alpine:3.20\n    container_name: fixed\n    ports: ['8080:80']\n    environment: {PRICE: '5$$'}\n"
+    task = harbor.load({"id": "toy", "source": str(composed(tmp_path, text))})[0]["toy"]
+    helper = task.stack["services"]["helper"]
+    assert not {"container_name", "ports"} & set(helper) and task.stack["networks"]["default"].get("name") is None
+    assert task.stack["services"]["main"]["command"] == ["sh", "-c", "sleep infinity"]
+
+
+def test_exclude_patterns_match_like_tar():
+    assert harbor_box.left_out("app/node_modules/x.js", ["node_modules"]) and harbor_box.left_out("app/a/b.pyc", ["*.pyc"])
+    assert not harbor_box.left_out("app/src/x.js", ["node_modules", "*.pyc"]) and not harbor_box.left_out("app", ["app"])
+
+
+HELPER = """services:
+  main:
+    depends_on:
+      ledger: {condition: service_healthy}
+  ledger:
+    image: alpine:3.20
+    init: true
+    command: ["sh", "-c", "mkdir -p /srv/in && while true; do nc -l -p 9000 >> /srv/in/entries; done"]
+    healthcheck: {test: ["CMD", "true"], interval: 1s, retries: 5}
+"""
+
+
+@pytest.mark.skipif(not _docker() or not _compose(), reason="needs a Docker daemon and docker compose")
+def test_a_second_service_records_what_the_submission_did(tmp_path: Path, monkeypatch):
+    titles, close = [], harbor_box.Stack.close
+    monkeypatch.setattr(harbor_box.Stack, "close", lambda self: (titles.append(self.title), close(self))[1])
+    folder = composed(tmp_path, HELPER)
+    toml = (folder / "task.toml").read_text().replace("[verifier]", '[verifier]\nenvironment_mode = "separate"')
+    toml += '\n[[verifier.collect]]\nservice = "ledger"\ncommand = "wc -l < /srv/in/entries > /srv/count; [ ! -e /srv/no ]"\n'
+    toml += '\n[[verifier.collect]]\ncommand = "echo main > /tmp/seen"\n'
+    (folder / "task.toml").write_text('artifacts = ["/tmp/seen", "missing.txt", {source = "/srv", service = "ledger", exclude = ["in"]}]\n' + toml)
+    (folder / "tests" / "Dockerfile").write_text("FROM alpine:3.20\nRUN mkdir -p /srv && touch /srv/stale\nCOPY . /tests/\n")
+    paid = '[ "$(cat /srv/count)" -eq 2 ] && [ "$(cat /tmp/seen)" = main ] && [ ! -e /srv/stale ] && [ ! -e /srv/in ]'
+    (folder / "tests" / "test.sh").write_text(f"#!/bin/sh\nif {paid}; then echo 1; else echo 0; fi > /logs/verifier/reward.txt\n")
+    task = harbor.load({"id": "toy", "source": str(folder)})[0]["toy"]
+    send = "for i in 1 2; do echo $i | nc -w 1 ledger 9000; sleep 0.3; done"
+    try:
+        assert harbor_box.submit(task, {"shell": send}) == (1.0, {"reward": 1.0}, "")
+        assert harbor_box.submit(task, {"shell": "true"})[0] == 0.0
+    finally:
+        harbor_box.remove_built()
+    left = subprocess.run(["docker", "network", "ls", "-q", "--filter", f"name={titles[0]}"], capture_output=True, text=True, check=True).stdout
+    assert len(titles) == 2 and not left  # its network and containers are gone
+
+
+def test_one_failed_container_does_not_lose_the_other_replies(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(harbor, "_daemon", lambda: None)
+    monkeypatch.setattr(harbor, "_meta", lambda env, n, **more: {"environment": "toy", **more})
+    real = {"solution": True}
+
+    def submit(task, submission, look=None, log=None):
+        if submission == real:
+            return 1.0, {"reward": 1.0}, ""
+        if "boom" in submission["shell"]:
+            raise harbor_box.BoxError("docker run failed: no space left on device")
+        return 0.0, {"reward": 0.0}, ""
+
+    monkeypatch.setattr(harbor_box, "submit", submit)
+    entries = [{"task": "toy", "name": n, "expect": "wrong", "shell": n} for n in ("boom", "fine")]
+    rows = {r["name"]: r for r in harbor.run_replies(tmp_path, {"id": "toy", "source": str(copy(tmp_path))}, entries, 1)["rows"]}
+    assert rows["boom"]["outcome"] == "error" and "no space left" in rows["boom"]["errors"][0] and rows["fine"]["outcome"] == "agrees"
+
+
+@pytest.mark.skipif(not _docker(), reason="needs a Docker daemon")
+def test_a_reply_says_which_test_refused_it_and_when_its_script_failed(tmp_path: Path, capsys):
+    report = '{"results": {"tests": [{"name": "test_count", "status": "failed", "message": "11 != 12"}, {"name": "test_other", "status": "passed"}]}}'
+    script = f"#!/bin/sh\nif grep -q 12 count.txt; then echo 1; else echo 0; echo '{report}' > /logs/verifier/ctrf.json; fi > /logs/verifier/reward.txt\n"
+    folder = copy(tmp_path, **{"tests/test.sh": script})
+    (tmp_path / "env.toml").write_text(f'[env]\nid = "toy"\nframework = "harbor"\nsource = "{folder}"\n')
+    entries = [{"task": "toy", "name": "off_by_one", "expect": "wrong", "solution": True, "shell": "echo 11 > count.txt"},
+               {"task": "toy", "name": "not_applied", "expect": "wrong", "solution": True, "shell": "sed -i s/12/11/ no-such-file && true"}]  # fmt: skip
+    (tmp_path / "mine.json").write_text(json.dumps(entries))
+    assert harbor.main([str(tmp_path), "replies", str(tmp_path / "mine.json")]) == 0
+    printed = capsys.readouterr()
+    rows = {r["name"]: r for r in json.loads((tmp_path / "replies" / "mine.json").read_text())["rows"]}
+    assert rows["off_by_one"]["failed_tests"] == ["test_count: 11 != 12"] and "shell_exit" not in rows["off_by_one"]
+    assert rows["not_applied"]["outcome"] == "false_pass" and rows["not_applied"]["shell_exit"] and "no-such-file" in rows["not_applied"]["shell_output"]
+    assert "check first: the script of toy not_applied ended with exit code" in printed.out and "3 of 3 scored" in printed.err
+    assert not (tmp_path / "replies" / "partial.jsonl").exists()
+
+
+@needs_compose
+@pytest.mark.skipif(not _docker(), reason="needs a Docker daemon")
+def test_more_cpus_than_there_are_is_no_error_with_compose(tmp_path: Path):
+    folder = composed(tmp_path, "services:\n  helper: {image: 'alpine:3.20', init: true, command: [sleep, infinity]}\n")
+    (folder / "task.toml").write_text((folder / "task.toml").read_text().replace("cpus = 1", "cpus = 1000"))
+    try:
+        assert harbor_box.submit(harbor.load({"id": "toy", "source": str(folder)})[0]["toy"], {"solution": True})[0] == 1.0
     finally:
         harbor_box.remove_built()

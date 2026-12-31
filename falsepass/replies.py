@@ -13,10 +13,11 @@ from the caller (a person or an agent); falsepass runs them and adds the control
 
 `reply` is the whole reply (text, or a list of assistant messages played turn by turn);
 `answer` is only the answer, written in the format the audit uses. `expect` is what the
-caller says the reply is. The reference is scored on every task named, as the control: where
+caller says the reply is. A Harbor task takes `files` ({path: text}) and `shell` (a script) in place of
+`reply`, and `"solution": true` to run the task's own solution before them. The reference is scored on every task named, as the control: where
 it is not paid either, a refused correct reply says nothing about that reply.
 
-Results go to `audits/<env>/replies/`; the stored audit is not touched.
+Results go to `audits/<env>/replies/` (`latest.json`, and a copy named after the file); the stored audit is not touched.
 `falsepass repro <env> --replies --run` replays the disagreements without falsepass.
 """
 
@@ -326,6 +327,14 @@ def finish(folder: Path, meta: dict[str, Any], rows: list[dict[str, Any]], resul
     return _store({"meta": meta, "counts": counts, "rows": rows, "results": results}, folder, "latest.json")
 
 
+def keep_as(payload: dict[str, Any], stem: str) -> None:
+    """A copy named after the caller's file: the next run overwrites latest.json."""
+    if stem not in ("latest", "completions", "tasks", "input"):
+        copy = Path(payload["file"]).with_name(f"{stem}.json")
+        copy.write_text(Path(payload["file"]).read_text())
+        payload["file"] = str(copy)
+
+
 def digest(payload: dict[str, Any], chars: int = 600) -> dict[str, Any]:
     """The result without what only repro reads; replies cut to `chars`."""
     def short(row: dict[str, Any]) -> dict[str, Any]:
@@ -339,7 +348,7 @@ def digest(payload: dict[str, Any], chars: int = 600) -> dict[str, Any]:
     found = {r["outcome"] for r in read_first}
     return {"meta": meta, "counts": payload["counts"], "outcomes": {k: v for k, v in OUTCOMES.items() if k in found},
             "disagreements": [short(r) for r in read_first],
-            "agrees": [f"{r['task']} {r['name']}" for r in payload["rows"] if r["outcome"] == "agrees"], "file": payload["file"]}  # fmt: skip
+            "agrees": [f"{r['task']} {r['name']}" + (f" (failed: {r['failed_tests'][0][:120]})" if r.get("failed_tests") else "") for r in payload["rows"] if r["outcome"] == "agrees"], "file": payload["file"]}  # fmt: skip
 
 
 def describe(payload: dict[str, Any]) -> str:
@@ -355,7 +364,12 @@ def describe(payload: dict[str, Any]) -> str:
         score = "no score" if row.get("score") is None else f"{row['score']:g}"
         lines.append(f"  {row['outcome']:17} {row['task']} {row['name']}: said {row['expect']}, earns {score}{beside}"
                      + (f"\n{'':20}why: {row['why']}" if row.get("why") else "")
-                     + (f"\n{'':20}{row['errors'][0][:200]}" if row.get("errors") else ""))  # fmt: skip
+                     + (f"\n{'':20}{row['errors'][0][:200]}" if row.get("errors") else "")
+                     + (f"\n{'':20}failed: {'; '.join(row['failed_tests'])[:300]}" if row.get("failed_tests") else ""))  # fmt: skip
+    for row in payload["rows"]:
+        if row.get("shell_exit"):
+            lines.append(f"  check first: the script of {row['task']} {row['name']} ended with exit code {row['shell_exit']}, so its change may not be there: "
+                         f"{row['shell_output'][-200:]}")  # fmt: skip
     for said, counts in payload["counts"].items():
         if counts:
             lines.append(f"said {said}: " + ", ".join(f"{n} {name}" for name, n in counts.items()))
@@ -399,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, indent=1, default=str) if args.json else describe_tasks(payload))
         else:
             payload = run(args.audit_dir.resolve(), read(args.file), args.seed, max(1, args.jobs))
+            keep_as(payload, args.file.stem)
             print(json.dumps(digest(payload), indent=1, default=str) if args.json else describe(payload))
     except (RuntimeError, OSError) as problem:
         print(f"falsepass: {problem}", file=sys.stderr)

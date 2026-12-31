@@ -428,16 +428,28 @@ must be paid in full (H0) and earn the same in a second container (H2), an untou
 empty output files must earn nothing (H1), and the solution with a file the instruction names
 emptied must earn less (H3). Then write submissions with `falsepass_replies`:
 `{"task": "my-task", "name": "...", "expect": "wrong", "files": {"out.csv": "..."}}` and/or
-`"shell": "..."`, run as the task's agent user in its working directory.
+`"shell": "..."`, run as the task's agent user in its working directory. With `"solution": true` the
+task's own solution runs first: the simplest way to a submission that is right except for one thing.
+
+- Below full marks a row has `failed_tests` (from the verifier's CTRF report, or its last lines): make
+  sure a refusal has the cause you meant. `shell_exit` with `shell_output` means that your script
+  ended with an error, so the change may not be there: a `false_pass` with it proves nothing.
 
 - As in Harbor, the tests are copied in only after the submission has ended, and only the control
   sees `solution/`. Separate verifier containers and declared artifacts are supported.
-- Left out, with the reason in a load note: tasks with several steps, Compose files, GPUs, Windows,
-  `[[verifier.collect]]`, and tasks that read a variable such as an API key from the environment.
+- A task with `environment/docker-compose.yaml` runs with all its services (needs the
+  `docker compose` command); the submission runs in `main`. `[[verifier.collect]]` commands and
+  artifacts of other services work as in Harbor: `main` is stopped before the others are read.
+- Left out, with the reason in a load note: tasks with several steps, GPUs, Windows, a Compose file
+  next to the tests or together with a closed network, and tasks that read a variable such as an API
+  key from the environment. A Compose file that could reach your machine is left out too: host
+  folders it can write to or that lie outside the task, devices, privileged mode, the host's
+  network. Published ports are dropped.
   Nothing is taken from your shell: a verifier that calls a paid model runs only after
   `init --var NAME=VALUE`.
 - A host allowlist (`network_mode = "allowlist"`) is not enforced here; the network is left open.
 - The task's Dockerfile and scripts run in Docker on your machine: read a task you do not trust first.
+- When Docker itself fails on one submission, that reply is an `error` and the others still count.
 - `reach`, `rollout`, `propose` and `verify-fix` do not apply. To check a patch, run
   `falsepass audit <env> --source <patched copy>`.
 

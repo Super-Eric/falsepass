@@ -242,7 +242,8 @@ falsepass replies environment mine.jsonl
 ```
 
 `reply` is the whole reply, `answer` only the answer (put into the format the audit uses);
-a Harbor task takes `files` (`{"out.txt": "..."}`) and `shell` (a script). The reference is
+a Harbor task takes `files` (`{"out.txt": "..."}`) and `shell` (a script), and
+`"solution": true` to run the task's own solution before them. The reference is
 scored on every task named, as the control. Each reply gets an outcome: `false_pass`,
 `false_fail`, `partly_paid`, `agrees`, `same_as_reference`, or `no_control` where the
 reference is not paid either. No model is called: whoever writes the replies is the reader.

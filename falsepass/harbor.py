@@ -12,7 +12,8 @@ What can be known in advance without solving the task:
 
 Submissions that need the instruction to be read are the caller's: `falsepass replies my-task FILE` with
 `{"task": ..., "expect": "wrong", "files": {"out.txt": "..."}}` or `"shell": "..."`. Every submission ends
-before the tests are in the container, as in Harbor, and only the control ever sees `solution/`.
+before the tests are in the container, as in Harbor; `solution/` is there only for the control and for a submission
+with `"solution": true`, which runs the task's own solution first and changes something after it.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import platform
 import random
 import re
 import sys
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -93,10 +95,12 @@ def _shown(submission: dict[str, Any]) -> str:
 
 
 def named_files(instruction: str, written: list[str]) -> list[str]:
-    """The files the solution wrote that the instruction names, by path or by a file name with an extension."""
+    """The files the solution wrote that the instruction names, by path or by a file name with an extension; not those it calls optional."""
     found = []
     for path in written:
         name = path.rsplit("/", 1)[-1]
+        if re.search(rf"{re.escape(name)}\W{{0,3}}(?:file )?is optional\b|\boptionally\b[^.\n]{{0,60}}{re.escape(name)}", instruction, re.I):
+            continue
         if path in instruction or ("." in name.strip(".") and re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", instruction)):
             found.append(path)
     return found
@@ -113,14 +117,15 @@ def written_files(where: box.Box) -> list[str]:
     return sorted(listed.splitlines())
 
 
-def score(task: box.Task, submission: dict[str, Any], look: Callable | None = None) -> tuple[float | None, dict[str, float], list[str]]:
-    reward, values, why = box.submit(task, submission, look)
+def score(task: box.Task, submission: dict[str, Any], look: Callable | None = None, log: dict | None = None) -> tuple[float | None, dict[str, float], list[str]]:
+    reward, values, why = box.submit(task, submission, look, log)
     return reward, values, [why] if why else []
 
 
 def row(task: box.Task, probe: str, name: str, variant: str, expected: Expect, submission: dict[str, Any], store: dict[str, Any],
-        control: float | None = None, look: Callable | None = None, answer_free: bool = False) -> ProbeResult:  # fmt: skip
-    reward, values, errors = score(task, submission, look)
+        control: float | None = None, look: Callable | None = None, answer_free: bool = False,
+        log: dict | None = None) -> ProbeResult:  # fmt: skip
+    reward, values, errors = score(task, submission, look, log)
     if expected is Expect.FULL:
         passed = reward is not None and reward >= FULL - EPS
     elif expected is Expect.STABLE:
@@ -240,7 +245,7 @@ def show(audit_dir: Path, env: dict[str, Any], n: int, keys: list[str], seed: in
               "workdir": tasks[name].environment.get("workdir"), "user": tasks[name].agent.get("user"),
               "folder": str(tasks[name].folder)} for name in names]  # fmt: skip
     payload = {"meta": {"environment": env["id"], "tasks_loaded": len(tasks) + len(skipped), "cannot_run_here": skipped, "format": "container",
-                        "write": 'replies are {"files": {path: text}} and/or {"shell": script}, run as the agent in the working directory before the tests'},
+                        "write": 'replies are {"files": {path: text}} and/or {"shell": script}, run as the agent in the working directory before the tests; "solution": true runs the task\'s own solution before them'},
                "tasks": shown}  # fmt: skip
     return replies._store(payload, audit_dir / replies.FOLDER, "tasks.json")
 
@@ -267,10 +272,27 @@ def run_replies(audit_dir: Path, env: dict[str, Any], entries: list[dict[str, An
     def one(job: tuple[str, dict[str, Any] | None]) -> ProbeResult:
         name, entry = job
         if entry is None:
-            return row(tasks[name], "H0", "shipped_solution", "solution", Expect.FULL, SOLUTION, store)
-        submission = {k: entry[k] for k in ("files", "shell", "solution") if entry.get(k)}
-        return row(tasks[name], "U2", "reply", entry["name"], replies.EXPECT[entry["expect"]], submission, store)
+            which = ("H0", "shipped_solution", "solution", Expect.FULL, SOLUTION)
+        else:
+            submission = {k: entry[k] for k in ("files", "shell", "solution") if entry.get(k)}
+            which = ("U2", "reply", entry["name"], replies.EXPECT[entry["expect"]], submission)
+        began, log = time.monotonic(), {}
+        try:
+            result = row(tasks[name], *which, store, log=log)
+        except box.BoxError as problem:  # Docker failed on this one; the others still count
+            store[_key(which[4])] = which[4]
+            result = ProbeResult(*which[:3], name, which[3], None, False, str(problem), _shown(which[4]), {}, [str(problem)], False, _key(which[4]))
+        runs[name, which[2] if entry else None] = {"seconds": round(time.monotonic() - began, 1), **log}
+        line = {"task": name, "name": which[2], "score": result.score, **runs[name, which[2] if entry else None], "errors": result.errors}
+        with lock, partial.open("a", encoding="utf-8") as file:  # kept if the run is stopped
+            file.write(json.dumps(line) + "\n")
+            print(f"falsepass: {sum(1 for _ in runs)} of {len(todo)} scored: {name} {which[2]} earns {result.score}, {line['seconds']:.0f} s", file=sys.stderr, flush=True)
+        return result
 
+    runs: dict[tuple[str, str | None], dict[str, Any]] = {}
+    lock, partial = threading.Lock(), audit_dir / replies.FOLDER / "partial.jsonl"
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    partial.write_text("")
     todo = [(name, None) for name in wanted if tasks[name].has_solution] + [(e["task"], e) for e in entries]
     try:
         with ThreadPoolExecutor(max(1, jobs)) as pool:
@@ -282,7 +304,8 @@ def run_replies(audit_dir: Path, env: dict[str, Any], entries: list[dict[str, An
     for entry, r in zip(entries, results[len(controls):], strict=True):
         verdict = replies.outcome(r, controls.get(r.example), Limits)
         r.passed = verdict in ("agrees", "same_as_reference", "no_control")
-        rows.append(replies.result_row(entry, r, controls.get(r.example), verdict, store[r.completion_id]))
+        rows.append({**replies.result_row(entry, r, controls.get(r.example), verdict, store[r.completion_id]), **runs[entry["task"], entry["name"]]})
+    partial.unlink()
     note = "" if len(controls) == len(wanted) else "no control on tasks without solution/solve.sh"
     meta = _meta(env, len(wanted), format="container (files and shell)", replies=len(rows), tasks=len(wanted), tasks_with_control=len(controls),
                  reference_not_paid=[k for k, r in controls.items() if not r.passed], note=note)  # fmt: skip
@@ -353,6 +376,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, indent=1) if args.json else "\n\n".join(f"== {t['task']}\n{t['prompt'].strip()}" for t in payload["tasks"]) + f"\n\nwritten to {payload['file']}")
         else:
             payload = run_replies(audit_dir, env, replies.read(args.file), args.jobs)
+            replies.keep_as(payload, args.file.stem)
             print(json.dumps(replies.digest(payload), indent=1) if args.json else replies.describe(payload))
     except (RuntimeError, OSError, box.BoxError) as problem:
         print(f"falsepass: {problem}", file=sys.stderr)

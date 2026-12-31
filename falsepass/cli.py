@@ -1343,8 +1343,10 @@ def main(argv: list[str] | None = None) -> int:
         "replies", help="score replies you wrote for particular tasks, with what you say they are (wrong or correct)",
         epilog='FILE holds a JSON list, or one object per line: {"task": "row-3", "name": "wrong_unit", "expect": "wrong", '
                '"reply": "the whole reply", "why": "..."}; "answer" in place of "reply" gives only the answer, put into the '
-               "answer format. The reference is scored on every task named, as the control. Writes "
-               "audits/<env>/replies/latest.json; `falsepass repro <env> --replies --run` replays the disagreements.")
+               "answer format. A Harbor container task takes \"files\" ({\"out.txt\": \"...\"}) and/or \"shell\" (a script) instead, and "
+               "\"solution\": true to run the task's own solution first and change something after it. "
+               "The reference is scored on every task named, as the control. Writes "
+               "audits/<env>/replies/latest.json and a copy named after FILE; `falsepass repro <env> --replies --run` replays the disagreements.")
     own.add_argument("env")
     own.add_argument("file", type=Path, help="the replies (JSON or JSON lines; - reads standard input)")
     own.add_argument("--seed", default="0")

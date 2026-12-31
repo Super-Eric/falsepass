@@ -695,7 +695,8 @@ def build():
                           replies: Annotated[list[dict[str, Any]], _arg(
                               'one object per reply: {"task": "row-3", "name": "wrong_unit", "expect": "wrong" or "correct", "reply": "the '
                               'whole reply" (or a list of assistant messages), "why": "one line"}; "answer" in place of "reply" gives only '
-                              "the answer, put into the answer format")],
+                              "the answer, put into the answer format. A Harbor container task takes \"files\" ({\"out.txt\": \"...\"}) "
+                              "and/or \"shell\" (a script) instead, and \"solution\": true to run the task's own solution before them")],
                           source: Annotated[str, _arg("score with this patched copy of the environment (relative to workdir)")] = "",
                           wait: Wait = 45, workdir: Workdir = ".", offline: Offline = False) -> Any:  # fmt: skip
         """Score replies you wrote for particular tasks with the environment's own grader. The
@@ -707,8 +708,9 @@ def build():
         reference is scored on every task named, as the control. Returns `disagreements` with an
         outcome each: false_pass (wrong, paid as much as the reference), false_fail (correct, paid
         less), partly_paid, no_control (the reference is not paid either). A disagreement is a
-        lead: read your reply against the task again, then falsepass_repro with replies=true.
-        Runs in the background like falsepass_audit."""
+        lead: read your reply against the task again, then falsepass_repro with replies=true. On a
+        Harbor task look at `failed_tests` and `shell_exit` too: a script that ended with an error may
+        have changed nothing. Runs in the background like falsepass_audit."""
         from falsepass import replies as written
 
         folder = _audit_dir(workdir, env)
