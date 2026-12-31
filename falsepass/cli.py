@@ -1357,6 +1357,9 @@ def main(argv: list[str] | None = None) -> int:
     drafted = sub.add_parser("draft", help="write REPORT.draft.md: candidate findings for manual review")
     drafted.add_argument("env")
     over = sub.add_parser("overview", help="one table over every audited environment")
+    over.add_argument("audits", nargs="*", metavar="AUDIT", help="with --by-probe: only these (names under audits/, or paths)")
+    over.add_argument("--by-probe", action="store_true", help="instead: which probe rows failed in which audits, and what your own replies showed in each")
+    over.add_argument("--json", action="store_true", help="with --by-probe: machine-readable")
     over.add_argument("-o", "--output", type=Path)
     box = sub.add_parser("container", help="probe a container task by writing its key, and mutations of it, as the output file (Docker)")
     box.add_argument("env")
@@ -1471,9 +1474,19 @@ def main(argv: list[str] | None = None) -> int:
         return mcp_server.main()
 
     if args.command == "overview":
-        from falsepass import draft
+        from falsepass import across, draft
 
-        table = draft.overview(Path("audits"))
+        if not args.by_probe and (args.json or args.audits):
+            parser.error("overview: --json and names of audits go with --by-probe")
+        if args.by_probe:
+            try:
+                view = across.by_probe(across.folders(args.audits, Path("audits")))
+            except RuntimeError as problem:
+                print(f"falsepass: {problem}", file=sys.stderr)
+                return 2
+            table = json.dumps(view, indent=1) if args.json else across.describe(view)
+        else:
+            table = draft.overview(Path("audits"))
         if args.output:
             args.output.write_text(table)
         print(table)

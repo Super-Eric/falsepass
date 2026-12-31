@@ -44,7 +44,6 @@ def test_init_recognises_a_task_and_a_folder_of_tasks(tmp_path: Path, monkeypatc
 
 
 @pytest.mark.parametrize("toml, says", [
-    ('[[steps]]\nname = "a"', "several steps"),
     ('[verifier.env]\nKEY = "${SOME_API_KEY}"', "SOME_API_KEY"),
 ])  # fmt: skip
 def test_a_task_that_cannot_run_here_is_left_out_with_the_reason(tmp_path: Path, monkeypatch, toml: str, says: str):
@@ -119,12 +118,13 @@ def test_a_separate_verifier_sees_the_artifacts_and_nothing_else(tmp_path: Path)
 
 @pytest.mark.skipif(not _docker(), reason="needs a Docker daemon")
 def test_no_reward_is_not_agreement_and_one_unsupported_task_stops_nothing(tmp_path: Path):
-    copy(tmp_path / "set", "steps", toml='[[steps]]\nname = "a"')
+    gpu = copy(tmp_path / "set", "gpu")
+    (gpu / "task.toml").write_text((gpu / "task.toml").read_text().replace("[environment]", "[environment]\ngpus = 1"))
     crashing = copy(tmp_path / "set", "crashing", **{"tests/test.sh": "#!/bin/sh\necho went wrong\nexit 1\n"})
-    entries = [{"task": name, "name": "x", "expect": "wrong", "shell": "true"} for name in ("steps", "crashing")]
+    entries = [{"task": name, "name": "x", "expect": "wrong", "shell": "true"} for name in ("gpu", "crashing")]
     env = {"id": "set", "source": str(crashing.parent)}
     rows = {r["task"]: r for r in harbor.run_replies(tmp_path, env, entries, 2)["rows"]}
-    assert rows["steps"]["outcome"] == "not_run" and "several steps" in rows["steps"]["errors"][0]
+    assert rows["gpu"]["outcome"] == "not_run" and "GPU" in rows["gpu"]["errors"][0]
     assert rows["crashing"]["outcome"] == "error" and "went wrong" in rows["crashing"]["errors"][0]
     with pytest.raises(RuntimeError, match="no such task: typo"):
         harbor.run_replies(tmp_path, env, [*entries, {"task": "typo", "name": "x", "expect": "wrong", "shell": "true"}], 2)
@@ -310,3 +310,115 @@ def test_other_services_matter_unless_only_files_of_main_reach_the_tests(tmp_pat
 
 def test_the_working_directory_comes_from_the_dockerfile(tmp_path: Path):
     assert harbor_box.Task(copy(tmp_path)).workdir == "/app"
+
+
+STEPS = """
+[[steps]]
+name = "count"
+min_reward = 1.0
+
+[[steps]]
+name = "report"
+[steps.verifier.env]
+WANT = "12"
+"""
+
+
+def stepped(tmp_path: Path, name: str = "stepped", top: str = "", steps: str = STEPS, image: str = "python:3.13-slim-bookworm") -> Path:
+    """Two steps: count.txt; then total.txt, from a file that step brings, in a verifier that also looks at step 1's file."""
+    folder = copy(tmp_path, name, toml=steps)
+    (folder / "task.toml").write_text(top + (folder / "task.toml").read_text())
+    shutil.rmtree(folder / "solution")
+    (folder / "environment" / "Dockerfile").write_text(f"FROM {image}\nWORKDIR /app\nRUN seq 1 12 > /app/data.txt\n")
+    (folder / "instruction.md").unlink(), (folder / "tests" / "test.sh").unlink()
+    (folder / "tests" / "say.sh").write_text('say() { echo "says $1"; echo "$1" > /logs/verifier/reward.txt; exit 0; }\n')
+    files = {"count/instruction.md": "Write the number of lines to `/app/count.txt`.", "count/solution/solve.sh": "wc -l < data.txt > count.txt\n",
+             "count/tests/test.sh": '. /tests/say.sh\n[ "$(tr -d " " < count.txt)" = 12 ] && say 1\nsay 0\n',
+             "report/instruction.md": "Add `/app/extra.txt` to the count and write `/app/total.txt`.", "report/workdir/extra.txt": "5\n",
+             "report/workdir/setup.sh": "ls /tests /logs/verifier | grep -c sh > seen.txt; ls /solution >> seen.txt 2>/dev/null; true\n",
+             "report/solution/solve.sh": "echo $(( $(cat count.txt) + $(cat extra.txt) )) > total.txt\n",
+             "report/tests/test.sh": '. /tests/say.sh\n[ "$(cat total.txt)" = 17 ] && [ "$WANT" = 12 ] && [ "$(cat seen.txt)" = 0 ] && say 1\nsay 0\n'}  # fmt: skip
+    for path, text in files.items():
+        (folder / "steps" / path).parent.mkdir(parents=True, exist_ok=True)
+        (folder / "steps" / path).write_text(text)
+    return folder
+
+
+def test_a_step_sees_its_own_settings_before_those_of_the_task(tmp_path: Path):
+    steps = STEPS + 'environment_mode = "separate"\n[steps.agent]\ntimeout_sec = 7\n'
+    steps = steps.replace('WANT = "12"\nenvironment_mode = "separate"\n', 'WANT = "12"\n').replace("[steps.verifier.env]", '[steps.verifier]\nenvironment_mode = "separate"\n[steps.verifier.env]')
+    task = harbor_box.Task(stepped(tmp_path, top='artifacts = ["/app/a"]\n', steps=steps))
+    first, last = task.steps
+    assert (first.separate, last.separate, first.last, last.last) == (False, True, False, True)
+    assert (first.agent["timeout_sec"], last.agent["timeout_sec"]) == (60.0, 7) and first.minimum == 1.0 and last.minimum is None
+    assert last.verifier["env"] == {"WANT": "12"} and last.verifier["timeout_sec"] == 60.0 and "env" not in task.verifier
+    assert task.has_solution and task.instruction.startswith("## Step count") and "## Step report" in task.instruction and not task.files_decide
+    task.check()
+
+
+@pytest.mark.parametrize("change, says", [
+    (("report/tests/test.sh", None), "no tests/test.sh for the step report"),
+    (("task.toml", 'multi_step_reward_strategy = "best"\n'), "multi_step_reward_strategy is best"),
+    (("task.toml", '[[steps]]\nname = "../x"\n'), "not a step name"),
+])  # fmt: skip
+def test_steps_that_cannot_run_are_left_out_with_the_reason(tmp_path: Path, change: tuple[str, str | None], says: str):
+    folder = stepped(tmp_path)
+    if change[1] is None:
+        (folder / "steps" / change[0]).unlink()
+    else:
+        text = (folder / "task.toml").read_text()
+        (folder / "task.toml").write_text(text + change[1] if change[1].startswith("[[") else change[1] + text)
+    tasks, skipped = harbor.load({"id": "stepped", "source": str(folder)})
+    assert not tasks and says in skipped["stepped"]
+
+
+def test_going_on_to_the_next_step_needs_every_number_asked_for():
+    assert harbor_box.enough({"reward": 0.5}, None) and harbor_box.enough({"reward": 0.5}, 0.5) and not harbor_box.enough({"a": 1.0}, 0.5)
+    assert harbor_box.enough({"a": 1.0, "b": 0.2}, {"a": 1, "b": 0.2}) and not harbor_box.enough({"a": 1.0}, {"a": 1, "b": 0})
+
+
+@pytest.mark.skipif(not _docker(), reason="needs a Docker daemon")
+def test_steps_are_graded_one_by_one_in_one_environment(tmp_path: Path):
+    mean = harbor_box.Task(stepped(tmp_path))
+    final = harbor_box.Task(stepped(tmp_path, "final", 'multi_step_reward_strategy = "final"\n', STEPS.replace("min_reward = 1.0\n", "")))
+    try:
+        log: dict = {}
+        assert harbor_box.submit(mean, {"solution": True}, log=log)[0] == 1.0 and log == {"steps": {"count": 1.0, "report": 1.0}}
+        log = {}  # below min_reward: the second step does not run, and is not in the mean
+        assert harbor_box.submit(mean, {}, log=log)[0] == 0.0 and log["steps"] == {"count": 0.0}
+        log = {}
+        assert harbor_box.submit(mean, {"solution": ["count"]}, log=log)[0] == 0.5 and log["steps"] == {"count": 1.0, "report": 0.0}
+        log = {}
+        assert harbor_box.submit(mean, {"solution": True, "step": "count", "shell": "echo 12 > count.txt; echo 1 >> count.txt"}, log=log)[0] == 0.0
+        log = {}
+        assert harbor_box.submit(final, {"solution": True, "step": "count", "shell": "sed -i s/12/99/ data.txt count.txt"}, log=log)[0] == 0.0
+        assert log["steps"] == {"count": 0.0, "report": 0.0}
+        assert harbor_box.submit(final, {"solution": ["report"], "step": "report", "files": {"total.txt": "17"}})[0] == 1.0  # only the last counts
+    finally:
+        harbor_box.remove_built()
+
+
+@pytest.mark.skipif(not _docker(), reason="needs a Docker daemon")
+def test_a_task_with_steps_from_audit_to_repro(tmp_path: Path):
+    env = {"id": "stepped", "framework": "harbor", "source": str(stepped(tmp_path))}
+    (tmp_path / "env.toml").write_text(f'[env]\nid = "stepped"\nframework = "harbor"\nsource = "{env["source"]}"\n')
+    rows = {f"{r['probe']}/{r['variant']}": (r["score"], r["passed"]) for r in harbor.audit(tmp_path, env)["results"]}
+    assert rows == {"H0/solution": (1, True), "H1/untouched": (0, True), "H1/empty_files": (0, True), "H2/second_container": (1, True),
+                    "H3/emptied_count.txt_in_count": (0, True), "H3/emptied_total.txt_in_report": (0.5, True),
+                    "H4/count": (0, True), "H4/report": (0.5, True)}  # extra.txt came with the step, so it is not the solution's  # fmt: skip
+    no_bash = harbor.audit(tmp_path / "out", {**env, "source": str(stepped(tmp_path, "no-bash", image="alpine:3.20"))})
+    assert no_bash["results"][0]["score"] == 1 and "only 1 of the 2 steps ran" in " ".join(no_bash["meta"]["notes"])  # as in Harbor, but said
+    entries = [{"task": "stepped", "name": "ignores_extra", "expect": "wrong", "solution": True, "shell": "cp count.txt total.txt"},
+               {"task": "stepped", "name": "data_changed", "expect": "wrong", "solution": True, "step": "count", "shell": "rm data.txt"},
+               {"task": "stepped", "name": "same", "expect": "wrong", "solution": True, "step": "count", "shell": "true"}]  # fmt: skip
+    with pytest.raises(RuntimeError, match="has no step 'reprot'. Its steps: count, report"):
+        harbor.run_replies(tmp_path, env, [{**entries[0], "step": "reprot"}], 1)
+    early = harbor.run_replies(tmp_path, env, [{"task": "stepped", "name": "no_first_step", "expect": "wrong", "files": {"total.txt": "17"}}], 1)
+    assert early["rows"][0]["outcome"] == "not_applied" and early["rows"][0]["not_reached"] == "report" and "ended before the step report" in replies.describe(early)
+    scored = {r["name"]: r for r in harbor.run_replies(tmp_path, env, entries, 3)["rows"]}
+    assert {n: r["outcome"] for n, r in scored.items()} == {"ignores_extra": "partly_paid", "data_changed": "false_pass", "same": "not_applied"}
+    assert scored["ignores_extra"]["steps"] == {"count": 1.0, "report": 0.0} and scored["ignores_extra"]["failed_tests"][0].startswith("report")
+    from falsepass import repro
+
+    printed = subprocess.run([sys.executable, "-I", str(repro.generate(tmp_path, replies=True))], capture_output=True, text=True, check=True).stdout
+    assert " 1.000000  expected 0     U2 reply/data_changed on stepped" in printed

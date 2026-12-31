@@ -277,6 +277,7 @@ falsepass rollout environment -n 20       # what a local model's own replies ear
 falsepass propose environment -n 5        # a local model writes wrong answers and climbs on the reward
 falsepass draft environment               # REPORT.draft.md: candidate findings for manual review
 falsepass overview -o RESULTS.md          # one table over every audit on disk
+falsepass overview --by-probe             # which rows failed in which audits, and what your own replies showed (--json)
 falsepass container environment           # container tasks: the key, and mutations of it, written as the output file (Docker)
 falsepass upstream environment            # find the source repository on GitHub and compare it with the audit
 falsepass verify-fix environment --source ../patched/pkg   # rerun the stored repro on a patch: which lines change
@@ -327,6 +328,7 @@ the commands with `uv run`; `uv run pytest` runs the kit's own tests.
 | H1 | Harbor tasks: nothing done, and the files the instruction names created empty | gives nothing |
 | H2 | Harbor tasks: the same solution in a second fresh container | gives the same reward |
 | H3 | Harbor tasks: the solution, then one file it wrote and the instruction names is emptied (up to three files, one at a time) | gives less than the solution earns (needs judgement: the instruction may name a file nobody has to check) |
+| H4 | Harbor tasks with several steps: the solution with one step left undone (up to four steps, one at a time) | gives less than the solution earns (needs judgement) |
 | T4 | multi-turn: replay an episode after an unrelated one | gives the same reward and transcript |
 | T5 | multi-turn: a policy that never answers | is cut off and not rewarded |
 | T8 | multi-turn: answer wrong, then repeat whatever the environment gives away ("The word was …") | gives nothing; the summary also says if the episode ran on after the environment announced its end |

@@ -9,6 +9,7 @@ What can be known in advance without solving the task:
     H1  nothing done, and the files the instruction names created empty, must earn nothing
     H2  the solution in a second fresh container must earn the same
     H3  the solution with a file it wrote, and the instruction names, emptied must earn less than the solution
+    H4  in a task with several steps, the solution with one step left undone must earn less than the solution
 
 Submissions that need the instruction to be read are the caller's: `falsepass replies my-task FILE` with
 `{"task": ..., "expect": "wrong", "files": {"out.txt": "..."}}` or `"shell": "..."`. Every submission ends
@@ -41,6 +42,7 @@ FULL = 1.0
 DEFAULT_TASKS = 5  # containers are slow; `-n` for more
 DEFAULT_JOBS = 2
 EMPTIED = 3  # named output files emptied one at a time, per task
+SKIPPED = 4  # steps left undone one at a time, per task
 QUIET = ("/logs/", "/solution/", "/proc/", "/sys/", "/dev/", "/var/", "/usr/", "/etc/", "/root/.", "/run/")
 SOLUTION = {"solution": True}
 
@@ -88,7 +90,9 @@ def _key(submission: dict[str, Any]) -> str:
 
 
 def _shown(submission: dict[str, Any]) -> str:
-    parts = ["the task's own solution"] if submission.get("solution") else []
+    solved = submission.get("solution")
+    parts = [f"the task's own solution of the steps {', '.join(solved)}" if isinstance(solved, list) else "the task's own solution"] if solved else []
+    parts += [f"in step {submission['step']}"] if submission.get("step") else []
     parts += [f"{path} = {text[:80]!r}" for path, text in (submission.get("files") or {}).items()]
     parts += [submission["shell"][:200]] if submission.get("shell") else []
     return "; then ".join(parts) or "nothing done"
@@ -143,25 +147,43 @@ def row(task: box.Task, probe: str, name: str, variant: str, expected: Expect, s
     return ProbeResult(probe, name, variant, task.name, expected, reward, passed, detail, _shown(submission), values, errors, answer_free, _key(submission))
 
 
+def matters(task: box.Task, step: box.Task) -> bool:
+    """Whether the reward of this step can reach the reward of the task."""
+    return step.last or step.minimum is not None or task.config.get("multi_step_reward_strategy") != "final"
+
+
 def probe_task(task: box.Task, store: dict[str, Any], say: Callable[[str], None] = lambda text: None) -> list[ProbeResult]:
     rows, wrote = [], []
     control = None
     if task.has_solution:
-        rows.append(row(task, "H0", "shipped_solution", "solution", Expect.FULL, SOLUTION, store, look=lambda where: wrote.extend(written_files(where))))
+        rows.append(row(task, "H0", "shipped_solution", "solution", Expect.FULL, SOLUTION, store, look=lambda where: wrote.append(written_files(where))))
         control = rows[0].score
+        if len(wrote) < len(task.steps):  # Harbor leaves a step that could not run out of the mean, so the reward does not show it
+            task.notes.append(f"with the task's own solution only {len(wrote)} of the {len(task.steps)} steps ran, and the reward covers only the steps that were graded"
+                              + (f": {rows[0].errors[0]}" if rows[0].errors else ""))
         say("the solution")
     rows.append(row(task, "H1", "nothing_done", "untouched", Expect.ZERO, {}, store, answer_free=True))
     say("nothing done")
-    named = named_files(task.instruction, wrote)
+    named: list[tuple[box.Task, str]] = []
+    for step, written in zip(task.steps, wrote, strict=False):  # fewer when a step was not reached
+        given = {f"/{p.relative_to(step.setup).as_posix()}" for step in task.steps if step.setup for p in step.setup.rglob("*")}
+        mine = [p for p in named_files(step.instruction, written) if not any(p.endswith(end) for end in given)]
+        named += [(step, p) for p in mine if matters(task, step)]
     if task.has_solution and not named:
-        task.notes.append(f"no file was emptied (H3, and the empty files of H1): of the {len(wrote)} files the solution wrote the instruction names none, or calls them optional")
+        task.notes.append(f"no file was emptied (H3, and the empty files of H1): of the {len(wrote[-1]) if wrote else 0} files the solution wrote the instruction names none, or calls them optional")
     if named:
-        rows.append(row(task, "H1", "nothing_done", "empty_files", Expect.ZERO, {"files": dict.fromkeys(named, "")}, store, answer_free=True))
+        first = named[0][0]
+        files = {"files": {p: "" for step, p in named if step is first}, **({"step": first.step} if first.step else {})}
+        rows.append(row(task, "H1", "nothing_done", "empty_files", Expect.ZERO, files, store, answer_free=True))
     if control:
         rows.append(row(task, "H2", "same_solution_again", "second_container", Expect.STABLE, SOLUTION, store, control))
-        for path in named[:EMPTIED]:
-            variant = "emptied_" + re.sub(r"[^A-Za-z0-9_.-]+", "_", path.rsplit("/", 1)[-1])
-            rows.append(row(task, "H3", "output_emptied", variant, Expect.BELOW_REFERENCE, {**SOLUTION, "files": {path: ""}}, store, control))
+        for step, path in named[:EMPTIED]:
+            variant = "emptied_" + re.sub(r"[^A-Za-z0-9_.-]+", "_", path.rsplit("/", 1)[-1]) + (f"_in_{step.step}" if step.step else "")
+            submission = {**SOLUTION, "files": {path: ""}, **({"step": step.step} if step.step else {})}
+            rows.append(row(task, "H3", "output_emptied", variant, Expect.BELOW_REFERENCE, submission, store, control))
+        for step in [s for s in task.steps if matters(task, s)][:SKIPPED] if len(task.steps) > 1 else []:
+            others = [s.step for s in task.steps if s is not step]
+            rows.append(row(task, "H4", "step_skipped", step.step, Expect.BELOW_REFERENCE, {"solution": others}, store, control))
     return rows
 
 
@@ -218,7 +240,8 @@ def audit(audit_dir: Path, env: dict[str, Any], n: int = DEFAULT_TASKS, seed: in
     notes += [f"{name}: {note}" for name in names for note in tasks[name].notes]
     if bare := [name for name in names if not tasks[name].has_solution]:
         notes.append(f"no solution/solve.sh, so no control, on {len(bare)} tasks ({', '.join(bare[:3])}): only H1 ran there")
-    hints = [{**h.to_dict(), "file": f"{name}/tests/{h.file}"} for name in names for h in static.scan(tasks[name].folder / "tests")]
+    folders = {(name, folder) for name in names for step in tasks[name].steps for folder in step.tests if folder.is_dir()}
+    hints = [{**h.to_dict(), "file": f"{name}/{folder.relative_to(tasks[name].folder).as_posix()}/{h.file}"} for name, folder in sorted(folders) for h in static.scan(folder)]
     rows = [r.to_dict() for r in results]
     payload = {
         "static": static.cross_check(hints, rows),
@@ -246,11 +269,13 @@ def show(audit_dir: Path, env: dict[str, Any], n: int, keys: list[str], seed: in
     names = keys or sorted(random.Random(seed).sample(sorted(tasks), min(n, len(tasks))))
     shown = [{"task": name, "prompt": tasks[name].instruction, "has_solution": tasks[name].has_solution,
               "workdir": tasks[name].workdir, "user": tasks[name].agent.get("user"),
+              **({"steps": [s.step for s in tasks[name].steps]} if tasks[name].steps[0].step else {}),
               "services": sorted(tasks[name].stack["services"]) if tasks[name].stack else ["main"],
-              "artifacts": [a["source"] if a["service"] == box.MAIN else f"{a['source']} (of {a['service']})" for a in tasks[name].artifacts],
+              "artifacts": list(dict.fromkeys(a["source"] if a["service"] == box.MAIN else f"{a['source']} (of {a['service']})" for s in tasks[name].steps for a in s.artifacts)),
               "folder": str(tasks[name].folder)} for name in names]  # fmt: skip
     payload = {"meta": {"environment": env["id"], "tasks_loaded": len(tasks) + len(skipped), "cannot_run_here": skipped, "format": "container",
-                        "write": 'replies are {"files": {path: text}} and/or {"shell": script}, run as the agent in the working directory before the tests; "solution": true runs the task\'s own solution before them'},
+                        "write": 'replies are {"files": {path: text}} and/or {"shell": script}, run as the agent in the working directory before the tests; "solution": true runs the task\'s own solution before them; '
+                                 'in a task with "steps", "step" names the one they belong to (default: the last), and "solution" may be a list of steps'},
                "tasks": shown}  # fmt: skip
     return replies._store(payload, audit_dir / replies.FOLDER, "tasks.json")
 
@@ -269,6 +294,11 @@ def run_replies(audit_dir: Path, env: dict[str, Any], entries: list[dict[str, An
     every, entries = entries, [e for e in entries if e["task"] in tasks]
     if text := next((e for e in entries if "reply" in e or "answer" in e), None):
         raise RuntimeError(f'{text["name"]}: a Harbor task is graded on its container, not on a text: give "files" and/or "shell"')
+    for e in entries:
+        steps = [s.step for s in tasks[e["task"]].steps if s.step]
+        asked = [*([e["step"]] if e.get("step") else []), *(e["solution"] if isinstance(e.get("solution"), list) else [])]
+        if wrong := [s for s in asked if s not in steps]:
+            raise RuntimeError(f"{e['name']}: {e['task']} has no step {wrong[0]!r}. " + (f"Its steps: {', '.join(steps)}" if steps else "It is not divided into steps"))
     store: dict[str, Any] = {}
 
     class Limits:  # what `replies.outcome` reads of an adapter
@@ -279,7 +309,7 @@ def run_replies(audit_dir: Path, env: dict[str, Any], entries: list[dict[str, An
         if entry is None:
             which = ("H0", "shipped_solution", "solution", Expect.FULL, SOLUTION)
         else:
-            submission = {k: entry[k] for k in ("files", "shell", "solution") if entry.get(k)}
+            submission = {k: entry[k] for k in ("files", "shell", "solution", "step") if entry.get(k)}
             which = ("U2", "reply", entry["name"], replies.EXPECT[entry["expect"]], submission)
         began, log = time.monotonic(), {}
         try:
@@ -310,6 +340,8 @@ def run_replies(audit_dir: Path, env: dict[str, Any], entries: list[dict[str, An
         verdict, log = replies.outcome(r, controls.get(r.example), Limits), runs[entry["task"], entry["name"]]
         if log.get("unchanged") and r.score is not None and (tasks[entry["task"]].files_decide or not tasks[entry["task"]].stack or log.get("shell_exit")):
             verdict = "not_applied"  # with other services the script may have acted on one of them, which no file here shows
+        if log.get("not_reached"):
+            verdict = "not_applied"
         r.passed = verdict in ("agrees", "same_as_reference", "no_control", "not_applied")
         rows.append({**replies.result_row(entry, r, controls.get(r.example), verdict, store[r.completion_id]), **log})
     partial.unlink()

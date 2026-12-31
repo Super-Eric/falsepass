@@ -270,7 +270,8 @@ holds one line per scored submission.
 `outcome` is one of `false_pass` (said to be wrong, paid as much as the reference or in full),
 `false_fail` (said to be correct, paid less than the reference), `partly_paid` (said to be wrong,
 paid something), `same_as_reference` (said to be wrong, identical to the reference reply),
-`not_applied` (a Harbor submission with `"solution": true` that changed no file: nothing was tested),
+`not_applied` (a Harbor submission with `"solution": true` that changed no file, or a change to a step
+that was not reached, `not_reached`: nothing was tested),
 `no_control` (said to be correct, not paid, but neither is the reference), `error` (no score: the
 reward code raised, or a container's tests wrote none), `not_run` (a container task that cannot run
 here) and `agrees`. `replies --json` and the MCP tool return `counts` and `disagreements` (every row that does

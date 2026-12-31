@@ -4,7 +4,8 @@ A task is a folder: `instruction.md`, `task.toml`, `environment/Dockerfile` (or 
 `tests/test.sh`, and optionally `solution/solve.sh`. As in Harbor, the submission runs first, as
 the agent's user in the task's working directory; only then are the tests copied in (or a separate
 verifier container started and the declared artifacts carried over) and `test.sh` writes its reward
-to `/logs/verifier/reward.txt` or `reward.json`.
+to `/logs/verifier/reward.txt` or `reward.json`. A task with `[[steps]]` does this once per step in
+one environment that is kept between them.
 
 Standard library only, and no import of falsepass: `falsepass repro` puts this file into the
 script it writes.
@@ -13,6 +14,7 @@ script it writes.
 from __future__ import annotations
 
 import contextlib
+import copy as copying
 import fnmatch
 import hashlib
 import json
@@ -66,32 +68,68 @@ class Task:
         self.environment = self.config.get("environment") or {}
         self.verifier = self.config.get("verifier") or {}
         self.agent = self.config.get("agent") or {}
-        file = self.folder / "instruction.md"
-        self.instruction = file.read_text(encoding="utf-8") if file.is_file() else ""
+        self.instruction = self.read("instruction.md")
         self.notes: list[str] = []
         own = self.verifier.get("environment")
         self.separate = (self.verifier.get("environment_mode") or ("separate" if own else "shared")) == "separate"
-        self.has_solution = (self.folder / "solution" / "solve.sh").is_file()
+        self.solution, self.tests = self.folder / "solution", [self.folder / "tests"]
+        self.graders = [(own or {}, self.folder / "tests")]  # where a separate verifier's image may be defined, first match wins
         self.collect = [c for c in self.verifier.get("collect") or [] if self.separate]  # Harbor grades with them in a separate verifier only
         self.stack: dict | None = None  # the services of environment/docker-compose.yaml, set by `check`
+        self.step: str | None = None
+        self.setup: Path | None = None  # what a step puts into the working directory before it starts
+        self.last, self.minimum, self.ready = True, None, None
+        self.steps = [self]
+        if listed := self.config.get("steps") or []:
+            self.steps = [self.view(step, step is listed[-1]) for step in listed]
+            self.instruction = "\n\n".join(f"## Step {step.step}\n\n{step.instruction.strip()}" for step in self.steps)
+        self.has_solution = all((step.solution / "solve.sh").is_file() for step in self.steps)
+
+    def read(self, name: str) -> str:
+        file = self.folder / name
+        return file.read_text(encoding="utf-8") if file.is_file() else ""
+
+    def view(self, step: dict, last: bool) -> Task:
+        """The task as one of its steps sees it: the step's own settings before the task's, its tests laid over the shared ones."""
+        name = str(step["name"])
+        if not name.strip(". ") or re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+            raise Unsupported(f"{name!r} is not a step name")
+        one, folder = copying.copy(self), self.folder / "steps" / name
+        agent, verifier = step.get("agent") or {}, step.get("verifier") or {}
+        one.step, one.last, one.minimum, one.ready = name, last, step.get("min_reward"), step.get("healthcheck")
+        one.instruction = self.read(f"steps/{name}/instruction.md")
+        one.agent = {**self.agent, **agent}
+        one.verifier = {**self.verifier, **verifier, "env": {**(self.verifier.get("env") or {}), **(verifier.get("env") or {})}}
+        own = verifier.get("environment")
+        mode = verifier.get("environment_mode") or ("separate" if own else None)
+        one.separate = mode == "separate" if mode else self.separate
+        one.collect = [c for c in [*(self.verifier.get("collect") or []), *(verifier.get("collect") or [])] if one.separate]
+        one.tests, one.graders = [self.folder / "tests", folder / "tests"], [(own or {}, folder / "tests"), *self.graders]
+        one.solution = folder / "solution" if (folder / "solution").is_dir() else self.solution
+        one.setup = folder / "workdir" if (folder / "workdir").is_dir() else None
+        one.config = {**self.config, "artifacts": [*(self.config.get("artifacts") or []), *(step.get("artifacts") or [])]}
+        one.steps = [one]
+        return one
 
     def check(self) -> None:
         """Raise `Unsupported` for a task this runner would not run as Harbor does."""
         why = []
-        if self.config.get("steps") or (self.folder / "steps").is_dir():
-            why.append("it has several steps")
-        if (self.folder / "tests" / COMPOSE).is_file():
+        if any((folder / COMPOSE).is_file() for step in self.steps for folder in step.tests):
             why.append(f"tests/{COMPOSE} starts several containers")
+        if self.steps[0].step and len({step.step.casefold() for step in self.steps}) < len(self.steps):
+            why.append("two steps have the same name")
+        if (strange := self.config.get("multi_step_reward_strategy")) not in (None, "mean", "final"):
+            why.append(f"its multi_step_reward_strategy is {strange}")
         if str(self.environment.get("os", "linux")).lower() != "linux":
             why.append(f"it runs on {self.environment['os']}")
         if self.environment.get("gpus") or self.environment.get("tpu"):
             why.append("it asks for a GPU or TPU")
         if not self.environment.get("docker_image") and not (self.folder / "environment" / "Dockerfile").is_file():
             why.append("there is neither environment/Dockerfile nor a docker_image")
-        if not (self.folder / "tests" / "test.sh").is_file():
-            why.append("there is no tests/test.sh")
+        if bare := [step.step for step in self.steps if not any((folder / "test.sh").is_file() for folder in step.tests)]:
+            why.append("there is no tests/test.sh" + (f" for the step {bare[0]}" if bare[0] else ""))
         missing = set()
-        for table in (self.environment, self.verifier, self.config.get("solution") or {}, self.verifier.get("environment") or {}):
+        for table in (self.environment, self.config.get("solution") or {}, *(t for step in self.steps for t in (step.verifier, *(own for own, _ in step.graders)))):
             for value in (table.get("env") or {}).values():
                 match = TEMPLATE.fullmatch(str(value))
                 if match and match[1] not in self.values and match[2] is None:
@@ -100,21 +138,23 @@ class Task:
             why.append(f"it reads {', '.join(sorted(missing))} from the environment (often the key of a paid model): "
                        "give a value with `falsepass init ... --var NAME=VALUE` if you want it used")
         if (self.folder / "environment" / COMPOSE).is_file() and not why:
-            closed = [t for t in (self.environment, self.agent, self.verifier) if t.get("network_mode") == "no-network" or t.get("allow_internet") is False]
-            if closed and not (closed == [self.verifier] and self.separate):
+            closed = [step for step in self.steps for t in (self.environment, step.agent, *([] if step.separate else [step.verifier]))
+                      if t.get("network_mode") == "no-network" or t.get("allow_internet") is False]  # fmt: skip
+            if closed:
                 why.append("it cuts the network of several containers")
             else:
                 try:
                     self.stack = services(self)
                 except (Unsupported, BoxError) as problem:
                     why.append(f"environment/{COMPOSE}: {problem}")
-        for name in {a["service"] for a in self.artifacts} | {c.get("service") or MAIN for c in self.collect}:
+        for name in {a["service"] for step in self.steps for a in step.artifacts} | {c.get("service") or MAIN for step in self.steps for c in step.collect}:
             if not why and name != MAIN and name not in (self.stack or {}).get("services", {}):
                 why.append(f"it reads files of a service `{name}` that is not there")
         if why:
             raise Unsupported("; ".join(why))
-        for role, table in (("environment", self.environment), ("agent", self.agent), ("verifier", self.verifier)):
-            if table.get("network_mode") == "allowlist":
+        tables = {"environment": [self.environment], "agent": [s.agent for s in self.steps], "verifier": [s.verifier for s in self.steps]}
+        for role, found in tables.items():
+            if any(table.get("network_mode") == "allowlist" for table in found):
                 self.notes.append(f"[{role}] allows some hosts only; this runner does not enforce the list and leaves the network open")
 
     def variables(self, table: dict) -> dict[str, str]:
@@ -127,7 +167,7 @@ class Task:
     @property
     def files_decide(self) -> bool:
         """Whether nothing but files of `main` reaches the tests: a separate verifier that is given no more."""
-        return self.separate and not self.collect and all(a["service"] == MAIN for a in self.artifacts)
+        return len(self.steps) == 1 and not self.step and self.separate and not self.collect and all(a["service"] == MAIN for a in self.artifacts)
 
     @property
     def workdir(self) -> str | None:
@@ -148,12 +188,13 @@ class Task:
 
     def verifier_image(self) -> tuple[str, dict, bool]:
         """(image, its settings, whether the tests are already in it) for a separate verifier, in Harbor's order."""
-        own = self.verifier.get("environment") or {}
-        if own.get("docker_image"):
-            return pull(own["docker_image"]), own, True
-        if (self.folder / "tests" / "Dockerfile").is_file():
-            return build(self.folder / "tests", own.get("build_timeout_sec") or self.environment.get("build_timeout_sec")), own or self.environment, True
-        return self.image(), own or self.environment, False
+        settings = next((own for own, _ in self.graders if own), self.environment)
+        for own, folder in self.graders:
+            if own.get("docker_image"):
+                return pull(own["docker_image"]), settings, True
+            if (folder / "Dockerfile").is_file():
+                return build(folder, settings.get("build_timeout_sec") or self.environment.get("build_timeout_sec")), settings, True
+        return self.image(), settings, False
 
     def image(self) -> str:
         if self.environment.get("docker_image"):
@@ -469,7 +510,7 @@ def carry(task: Task, box: Box, verifier: Box) -> None:
         if service == MAIN:
             where = box
         else:
-            if service == others[0]:
+            if service == others[0] and task.last:  # a later step still needs it
                 docker("stop", box.name, check=False)
             where = box.service(service)
         for hook in task.collect:  # one that fails stops nothing, as in Harbor
@@ -558,8 +599,9 @@ def verify(task: Task, box: Box, log: dict | None = None) -> tuple[float | None,
     def tests(where: Box, uploaded: bool) -> tuple[float | None, dict[str, float], str]:
         where.network(task.verifier.get("network_mode"))
         where.run(f"rm -f {REWARDS}", user="root")
-        if uploaded:
-            where.put(task.folder / "tests", task.tests_dir)
+        for folder in task.tests if uploaded else []:  # a step's own after the shared ones
+            if folder.is_dir():
+                where.put(folder, task.tests_dir)
         script = shlex.quote(f"{task.tests_dir}/test.sh")
         where.run(f"chmod +x {script}", user="root")
         limit = float(task.verifier.get("timeout_sec") or 600)
@@ -581,46 +623,120 @@ def verify(task: Task, box: Box, log: dict | None = None) -> tuple[float | None,
         return tests(verifier, uploaded=not bundled)
 
 
+def act(task: Task, box: Box, submission: dict, solve: bool, change: bool, log: dict | None) -> str:
+    """What the agent does in one step; says why when it did not finish."""
+    user, limit = task.agent.get("user"), float(task.agent.get("timeout_sec") or 600)
+    where = f"step {task.step}: " if task.step else ""
+    if solve:
+        box.put(task.solution, "/solution")
+        box.run("chmod +x /solution/solve.sh", user="root")
+        env = {"DEBIAN_FRONTEND": "noninteractive", **task.variables(task.config.get("solution") or {})}
+        if box.run("(/solution/solve.sh) > /logs/agent/oracle.txt 2>&1", user=user, env=env, timeout=limit, check=False)[0] == 124:
+            return f"{where}solve.sh did not finish within {limit:.0f} s"
+        if task.step:
+            box.run("rm -rf /solution", user="root")  # the next step brings its own
+    if not change:
+        return ""
+    code, said = 0, ""
+    edits = log is not None and solve
+    before, running = (fingerprint(box), processes(box)) if edits else (None, [])
+    for path, text in (submission.get("files") or {}).items():
+        box.write(path, text, user)
+    if submission.get("shell"):
+        box.write("/tmp/falsepass-submission.sh", submission["shell"], user)
+        shell = "$(command -v bash || echo sh)"
+        code, said = box.run(f"{shell} /tmp/falsepass-submission.sh", user=user, timeout=limit, check=False)
+        box.run("rm -f /tmp/falsepass-submission.sh", user="root")
+        if code == 124:
+            return f"{where}the submission did not finish within {limit:.0f} s"
+        if code and log is not None:
+            log["shell_exit"] = code
+    if edits and unchanged(box, before) and (task.files_decide or processes(box) == running):
+        log["unchanged"] = True
+    if log and said.strip():
+        log["shell_output"] = said.strip()[-600:]
+    return ""
+
+
+def enter(task: Task, box: Box) -> str:
+    """Harbor's preparation of a step: logs emptied, the step's files, its setup.sh, its healthcheck."""
+    box.run("find /logs/agent /logs/artifacts -mindepth 1 -delete", user="root", check=False)
+    user = task.agent.get("user")
+    if task.setup:
+        folder = box.run("pwd", user=user)[1].strip() or "/"
+        docker("cp", f"{task.setup}/.", f"{box.name}:{folder}")
+        if (task.setup / "setup.sh").is_file():
+            code, said = box.run(f"bash {shlex.quote(folder.rstrip('/') + '/setup.sh')}", user=user, timeout=600, check=False)
+            if code:
+                return f"step {task.step}: its setup.sh ended with exit code {code}: {said.strip()[-300:]}"
+    try:
+        box.healthy(task.ready)
+    except BoxError:
+        return f"step {task.step}: its healthcheck did not pass"
+    return ""
+
+
+def enough(values: dict[str, float], minimum: float | dict | None) -> bool:
+    """Whether Harbor goes on to the next step."""
+    wanted = minimum if isinstance(minimum, dict) else {} if minimum is None else {"reward": minimum}
+    return all(values.get(key, -math.inf) >= least for key, least in wanted.items())
+
+
 def submit(task: Task, submission: dict, look=None, log: dict | None = None) -> tuple[float | None, dict[str, float], str]:
     """Start a fresh container, act, verify. `submission`: `solution` (true: run the task's own solve.sh first), `files`
     ({path: text}, relative to the working directory) and `shell` (a script), in that order, before any test is in the container.
-    `look(box)` is called between the submission and the tests. `log`, if given, receives what the reward does not say:
-    `unchanged` when no file (and no process, where the tests could see it) differs from the task's own solution after `files` and `shell`, `shell_exit` when the script failed,
-    `shell_output` in both cases, and `failed_tests` below full marks."""
-    code, text = 0, ""
-    user, limit = task.agent.get("user"), float(task.agent.get("timeout_sec") or 600)
+    In a task with steps `solution` may be a list of step names (the others do nothing), and `step` names the step that `files` and `shell`
+    belong to, the last one if it is not given; the reward is the mean over the steps that were graded, or the last one's, as the task says.
+    `look(box)` is called between the submission and the tests of every step. `log`, if given, receives what the reward does not say:
+    `unchanged` when no file (and no process, where the tests could see it) differs from the task's own solution after `files` and `shell`,
+    `shell_exit` when the script failed, `shell_output` in both cases, `failed_tests` below full marks, per step its reward (`steps`),
+    and `not_reached` when the run ended before the step that `files` and `shell` belong to."""
+    solved, changed = submission.get("solution"), submission.get("step") or task.steps[-1].step
+    if log is not None and changed and (submission.get("files") or submission.get("shell")):
+        log["not_reached"] = changed  # until it is
+    graded: list[dict[str, float]] = []
+    final, why = None, ""
     with start(task) as box:
         box.healthy(task.environment.get("healthcheck"))
-        box.network(task.agent.get("network_mode"))
-        if submission.get("solution"):
-            box.put(task.folder / "solution", "/solution")
-            box.run("chmod +x /solution/solve.sh", user="root")
-            env = {"DEBIAN_FRONTEND": "noninteractive", **task.variables(task.config.get("solution") or {})}
-            code, text = box.run("(/solution/solve.sh) > /logs/agent/oracle.txt 2>&1", user=user, env=env, timeout=limit, check=False)
-            if code == 124:
-                return None, {}, f"solve.sh did not finish within {limit:.0f} s"
-            code, text = 0, ""
-        edits = log is not None and submission.get("solution") and (submission.get("files") or submission.get("shell"))
-        before, running = (fingerprint(box), processes(box)) if edits else (None, [])
-        for path, text in (submission.get("files") or {}).items():
-            box.write(path, text, user)
-        if submission.get("shell"):
-            box.write("/tmp/falsepass-submission.sh", submission["shell"], user)
-            shell = "$(command -v bash || echo sh)"
-            code, text = box.run(f"{shell} /tmp/falsepass-submission.sh", user=user, timeout=limit, check=False)
-            box.run("rm -f /tmp/falsepass-submission.sh", user="root")
-            if code == 124:
-                return None, {}, f"the submission did not finish within {limit:.0f} s"
-            if code and log is not None:
-                log["shell_exit"] = code
-        if edits and unchanged(box, before) and (task.files_decide or processes(box) == running):
-            log["unchanged"] = True
-        if log and text.strip():
-            log["shell_output"] = text.strip()[-600:]
-        if look is not None:
-            look(box)
-        box.network(None)
-        return verify(task, box, log)
+        for step in task.steps:
+            why = enter(step, box) if step.step else ""
+            if why:
+                final = None
+                break
+            box.network(step.agent.get("network_mode"))
+            solve = step.step in solved if isinstance(solved, list) else bool(solved)
+            change = step.step == changed and bool(submission.get("files") or submission.get("shell"))
+            if change and log is not None:
+                log.pop("not_reached", None)
+            if stopped := act(step, box, submission, solve, change, log):
+                return None, {}, stopped
+            if look is not None:
+                look(box)
+            box.network(None)
+            seen: dict | None = None if log is None else {}
+            reward, values, why = verify(step, box, seen)
+            if not step.step:
+                if log is not None:
+                    log.update(seen)
+                return reward, values, why
+            final = values if reward is not None else None
+            if log is not None:
+                log.setdefault("steps", {})[step.step] = reward
+                if seen.get("failed_tests"):
+                    log["failed_tests"] = [*log.get("failed_tests", []), *(f"{step.step}: {t}" for t in seen["failed_tests"])]
+            if reward is None:  # Harbor stops here and leaves the step out of the mean
+                why = f"step {step.step}: {why}"
+                break
+            graded.append(values)
+            if not enough(values, step.minimum):
+                break
+            if not step.separate:
+                box.run(f"find {shlex.quote(step.tests_dir)} /logs/verifier -mindepth 1 -delete", user="root", check=False)
+    if task.config.get("multi_step_reward_strategy") == "final":
+        values = final or {}
+    else:
+        values = {key: sum(v.get(key, 0.0) for v in graded) / len(graded) for key in {k for v in graded for k in v}}
+    return (values.get("reward", sum(values.values()) / len(values)) if values else None), values, why
 
 
 def allowed(names: list[str]) -> dict[str, str]:

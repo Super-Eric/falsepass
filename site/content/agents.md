@@ -445,7 +445,12 @@ task's own solution runs first: the simplest way to a submission that is right e
 - A task with `environment/docker-compose.yaml` runs with all its services (needs the
   `docker compose` command); the submission runs in `main`. `[[verifier.collect]]` commands and
   artifacts of other services work as in Harbor: `main` is stopped before the others are read.
-- Left out, with the reason in a load note: tasks with several steps, GPUs, Windows, a Compose file
+- A task with `[[steps]]` is run step by step in one environment, as Harbor does: each step's files
+  and `setup.sh`, the submission, that step's tests; `min_reward` ends the run early; the reward is
+  the mean of the graded steps, or the last one's. H4 leaves one step undone at a time. In a
+  submission `"step": "NAME"` says which step `files` and `shell` belong to (default: the last), and
+  `"solution": ["NAME", ...]` solves only those steps. The result has the reward per step (`steps`).
+- Left out, with the reason in a load note: tasks with GPUs, Windows, a Compose file
   next to the tests or together with a closed network, and tasks that read a variable such as an API
   key from the environment. A Compose file that could reach your machine is left out too: host
   folders it can write to or that lie outside the task, devices, privileged mode, the host's

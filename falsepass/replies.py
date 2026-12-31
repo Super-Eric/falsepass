@@ -51,7 +51,7 @@ OUTCOMES = {
     "false_fail": "said to be correct, and paid less than the reference",
     "partly_paid": "said to be wrong, and paid something",
     "same_as_reference": "said to be wrong, but identical to the reference reply",
-    "not_applied": "a change to a container task's own solution that changed no file: the untouched solution was scored, nothing was tested",
+    "not_applied": "a change to a container task's own solution that changed no file, or one for a step that was not reached: nothing was tested",
     "no_control": "said to be correct and not paid in full, but neither is the reference on this task",
     "error": "the reward code gave no score (it raised, or a container's tests wrote none): nothing was paid, and nothing was judged",
     "not_run": "this task cannot be run here (see errors)",
@@ -85,7 +85,7 @@ def read(path: Path) -> list[dict[str, Any]]:
             problems.append('"task" (a task key as `falsepass tasks` prints it) is missing')
         if entry.get("expect") not in EXPECT:
             problems.append('"expect" must be "wrong" or "correct"')
-        acts = bool({"files", "shell"} & set(entry))  # a container task (falsepass/harbor.py)
+        acts = bool({"files", "shell"} & set(entry)) or isinstance(entry.get("solution"), list)  # a container task (falsepass/harbor.py)
         if ("reply" in entry) + ("answer" in entry) + acts != 1:
             problems.append('give either "reply" (the whole reply) or "answer" (only the answer, put into the format)'
                             '; for a container task "files" and/or "shell" ("solution": true runs the task\'s own solution before them; '
@@ -93,11 +93,13 @@ def read(path: Path) -> list[dict[str, Any]]:
         elif acts and not (isinstance(entry.get("shell", ""), str) and isinstance(entry.get("files", {}), dict)
                            and all(isinstance(t, str) for t in entry.get("files", {}).values())):
             problems.append('"files" must map paths to text, and "shell" must be text')
+        elif acts and not (isinstance(entry.get("solution", True), bool) or all(isinstance(s, str) for s in entry["solution"])):
+            problems.append('"solution" must be true, false or a list of step names')
         elif "answer" in entry and not isinstance(entry["answer"], str):
             problems.append('"answer" must be text')
         elif "reply" in entry and not _is_reply(entry["reply"]):
             problems.append('"reply" must be text, or a list of messages with "role" and "content"')
-        if unknown := set(entry) - {"task", "expect", "reply", "answer", "files", "shell", "solution", "name", "why"}:
+        if unknown := set(entry) - {"task", "expect", "reply", "answer", "files", "shell", "solution", "step", "name", "why"}:
             problems.append(f"unknown keys {sorted(unknown)}")
         if problems:
             raise RuntimeError(f"{path.name}, entry {i}: " + "; ".join(problems))
@@ -374,6 +376,9 @@ def describe(payload: dict[str, Any]) -> str:
             lines.append(f"  check first: the script of {row['task']} {row['name']} ended with exit code {row['shell_exit']}, so its change may not be there: {said}")
         elif row.get("unchanged") and row["outcome"] != "not_applied":
             lines.append(f"  check first: {row['task']} {row['name']} changed no file in the container; unless it acted on another service, the untouched solution was scored {said}")
+        if row.get("not_reached"):
+            lines.append(f"  check first: {row['task']} {row['name']}: the run ended before the step {row['not_reached']}, so its files and script were never used; "
+                         'solve the steps before it with "solution": true or a list of their names')  # fmt: skip
         if row["outcome"] == "agrees" and row.get("failed_tests"):
             lines.append(f"  refused: {row['task']} {row['name']}: {' '.join(row['failed_tests'][0].split())[:200]}")
     for said, counts in payload["counts"].items():

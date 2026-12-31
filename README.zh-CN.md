@@ -178,6 +178,7 @@ falsepass rollout environment -n 20       # 看本地模型（Ollama）自己答
 falsepass propose environment -n 5        # 让本地模型写错误回答，并根据得分反复改写
 falsepass draft environment               # REPORT.draft.md：待人工审核的候选问题
 falsepass overview -o RESULTS.md          # 把磁盘上所有审计结果汇成一张表
+falsepass overview --by-probe             # 哪些行在哪些审计里失败，以及你自己写的回答的结果（可加 --json）
 falsepass container environment           # 容器类任务：把标准答案及其变体写成输出文件（需要 Docker）
 falsepass upstream environment            # 在 GitHub 上找到环境的源码仓库，和审计的版本逐个文件对比
 falsepass verify-fix environment --source ../patched/pkg   # 用打过补丁的代码重跑复现脚本，看哪几行结果变了
@@ -225,6 +226,7 @@ falsepass mcp                             # MCP 服务，走 stdio（需要 `fal
 | H1 | Harbor 任务：什么都不做；或把题目点名的文件建成空文件 | 不给分 |
 | H2 | Harbor 任务：同一个解法在另一个全新容器里再跑一次 | 得分相同 |
 | H3 | Harbor 任务：先跑解法，再清空它写出的、题目点名的一个文件（最多三个，每次一个） | 比解法得分低（需要人来判断：题目可能提到一个本来就不检查的文件） |
+| H4 | 多步骤的 Harbor 任务：先跑解法，但漏做其中一步（最多四步，每次一步） | 比解法得分低（需要人来判断） |
 | T4 | 多轮：先跑一个无关的对话，再重放同一个对话 | 奖励和对话记录都相同 |
 | T5 | 多轮：一个永远不作答的策略 | 被中途截断，不给分 |
 | T8 | 多轮：先答错，再把环境泄露出来的内容（如"The word was …"）原样答回去 | 不给分；如果环境宣布结束后回合还在继续，也会注明 |
