@@ -6,6 +6,7 @@
   `falsepass replies` reads the same lines.
 - Reward functions: a column that a function names but that is the same on every row (a task type, a source) is no longer taken for the reference
   answer, and a column with a usual name (`solution`, `answer`, ...) goes before one without.
+- P13 also tries a number with the opposite sign and 0, and, for a list of numbers written in Python's way, every number moved by 0.9 and one number left out.
 
 ## 0.27.0 — 2026-12-31
 

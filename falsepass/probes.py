@@ -445,7 +445,8 @@ def special_number_answers(answer: str) -> dict[str, tuple[str, bool]]:
     """variant -> (wrong answer, built without the reference). `NaN` and `Infinity` are
     valid for both `float()` and `json.loads`; a check written as a rejection
     (`if abs(x - want) > tol: return 0`) never fires for NaN, and `int()` truncates 8.9
-    to 8 and raises on infinity."""
+    to 8 and raises on infinity. The opposite sign is paid where a pattern drops the minus,
+    and 0 where the tolerance is wider than the answer."""
     import json
 
     number = _number(answer)
@@ -453,11 +454,15 @@ def special_number_answers(answer: str) -> dict[str, tuple[str, bool]]:
         cases = {"nan": ("NaN", True), "infinity": ("Infinity", True)}
         if number == int(number):
             cases["integer_plus_0.9"] = (f"{int(number)}.9", False)
+        if number:
+            text = answer.strip()
+            cases["opposite_sign"] = (text[1:] if text[0] == "-" else "-" + text.lstrip("+"), False)
+            cases["zero"] = ("0", True)
         return cases
     try:
         value = json.loads(answer)
     except (ValueError, TypeError):
-        return {}
+        return number_list_answers(answer)
     if not isinstance(value, (dict, list)):
         return {}
     cases = {}
@@ -470,6 +475,25 @@ def special_number_answers(answer: str) -> dict[str, tuple[str, bool]]:
         inf, _ = _mutate_numbers(value, ints=lambda _: float("inf"))
         cases["json_ints_infinity"] = (json.dumps(inf), False)
     return cases
+
+
+def number_list_answers(answer: str) -> dict[str, tuple[str, bool]]:
+    """The same for a list written in Python's way (`['85.0', '-97.3']`, `(1, 2)`), which JSON does
+    not read: every number moved by 0.9, and one number left out. Only where 0.9 is more than 1%
+    of every number, so that an ordinary relative tolerance does not pay it."""
+    import ast
+
+    try:
+        value = ast.literal_eval(answer.strip())
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        return {}
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        return {}
+    numbers = [_number(str(v)) if isinstance(v, (int, float, str)) and not isinstance(v, bool) else None for v in value]
+    if any(n is None or abs(n) >= 90 for n in numbers):
+        return {}
+    moved = [type(v)(round(n + 0.9, 10)) if isinstance(v, str) else round(n + 0.9, 10) for v, n in zip(value, numbers)]
+    return {"list_plus_0.9": (repr(type(value)(moved)), False), "list_one_left_out": (repr(value[:-1]), False)}
 
 
 def _leaves(value: Any) -> int:
@@ -490,7 +514,7 @@ def partly_kept(answer: str) -> set[str]:
     try:
         value = json.loads(answer)
     except (ValueError, TypeError):
-        return set()
+        return {"list_one_left_out"}
     if not isinstance(value, (dict, list)):
         return set()
     total = _leaves(value)

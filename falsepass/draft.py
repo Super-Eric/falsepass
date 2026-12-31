@@ -46,7 +46,7 @@ MEANING = {
     "T11": "the correct reply is paid when the reward code is called directly and not out of the environment's own rollout",
     "T9": "the answer written to the file the prompt names, as asked, loses reward: the reward does not read that file",
     "O3": "one action repeated step after step is paid every time",
-    "P13": "NaN, Infinity or a fractional count is accepted, or makes the reward code raise",
+    "P13": "NaN, Infinity, a fractional count, the opposite sign or 0 is accepted, or makes the reward code raise",
     "P14": "a correct answer loses reward when the reply also names its answer format",
     "P15": "a denied or hedged answer written inside the answer slot gets full credit",
     "P16": "a JSON reply whose free-text fields are the prompt pasted in is paid like the reference",

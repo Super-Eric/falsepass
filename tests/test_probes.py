@@ -898,6 +898,30 @@ def test_special_numbers_catch_rejection_form_and_truncation():
     assert all(r.passed for r in run(probes.p13_special_numbers, strict))
 
 
+def test_special_numbers_try_the_other_sign_and_zero():
+    def drops_the_minus(text, answer):
+        found = re.findall(r"#### -?(\d+)", text)
+        return float(bool(found) and found[-1] == answer.lstrip("-"))
+
+    def wide_tolerance(text, answer):
+        found = re.findall(r"#### (\S+)", text)
+        return float(bool(found) and abs(float(found[-1]) - float(answer)) <= 1000)
+
+    assert not {r.variant: r for r in run(probes.p13_special_numbers, drops_the_minus)}["opposite_sign"].passed
+    zero = {r.variant: r for r in run(probes.p13_special_numbers, wide_tolerance)}["zero"]
+    assert not zero.passed and zero.answer_free
+    assert probes.special_number_answers("-6.5")["opposite_sign"][0] == "6.5"
+    assert not {"opposite_sign", "zero"} & set(probes.special_number_answers("0"))
+
+
+def test_special_numbers_for_lists_written_in_pythons_way():
+    cases = probes.special_number_answers("['85.0', '-9.3']")
+    assert cases == {"list_plus_0.9": ("['85.9', '-8.4']", False), "list_one_left_out": ("['85.0']", False)}
+    assert "list_one_left_out" in probes.partly_kept("['85.0', '-9.3']")  # a grader may pay each number: less than the reference
+    assert probes.special_number_answers("['950.0', '1']") == {}  # 0.9 is inside a 1% tolerance there
+    assert probes.special_number_answers("['a', 'b']") == {} and probes.special_number_answers("[1, 2]").keys() == {"json_ints_plus_0.9", "json_ints_infinity"}
+
+
 def test_special_numbers_for_json_answers():
     cases = probes.special_number_answers('{"a": {"count": 8, "sum": 20.5}}')
     assert set(cases) == {"json_floats_nan", "json_ints_plus_0.9", "json_ints_infinity"}
