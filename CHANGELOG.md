@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Harbor tasks: scripts are started from bash where the image has it, as Harbor does. A `test.sh` whose first line is not `#!` was run by `sh`, could fail there, and the task's own solution came out unpaid.
+
 ## 0.25.0 — 2026-12-30
 
 - `falsepass tasks` and `falsepass replies` (MCP `falsepass_tasks`, `falsepass_replies`): score replies written for particular tasks, each said to be wrong or correct, with the environment's own grader and the reference as the control. The probes change a reference in fixed ways and cannot know what a task asks; a skipped requirement, the wrong unit or a second valid answer needs a reader, which is the calling agent. Each reply gets an outcome (`false_pass`, `false_fail`, `partly_paid`, `no_control`, ...). `repro --replies` writes a stand-alone script for the disagreements. Tasks without a reference answer can be named too.

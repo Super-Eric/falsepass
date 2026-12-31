@@ -178,8 +178,12 @@ class Box:
             limits += ["--memory", str(int(min(float(settings["memory_mb"]) * 1024 * 1024, _capacity[1])))]
         docker("run", "-d", "--rm", "--init", "--label", LABEL, "--name", self.name, *limits, *([] if self.open else ["--network", "none"]),
                *(part for k, v in variables.items() for part in ("-e", f"{k}={v}")), image, "sh", "-c", "sleep infinity", timeout=300)  # fmt: skip
+        self.shell = "sh"
         try:
-            self.run("mkdir -p /logs/agent /logs/verifier /logs/artifacts && chmod 755 /logs && chmod 777 /logs/agent /logs/verifier /logs/artifacts", user="root")
+            found = self.run("mkdir -p /logs/agent /logs/verifier /logs/artifacts && chmod 755 /logs && chmod 777 /logs/agent /logs/verifier /logs/artifacts"
+                             " && { command -v bash || true; }", user="root")[1]  # fmt: skip
+            # Harbor runs everything through bash; a script whose first line is not `#!` is then run by bash too, not by sh
+            self.shell = "bash" if found.strip() else "sh"
         except BaseException:
             self.close()
             raise
@@ -199,7 +203,7 @@ class Box:
         options = [*(["-u", str(user)] if user is not None else []), *(["-w", self.workdir] if self.workdir else []), *(["-i"] if data is not None else []),
                    *(part for k, v in (env or {}).items() for part in ("-e", f"{k}={v}"))]
         try:
-            done = subprocess.run(["docker", "exec", *options, self.name, "sh", "-c", command], capture_output=True, timeout=timeout,
+            done = subprocess.run(["docker", "exec", *options, self.name, self.shell, "-c", command], capture_output=True, timeout=timeout,
                                   input=data, check=False)  # fmt: skip
         except subprocess.TimeoutExpired:
             return 124, f"stopped after {timeout:.0f} s"

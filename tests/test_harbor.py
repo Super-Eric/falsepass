@@ -123,3 +123,13 @@ def test_no_reward_is_not_agreement_and_one_unsupported_task_stops_nothing(tmp_p
     assert rows["crashing"]["outcome"] == "error" and "went wrong" in rows["crashing"]["errors"][0]
     with pytest.raises(RuntimeError, match="no such task: typo"):
         harbor.run_replies(tmp_path, env, [*entries, {"task": "typo", "name": "x", "expect": "wrong", "shell": "true"}], 2)
+
+
+@pytest.mark.skipif(not _docker(), reason="needs a Docker daemon")
+def test_a_script_without_a_shebang_runs_in_bash_as_in_harbor(tmp_path: Path):
+    script = "# a comment first\n#!/bin/bash\nset -o pipefail\nif [[ -s count.txt ]]; then echo 1; else echo 0; fi > /logs/verifier/reward.txt\n"
+    folder = copy(tmp_path, **{"tests/test.sh": script, "environment/Dockerfile": "FROM python:3.13-slim-bookworm\nWORKDIR /app\n"})
+    try:
+        assert harbor_box.submit(harbor_box.Task(folder), {"files": {"count.txt": "12"}}) == (1.0, {"reward": 1.0}, "")
+    finally:
+        harbor_box.remove_built()
