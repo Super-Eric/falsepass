@@ -431,6 +431,10 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
                     "For a game, a simulation or a tool task, write policies: `--policies --force` (MCP: policies=true), "
                     "https://super-eric.github.io/falsepass/docs/agents/#games-simulations-and-tool-tasks",
         }  # fmt: skip
+        if "The grader may refuse correct answers".lower() in validity.lower():
+            extra["next"] = ("First read one task and its stored answer (`falsepass tasks <name>`, MCP: falsepass_tasks). If that answer is right, the "
+                             "grader refuses correct answers and that is the finding: score it with `falsepass replies` as "
+                             "\"expect\": \"correct\". Otherwise: " + extra["next"])  # fmt: skip
         failing = []
     elif (control := control_failed(payload["results"])):
         tasks, failed = control

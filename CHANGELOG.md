@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- When the control fails because the tasks' own stored answers earn (next to) nothing, the audit says that the grader may refuse correct answers, names one stored
+  answer to read, and `next` starts there. Before, the run only stopped or said "inconclusive", although that is what a grader that refuses right answers looks like.
+- `falsepass guide` prints how to use falsepass on one screen (2,000 characters, offline). The same text opens the agents page.
+- `audit` with an option of another command (`--dataset`, `--name`, `--failing`, `--wait`) names the command it belongs to, before anything is installed; `--n 20` works like
+  `-n 20` (it was read as `--no-hash-seed-check`). `init` with the name of an audit that exists says so.
+- Where uv may not download a Python (`UV_OFFLINE`, `UV_PYTHON_DOWNLOADS=never`) and 3.12 is not installed, an installed one is used (3.11, 3.13, 3.14).
+- Reward functions: an answer of numbers over several lines (a matrix, a grid) is no longer called a worked solution without a final answer.
 - Audits of environments on verifiers 0.2.0 to 0.5.2 install `renderers` 0.4.1. renderers 0.5.0 (2026-12-31) removed a name that these releases import, so that every
   v1 episode ended in `ImportError: cannot import name 'OverlongPromptError'`. A `renderers` requirement in env.toml's `extra` is left alone, and stored repro commands get the same pin.
 - `falsepass results <env> --failing` prints one reply per failed row as a JSON line: the task, whether it is wrong or correct, the reward it got and its full text.

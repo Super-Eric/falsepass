@@ -62,12 +62,23 @@ behaviour, and it takes someone who reads the task to see those.
 
 I also stopped thinking of the tool as something that makes a strong agent find more. What I'd use it for is the rest
 of the work: known-good and known-bad replies for many environments in one command, a repro that runs anywhere, and a check
-in CI that a fixed grader stays fixed, where no agent is reading along. I've started measuring whether it helps a weaker
-model. The first round showed no difference either, but my test harness had cut long outputs short, so I don't count it as an answer yet.
+in CI that a fixed grader stays fixed, where no agent is reading along.
+
+## Added later: a weaker model
+
+Maybe a small model needs the tool more. I gave a local 26B model 18 reward functions from one open library, each with a mistake that
+somebody else had already found and written a fix for. A script decided whether a session had found it: the fix had to change the reward of a reply it handed in.
+With falsepass 20 of 36 sessions did, without it 16 of 36. By the rule I had written down first, that is no difference. (An earlier round
+showed none either, but my harness had cut long outputs short, so I don't count it.)
+
+The transcripts told me more than the number. The guide for agents was over 60,000 characters long, and the model read the first fifth. No session used the command
+that scores a reply of your own. And in four cases the grader refused the right answers stored in its own data. falsepass had
+seen exactly that, and reported that its control had failed. Version 0.28.0 has a guide that fits on one screen, and it now says
+that a grader which refuses its own stored answers may be the finding. Whether that helps, these 18 cases can't show any more.
 
 ## Limits
 
-- One run per group and task set, one strong model, six tasks from one benchmark, all with the source at hand. This can
+- The main comparison: one run per group and task set, one strong model, six tasks from one benchmark, all with the source at hand. This can
   show a large effect and nothing smaller.
 - The runs without falsepass weren't naive. They started in my project folder, whose notes describe the tool and what it looks for. That can
   have helped them.

@@ -194,11 +194,11 @@ def command_for(audit_dir: Path, script: str, source: Path | None) -> list[str]:
         floor = source_floor(package) if package else None
         if floor and env.get("verifiers") and newer(floor, env["verifiers"]):
             env = {**env, "verifiers": floor}
-        from falsepass.cli import env_vars
+        from falsepass.cli import default_python, env_vars
 
         command = [
             *(["env", *env_vars(env)] if env_vars(env) else []),
-            "uv", "run", "-q", "--isolated", "--no-project", "--python", env.get("python", "3.12"),
+            "uv", "run", "-q", "--isolated", "--no-project", "--python", env.get("python") or default_python(),
             *install_args(env, package), "python", str((audit_dir / script).resolve()),
         ]  # fmt: skip
     if source is not None and openenv:

@@ -192,7 +192,8 @@ def build(out: Path) -> None:
 
     # The agents page: hand-written Markdown in site/content.
     meta, text = strip_front_matter((SITE / "content" / "agents.md").read_text())
-    text = text.replace("{BASE}", BASE).replace("{ORIGIN}", ORIGIN)
+    guide = (ROOT / "falsepass" / "guide.md").read_text().split("\n", 1)[1].strip().replace("\n## ", "\n### ")  # what `falsepass guide` prints
+    text = text.replace("{GUIDE}", guide).replace("{BASE}", BASE).replace("{ORIGIN}", ORIGIN)
     write(out, "/docs/agents/index.md", text)
     texts.insert(1, (meta["title"], "/docs/agents/", "/docs/agents/index.md", text))
     blurbs["/docs/agents/"] = meta.get("description", "")

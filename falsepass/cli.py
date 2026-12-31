@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import json
 import os
 import re
@@ -103,6 +104,35 @@ def env_vars(env: dict) -> list[str]:
     return [f"{k}={v}" for k, v in (env.get("vars") or {}).items()]
 
 
+@functools.cache
+def default_python() -> str:
+    """The Python of an audit whose env.toml names none: 3.12, which uv downloads when it is missing. Where uv may not
+    download (UV_OFFLINE, UV_PYTHON_DOWNLOADS=never: a sandbox), an installed one that falsepass runs on instead."""
+    if os.environ.get("UV_OFFLINE", "").lower() not in ("1", "true", "yes", "on") and os.environ.get("UV_PYTHON_DOWNLOADS", "") not in ("never", "manual"):
+        return "3.12"
+    for version in ("3.12", "3.11", "3.13", "3.14"):
+        try:
+            if subprocess.run(["uv", "python", "find", version], capture_output=True, check=False, timeout=30).returncode == 0:
+                return version
+        except (OSError, subprocess.TimeoutExpired):
+            break
+    return "3.12"
+
+
+def misplaced_option(extra: list[str], init: argparse.ArgumentParser, env: str) -> str:
+    """What to say when `audit` is given an option of another command: before the virtualenv is built, and with the command meant."""
+    for word in extra:
+        option = word.split("=")[0]
+        if option in ("--failing", "--completion", "--json"):
+            return f"{option} is an option of `falsepass results`: run `falsepass audit {env}`, then `falsepass results {env} {option}`"
+        if option == "--wait":
+            return f"--wait belongs to the MCP tools; `falsepass audit {env}` runs until it has finished (--time-limit SECONDS stops it earlier)"
+        if option.startswith("--") and option in init._option_string_actions and option not in ("--package", "--out", "--jobs", "--seed"):
+            return (f"{option} is an option of `falsepass init`, not of `audit`. {env} is set up already: run `falsepass audit {env}`. "
+                    f"To change that setting, run `falsepass init <target> {option} ... --force` first")  # fmt: skip
+    return ""
+
+
 def uv_command(audit_dir: Path, extra: list[str], module: str = "falsepass.runner", source: str | Path | None = None) -> list[str]:
     env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
     settings = [*(f"{k}={v}" for k, v in OFFLINE_ENV.items() if OFFLINE), *env_vars(env)]
@@ -112,7 +142,7 @@ def uv_command(audit_dir: Path, extra: list[str], module: str = "falsepass.runne
         return [*words, str(audit_dir), what, *extra]
     command = [
         *(["env", *settings] if settings else []),
-        "uv", "run", "--isolated", "--no-project", "--python", env.get("python", "3.12"),
+        "uv", "run", "--isolated", "--no-project", "--python", env.get("python") or default_python(),
         *self_install_args(), "--with", "rewardlint", *install_args(env, source),
     ]  # fmt: skip
     package = ["--package", env["package"]] if env.get("package") else []
@@ -933,6 +963,10 @@ def scaffold(args) -> int:
         info = hub.describe_local(local)
     elif not local.exists() and (args.framework == "inspect" or args.env_id.startswith("inspect_evals/")):
         info = inspect_support.describe_registry(args.env_id)
+    elif not local.exists() and "/" not in args.env_id and (there := find_audit(args.env_id)):
+        print(f"falsepass: {args.env_id} is the name of an audit that is set up already ({there}): run `falsepass audit {args.env_id}`. "
+              "To set it up again, give `init` the file or folder it was made from, with --force", file=sys.stderr)  # fmt: skip
+        return 1
     elif local.exists() or args.env_id.count("/") != 1:
         print(f"falsepass: {args.env_id} is neither a Hub slug (owner/environment), an Inspect task (a .py file, or "
               "a registry name with --framework inspect) nor a folder with a pyproject.toml", file=sys.stderr)
@@ -1020,7 +1054,7 @@ def scaffold(args) -> int:
                 print(f"{audit_dir} is already set up for {info['id']}; next: falsepass audit {ref}")
             return 0
     if audit_dir.exists() and not args.force and not fresh_clone:
-        print(f"falsepass: {audit_dir} already exists. Pass --force to rewrite its env.toml (stored results are kept "
+        print(f"falsepass: {audit_dir} already exists: `falsepass audit {ref}` runs it. Pass --force to rewrite its env.toml (stored results are kept "
               "until the next audit), or --name to set up a second audit next to it.", file=sys.stderr)  # fmt: skip
         return 1
     keys = ("id", "framework", "task", "package", "version", "module", "index", "verifiers", "python", "inspect_ai", "hud",
@@ -1220,7 +1254,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(
         prog="falsepass", description="Probe RL environment verifiers for false passes and false fails.",
-        epilog="Results are leads to reproduce and read, not verdicts. Docs: https://github.com/Super-Eric/falsepass",
+        epilog="Start with `falsepass guide`. Results are leads to reproduce and read, not verdicts. Docs: https://github.com/Super-Eric/falsepass",
     )  # fmt: skip
     parser.add_argument("--version", action="version", version=f"falsepass {build_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1402,6 +1436,7 @@ def main(argv: list[str] | None = None) -> int:
     res.add_argument("--completion", metavar="ID", help="print the full text of one completion (a completion_id from --json)")
     trial = sub.add_parser("demo", help="audit a bundled toy environment with one planted defect (about a minute)")
     trial.add_argument("--dir", type=Path, default=Path("falsepass-demo"), help="where to write the toy environment")
+    sub.add_parser("guide", help="how to use falsepass, on one screen (for an agent: read this first)")
     sub.add_parser("mcp", help="serve falsepass as MCP tools over stdio (needs the `mcp` extra)")
     scan = sub.add_parser("scan", help="static pre-scan of reward source (no environment install needed)")
     scan.add_argument("path", type=Path, help="a Python file or a source directory")
@@ -1420,6 +1455,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("arguments after `--` go to a script of your own: use them with --run --script NAME")
     if extra and args.command not in ("audit", "rollout", "propose", "reach", "container"):  # only these pass options on to the run
         parser.error(f"unrecognized arguments for {args.command}: {' '.join(extra)}")
+    if args.command == "audit" and (wrong := misplaced_option(extra, init, args.env)):
+        parser.exit(2, f"falsepass: {wrong}\n")
     global OFFLINE
     OFFLINE = bool(getattr(args, "offline", False))
     if OFFLINE:
@@ -1449,7 +1486,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if result.get("identical") else 1
             env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
             command = [*(["env", *env_vars(env)] if env_vars(env) else []),
-                       "uv", "run", "--isolated", "--no-project", "--python", env.get("python", "3.12"),
+                       "uv", "run", "--isolated", "--no-project", "--python", env.get("python") or default_python(),
                        *install_args(env), "python", str(Path(path).resolve())]
             print(f"wrote {path} — run it twice from a clean virtualenv and compare stdout (or use --run):\n  {shlex.join(command)}")
         else:
@@ -1489,6 +1526,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print((f"**A later run stopped; these are the results of the run before it.** {later['reason']}\n\n" if later else "")
                   + report.summary(payload))
+        return 0
+
+    if args.command == "guide":
+        print((Path(__file__).parent / "guide.md").read_text(), end="")
         return 0
 
     if args.command == "demo":

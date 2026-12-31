@@ -306,3 +306,49 @@ def test_a_column_that_is_the_same_on_every_row_is_not_the_reference():
     assert reward_support.answer_column(only_kind, {"f": by_kind}) == "kind"  # nothing better: what it named
     with_answer = [{**r, "answer": str(i)} for i, r in enumerate(only_kind)]
     assert reward_support.answer_column(with_answer, {"f": by_kind}) == "answer"
+
+
+def _refusing(tmp_path, paid):
+    """A grader that refuses the data's own right answers: it compares the text with the parsed matrix."""
+    import json
+
+    (tmp_path / "rewards.py").write_text(f"def reward(completions, answer, **kw):\n    return [{paid} if c.strip() else 0.0 for c in completions]\n")
+    rows = [{"prompt": f"Add {i} to every number of the matrix\n1 2\n3 4", "answer": f"{1 + i}.0 {2 + i}.0\n{3 + i}.0 {4 + i}.0"} for i in range(6)]
+    (tmp_path / "data.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    return {"id": "local/rewards", "framework": "reward", "task": str(tmp_path / "rewards.py"), "dataset": str(tmp_path / "data.jsonl")}
+
+
+def test_a_grader_that_pays_its_own_stored_answers_nothing_is_named_as_a_finding(tmp_path):
+    """Found on four known mistakes: the audit stopped, or said "inconclusive", and never that this may be the mistake."""
+    import asyncio
+
+    import pytest
+
+    from falsepass import report
+    from falsepass.auto import AutoAdapter
+
+    adapter = AutoAdapter(_refusing(tmp_path, 0.0))
+    scorer, examples = adapter.load(6, 0)
+    with pytest.raises(RuntimeError, match=r"may refuse correct answers.*earned 0 at best.*row-\d stores \"\d\.0 \d\.0\\n\d\.0") as stop:
+        asyncio.run(adapter.prepare(scorer, examples))
+    assert "worked solutions" not in str(stop.value)  # a matrix is not one
+
+    adapter = AutoAdapter(_refusing(tmp_path, 0.05))
+    scorer, examples = adapter.load(6, 0)
+    asyncio.run(adapter.prepare(scorer, examples))
+    assert "A third reading: the grader may refuse correct answers" in adapter.inferred["validity"]
+    digest = report.digest({"meta": {"environment": "t", "adapter": adapter.inferred, "max_reward": 1.0}, "results": []})
+    assert digest["status"] == "inconclusive" and digest["next"].startswith("First read one task and its stored answer")
+
+
+def test_a_worked_solution_in_words_is_still_told_from_an_answer(tmp_path):
+    import json
+
+    (tmp_path / "rewards.py").write_text("def reward(completions, solution, **kw):\n    return [1.0 for c in completions]\n")
+    text = "First we add the two numbers together.\nThen we divide the result by three, which leaves four."
+    (tmp_path / "data.jsonl").write_text("\n".join(json.dumps({"prompt": f"q{i}", "solution": text}) for i in range(4)))
+    from falsepass.auto import AutoAdapter
+
+    adapter = AutoAdapter({"id": "local/rewards", "framework": "reward", "task": str(tmp_path / "rewards.py"), "dataset": str(tmp_path / "data.jsonl")})
+    adapter.load(4, 0)
+    assert any("worked solutions" in note for note in adapter.load_notes)

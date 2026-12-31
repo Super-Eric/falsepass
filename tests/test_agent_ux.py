@@ -606,3 +606,52 @@ def test_the_most_misplaced_reward_comes_first():
             *group("P2", "full", [0.9] * 4), *group("P14", "full", [0.0, 0.0, 1.0, 1.0]), *group("P10", "zero", [None, 0.0, 0.0, 0.0])]  # fmt: skip
     payload = {"meta": {"environment": "t", "max_reward": 1.0, "adapter": {"validity": "ok"}}, "results": rows, "static": []}
     assert [f["probe"] for f in report.digest(payload)["failing"]] == ["P15", "P6", "P10", "P14", "P2"]
+
+
+def test_audit_names_the_command_an_option_belongs_to(tmp_path, monkeypatch, capsys):
+    """A small model guessed these in 15 of 36 sessions; the answer was a list of all options, after the install."""
+    import pytest
+
+    from falsepass import cli
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "audits" / "rewards").mkdir(parents=True)
+    (tmp_path / "audits" / "rewards" / "env.toml").write_text('[env]\nid = "local/rewards"\nframework = "reward"\n')
+    monkeypatch.setattr(cli, "uv_command", lambda *a, **k: pytest.fail("nothing may be started"))
+    for given, said in ((["--dataset", "data.jsonl"], "option of `falsepass init`"), (["--name=x"], "option of `falsepass init`"),
+                        (["--failing"], "falsepass results rewards --failing"), (["--wait", "300"], "MCP")):  # fmt: skip
+        with pytest.raises(SystemExit) as stop:
+            cli.main(["audit", "rewards", *given])
+        assert stop.value.code == 2 and said in capsys.readouterr().err
+    assert cli.main(["init", "rewards", "--dataset", "data.jsonl"]) == 1
+    assert "is the name of an audit that is set up already" in capsys.readouterr().err
+
+
+def test_an_installed_python_stands_in_where_uv_may_not_download(monkeypatch):
+    from falsepass import cli
+
+    class Found:
+        def __init__(self, code):
+            self.returncode = code
+
+    monkeypatch.setattr(cli.subprocess, "run", lambda command, **k: Found(0 if command[-1] == "3.11" else 2))
+    for setting, want in ((None, "3.12"), ("1", "3.11")):
+        monkeypatch.delenv("UV_OFFLINE", raising=False)
+        monkeypatch.delenv("UV_PYTHON_DOWNLOADS", raising=False)
+        if setting:
+            monkeypatch.setenv("UV_OFFLINE", setting)
+        cli.default_python.cache_clear()
+        assert cli.default_python() == want
+    cli.default_python.cache_clear()
+
+
+def test_the_guide_is_short_and_its_replies_can_be_read(capsys):
+    import json
+
+    from falsepass import cli
+
+    assert cli.main(["guide"]) == 0
+    text = capsys.readouterr().out
+    assert len(text) < 4000 and "falsepass replies NAME" in text
+    rows = [json.loads(line) for line in text.split("```json\n")[1].split("```")[0].splitlines()]
+    assert {r["expect"] for r in rows} == {"wrong", "correct"} and all(r["task"] == "row-0" for r in rows)

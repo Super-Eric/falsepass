@@ -9,6 +9,13 @@ falsepass is built to be driven by a coding agent as much as by a person. Every 
 is non-interactive, writes its results to files, and has a machine-readable form. There
 are three ways in, from most to least structured.
 
+## 0. On one screen
+
+`falsepass guide` prints this without a network. It is enough for a grader with questions and stored answers;
+the rest of this page is for looking things up.
+
+{GUIDE}
+
 ## 1. MCP server
 
 `falsepass mcp` serves the commands as tools over stdio. Any MCP client can start it
@@ -124,6 +131,7 @@ falsepass audit environment --jobs 1      # one task at a time (default: up to 8
 falsepass audit environment --time-limit 1200   # stop after 20 minutes, keeping the rows scored so far
 falsepass audit environment --offline     # a cached Hugging Face dataset without the Hub check (also reach, repro --run, verify-fix)
 falsepass results environment --json      # compact digest, small enough for a context window
+falsepass guide                           # the short version of this page, offline
 falsepass results environment --failing   # only the replies that failed, one JSON line each: task, wrong or correct, reward, full text
 falsepass overview --by-probe --json      # over all audits here: rows that failed, and your own replies that disagreed
 falsepass scan path/to/source --json      # static pre-scan only

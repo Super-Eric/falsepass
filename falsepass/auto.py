@@ -868,6 +868,17 @@ class AutoAdapter(Adapter):
         system = getattr(tasks[0].data, "system_prompt", None) or ""
         return V1EpisodeScorer(self.module, self.load_args, runtime, args, network), pool, (f"{system}\n{tasks[0].data.prompt_text}", None)
 
+    def _refused(self, trial: list[Example], paid: float) -> str:
+        """The reading of a failed control that is a defect: the task's own stored answers are right and earn (next to)
+        nothing. Four of 18 known grader mistakes looked like this, and the run only said that it had no control."""
+        shown = next((ex for ex in trial if ex.answer.strip()), None)
+        if shown is None or self.multi_turn:
+            return ""
+        text = shown.answer if len(shown.answer) <= 120 else shown.answer[:120] + " ..."
+        return (f"The grader may refuse correct answers: the tasks' own stored answers earned {paid:g} at best in every format tried. "
+                f"Read one task ({shown.key} stores {json.dumps(text, ensure_ascii=False)}): if that is a right answer in the form the prompt asks "
+                "for, this is the finding, and `falsepass replies` with it as an \"expect\": \"correct\" reply shows it")  # fmt: skip
+
     async def _reference_inside(self, scorer: Scorer, examples: list[Example], trial: list[Example],
                                 tried: list[str]) -> tuple[dict[str, float], str] | None:  # fmt: skip
         """The answer is a JSON object that no format pays as a whole (a record: the solution next
@@ -1132,7 +1143,8 @@ class AutoAdapter(Adapter):
                    if fields_tried else "")
                 + (f"; the reference was the task data's {field_words(field)}, which may be an input or a target rather than "
                    "the reply the grader wants" if (field := getattr(self, "reference_field", "")) not in ("", "answer") else "")
-                + ": write an adapter with `falsepass init --manual` whose reference is that reply"
+                + (f". {refused}. If it is not, " if (refused := self._refused(trial, 0.0)) else ": ")
+                + "write an adapter with `falsepass init --manual` whose reference is that reply"
                 + "".join(f". Note: {note}" for note in self.load_notes)
             )
         self.max_reward = round(table[best], 6) if abs(table[best] - 1.0) > 1e-9 else 1.0
@@ -1151,6 +1163,8 @@ class AutoAdapter(Adapter):
                 "(a game, a simulation, a judge), or it pays regardless of the answer. Automatic mode "
                 "cannot tell which; the probe results below are not evidence either way"
             )
+            if blank < table[best] < 0.2 and (refused := self._refused(trial, table[best])):
+                validity += f". A third reading: {refused[0].lower()}{refused[1:]}"
             if not self.multi_turn and sum(_json_object(ex.answer) for ex in trial) > len(trial) / 2:
                 validity += (
                     ". The `answer` field holds a JSON object: if it is a grading record rather than the reply the "

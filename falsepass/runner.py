@@ -617,7 +617,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="falsepass audit")  # what the caller typed: an error names the command they can fix
     parser.add_argument("audit_dir", type=Path)
-    parser.add_argument("-n", "--examples", "--tasks", dest="n", type=int, default=25, help="tasks to sample (default 25)")
+    parser.add_argument("-n", "--n", "--examples", "--tasks", dest="n", type=int, default=25, help="tasks to sample (default 25)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--few", type=int, default=3, help="examples for slow probes (P10, P11, extras)")
     parser.add_argument("--package", action="append", default=[], help="record this package's version")
