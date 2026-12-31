@@ -850,8 +850,9 @@ def summary(payload: dict[str, Any]) -> str:
         first = first.replace("|", "\\|").replace("\n", " ")[:160]
         lines.append(f"| {probe} {name} | {variant} | {expected} | {len(rows)} | {len(failed)} | {stats} | {first} |")
 
+    container = (meta.get("loader") or {}).get("kind") == "harbor"
     leaks = term_leak(results, meta.get("weights") or {})
-    if leaks:
+    if leaks and not container:
         lines += [
             "",
             "## Reward terms on known-bad and fixed-strategy completions",
@@ -883,6 +884,10 @@ def summary(payload: dict[str, Any]) -> str:
             evidence = h["evidence"].replace("|", "\\|")
             lines.append(f"| {h['rule']} — {h['meaning']} | {h['file']}:{h['line']} `{h['where']}` | `{evidence}` | {h['verdict']} |")
 
+    if container:
+        lines += ["", "## Next", "", "These checks do not read the task. Whether the tests cover what the instruction asks needs submissions written for it: "
+                  "`falsepass tasks`, then `falsepass replies`."]  # fmt: skip
+        return "\n".join(lines) + "\n"
     lint = payload.get("rewardlint")
     lines += ["", "## rewardlint corpus", ""]
     if lint is None:

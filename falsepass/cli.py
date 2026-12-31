@@ -1212,7 +1212,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     audit = sub.add_parser(
         "audit", help="probe one environment in an isolated virtualenv",
-        epilog="Probe options, passed through to the run: -n N (tasks to sample, default 25), --seed N, "
+        epilog="Probe options, passed through to the run: -n N (tasks to sample, default 25; 5 for Harbor tasks), --seed N, "
                "--few N (tasks for the slower probes, default 3), --search CALLS (mutation search budget per "
                "direction and task; 120 is a good value), --search-examples N, --out DIR (write results "
                "elsewhere), --jobs N (tasks scored at once for single-turn rewards; default up to 8, 1 = one at "
@@ -1234,7 +1234,7 @@ def main(argv: list[str] | None = None) -> int:
     init = sub.add_parser("init", help="set up audits/<name>/ for a Hub environment or a local environment folder")
     init.add_argument("env_id", help="Hub slug (owner/environment), a local folder with a pyproject.toml, an Inspect task file, "
                                      "an Inspect registry name such as inspect_evals/gsm8k, a HUD environment folder, an OpenEnv Space "
-                                     "(hf:owner/space) or folder, or a file of reward functions (TRL GRPOTrainer style, with --dataset)")
+                                     "(hf:owner/space) or folder, a task in Harbor's format or a folder of them, or a file of reward functions (TRL GRPOTrainer style, with --dataset)")
     init.add_argument("--name", help="folder name under audits/ (default: the environment name)")
     init.add_argument("--dir", help="where the audit folder goes (default ./audits); later commands then take the folder's path")
     init.add_argument("--version", help="environment version (default: latest on the Hub)")

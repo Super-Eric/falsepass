@@ -117,7 +117,7 @@ Tasks whose right reply is a refusal: `falsepass init <target> --force --abstain
 
 A folder in Harbor's task format (`task.toml`, `tests/test.sh`) is audited in local Docker containers
 (H0 to H3), Compose files included. `{"task": "t", "name": "n", "expect": "wrong", "solution": true, "shell": "sed -i ... /app/x.py"}`
-is the task's own solution with one thing changed; `shell_exit` in the result means the change may not
+is the task's own solution with one thing changed; `not_applied` or `shell_exit` in the result means the change may not
 be there, `failed_tests` why it was refused. Its `instruction.md` and tests are the place to look for requirements nobody checks.
 
 ## 4. Confirm before you claim

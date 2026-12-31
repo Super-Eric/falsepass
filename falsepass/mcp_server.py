@@ -709,7 +709,8 @@ def build():
         outcome each: false_pass (wrong, paid as much as the reference), false_fail (correct, paid
         less), partly_paid, no_control (the reference is not paid either). A disagreement is a
         lead: read your reply against the task again, then falsepass_repro with replies=true. On a
-        Harbor task look at `failed_tests` and `shell_exit` too: a script that ended with an error may
+        Harbor task look at `failed_tests` and `shell_exit` too (not_applied: the change to the solution
+        changed no file, so nothing was tested): a script that ended with an error may
         have changed nothing. Runs in the background like falsepass_audit."""
         from falsepass import replies as written
 

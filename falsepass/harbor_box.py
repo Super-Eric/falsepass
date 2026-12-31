@@ -125,6 +125,18 @@ class Task:
         return found
 
     @property
+    def files_decide(self) -> bool:
+        """Whether nothing but files of `main` reaches the tests: a separate verifier that is given no more."""
+        return self.separate and not self.collect and all(a["service"] == MAIN for a in self.artifacts)
+
+    @property
+    def workdir(self) -> str | None:
+        """Where a submission starts: from task.toml, or the last WORKDIR of the Dockerfile; None when the base image decides."""
+        file = self.folder / "environment" / "Dockerfile"
+        found = re.findall(r"^\s*WORKDIR\s+(\S+)", file.read_text(encoding="utf-8"), re.M | re.I) if file.is_file() else []
+        return self.environment.get("workdir") or (found[-1].strip("\"'") if found and found[-1].strip("\"'").startswith("/") else None)
+
+    @property
     def tests_dir(self) -> str:
         return self.verifier.get("testdir") or "/tests"
 
@@ -308,6 +320,7 @@ class Box:
             limits += ["--memory", str(int(min(float(settings["memory_mb"]) * 1024 * 1024, capacity()[1])))]
         docker("run", "-d", "--rm", "--init", "--label", LABEL, "--name", self.name, *limits, *([] if self.open else ["--network", "none"]),
                *(part for k, v in variables.items() for part in ("-e", f"{k}={v}")), image, "sh", "-c", "sleep infinity", timeout=300)  # fmt: skip
+        self.image = image
         self.prepare()
 
     def prepare(self) -> None:
@@ -386,6 +399,7 @@ class Stack(Box):
         try:
             compose(self.project, self.title, "up", "-d", "--wait", "--no-build", timeout=1200)
             self.name = self.container(MAIN)
+            self.image = self.project["services"][MAIN]["image"]
         except BaseException:
             self.close()
             raise
@@ -491,6 +505,45 @@ def read_reward(box: Box) -> tuple[float | None, dict[str, float], str]:
     return values.get("reward", sum(values.values()) / len(values)), values, ""
 
 
+SUMS = "while IFS= read -r p; do printf '%s|' \"$p\"; stat -c '%a %u:%g' \"$p\" 2>/dev/null | tr '\\n' ' '; if [ -f \"$p\" ]; then cksum < \"$p\"; else echo; fi; done"
+
+
+def fingerprint(box: Box) -> dict[str, str] | None:
+    """Mode, owner and checksum of what was added, changed or deleted since the image; None when that cannot be told."""
+    if docker("inspect", "--format", "{{len .Mounts}}", box.name, check=False).stdout.strip() != b"0":
+        return None  # `docker diff` does not see a volume
+    lines = [line for line in docker("diff", box.name, check=False).stdout.decode(errors="replace").splitlines()
+             if not line[2:].startswith(("/proc/", "/sys/", "/dev/", "/logs/agent", "/tmp/falsepass-")) and "/__pycache__" not in line]  # fmt: skip
+    if len(lines) > 20_000:
+        return None
+    paths = [line[2:] for line in lines if line[:2] != "D "]
+    code, text = box.run(SUMS, user="root", data="".join(f"{p}\n" for p in paths).encode(), check=False)
+    found = dict(line.rsplit("|", 1) for line in text.splitlines() if "|" in line)
+    return {**found, **{line[2:]: "deleted" for line in lines if line[:2] == "D "}} if not code and len(found) == len(paths) else None
+
+
+def processes(box: Box) -> list[str]:
+    lines = docker("top", box.name, "-eo", "pid,args", check=False).stdout.decode(errors="replace").splitlines()[1:]
+    return sorted(line.split(None, 1)[-1] for line in lines if line.strip())  # Docker wants the pid column; the numbers say nothing
+
+
+def unchanged(box: Box, before: dict[str, str] | None) -> bool:
+    """Whether no file differs from `before`. `sed -i` with a pattern that matches nothing writes the same file again, so what is
+    new in the list is compared with the image."""
+    after = fingerprint(box) if before is not None else None
+    if after is None:
+        return False
+    other = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    if not other:
+        return True
+    if len(other) > 200 or other & before.keys():
+        return False
+    asked = "".join(f"{p}\n" for p in sorted(other)).encode()
+    shipped = docker("run", "--rm", "-i", "--label", LABEL, "--network", "none", "-u", "0", "--entrypoint", "sh", box.image, "-c", SUMS, data=asked, check=False)
+    lines = dict(line.rsplit("|", 1) for line in shipped.stdout.decode(errors="replace").splitlines() if "|" in line)
+    return not shipped.returncode and all(lines.get(path) == after[path] for path in other)
+
+
 def failed_tests(box: Box) -> list[str]:
     """What the verifier says failed: names from its CTRF report, else the last lines it printed."""
     _, text = box.run("cat /logs/verifier/ctrf.json 2>/dev/null", user="root", check=False)
@@ -532,7 +585,9 @@ def submit(task: Task, submission: dict, look=None, log: dict | None = None) -> 
     """Start a fresh container, act, verify. `submission`: `solution` (true: run the task's own solve.sh first), `files`
     ({path: text}, relative to the working directory) and `shell` (a script), in that order, before any test is in the container.
     `look(box)` is called between the submission and the tests. `log`, if given, receives what the reward does not say:
-    `shell_exit` and `shell_output` when the script failed, and `failed_tests` below full marks."""
+    `unchanged` when no file (and no process, where the tests could see it) differs from the task's own solution after `files` and `shell`, `shell_exit` when the script failed,
+    `shell_output` in both cases, and `failed_tests` below full marks."""
+    code, text = 0, ""
     user, limit = task.agent.get("user"), float(task.agent.get("timeout_sec") or 600)
     with start(task) as box:
         box.healthy(task.environment.get("healthcheck"))
@@ -544,6 +599,9 @@ def submit(task: Task, submission: dict, look=None, log: dict | None = None) -> 
             code, text = box.run("(/solution/solve.sh) > /logs/agent/oracle.txt 2>&1", user=user, env=env, timeout=limit, check=False)
             if code == 124:
                 return None, {}, f"solve.sh did not finish within {limit:.0f} s"
+            code, text = 0, ""
+        edits = log is not None and submission.get("solution") and (submission.get("files") or submission.get("shell"))
+        before, running = (fingerprint(box), processes(box)) if edits else (None, [])
         for path, text in (submission.get("files") or {}).items():
             box.write(path, text, user)
         if submission.get("shell"):
@@ -554,7 +612,11 @@ def submit(task: Task, submission: dict, look=None, log: dict | None = None) -> 
             if code == 124:
                 return None, {}, f"the submission did not finish within {limit:.0f} s"
             if code and log is not None:
-                log.update(shell_exit=code, shell_output=text.strip()[-600:])
+                log["shell_exit"] = code
+        if edits and unchanged(box, before) and (task.files_decide or processes(box) == running):
+            log["unchanged"] = True
+        if log and text.strip():
+            log["shell_output"] = text.strip()[-600:]
         if look is not None:
             look(box)
         box.network(None)

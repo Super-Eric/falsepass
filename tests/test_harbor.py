@@ -268,7 +268,7 @@ def test_a_reply_says_which_test_refused_it_and_when_its_script_failed(tmp_path:
     printed = capsys.readouterr()
     rows = {r["name"]: r for r in json.loads((tmp_path / "replies" / "mine.json").read_text())["rows"]}
     assert rows["off_by_one"]["failed_tests"] == ["test_count: 11 != 12"] and "shell_exit" not in rows["off_by_one"]
-    assert rows["not_applied"]["outcome"] == "false_pass" and rows["not_applied"]["shell_exit"] and "no-such-file" in rows["not_applied"]["shell_output"]
+    assert rows["not_applied"]["outcome"] == "not_applied" and rows["not_applied"]["shell_exit"] and "no-such-file" in rows["not_applied"]["shell_output"]
     assert "check first: the script of toy not_applied ended with exit code" in printed.out and "3 of 3 scored" in printed.err
     assert not (tmp_path / "replies" / "partial.jsonl").exists()
 
@@ -282,3 +282,31 @@ def test_more_cpus_than_there_are_is_no_error_with_compose(tmp_path: Path):
         assert harbor_box.submit(harbor.load({"id": "toy", "source": str(folder)})[0]["toy"], {"solution": True})[0] == 1.0
     finally:
         harbor_box.remove_built()
+
+
+@pytest.mark.skipif(not _docker(), reason="needs a Docker daemon")
+def test_a_change_that_changed_nothing_is_not_a_false_pass(tmp_path: Path):
+    folder = copy(tmp_path, **{"tests/test.sh": "#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n"})
+    shells = {"no_match": "sed -i s/nothing-like-this/x/ count.txt", "no_match_in_the_image": "sed -i s/nothing-like-this/x/ data.txt",
+              "wrong_name": "sed -i s/1/2/ no-such-file; echo done", "real": "sed -i s/1/2/ count.txt", "in_the_image": "sed -i s/12/13/ data.txt",
+              "mode_only": "chmod 600 count.txt", "removed": "rm data.txt", "folder": "mkdir extra", "process": "nohup sleep 300 >/dev/null 2>&1 &"}  # fmt: skip
+    entries = [{"task": "toy", "name": n, "expect": "wrong", "solution": True, "shell": s} for n, s in shells.items()]
+    payload = harbor.run_replies(tmp_path, {"id": "toy", "source": str(folder)}, entries, 4)
+    same = {r["name"] for r in payload["rows"] if r["outcome"] == "not_applied"}
+    assert same == {"no_match", "no_match_in_the_image", "wrong_name"}, [(r["name"], r["outcome"]) for r in payload["rows"]]
+    assert payload["counts"]["wrong"] == {"false_pass": 6, "not_applied": 3}
+    assert "no-such-file" in next(r for r in payload["rows"] if r["name"] == "wrong_name")["shell_output"]
+
+
+def test_other_services_matter_unless_only_files_of_main_reach_the_tests(tmp_path: Path):
+    toml = '[verifier]\nenvironment_mode = "separate"\n'
+    def decide(name: str, artifacts: str, more: str = "") -> bool:
+        folder = copy(tmp_path, name)
+        (folder / "task.toml").write_text(f"artifacts = {artifacts}\n{toml}{more}")
+        return harbor_box.Task(folder).files_decide
+    assert decide("a", '["/app/x"]') and not decide("b", '["/app/x", {source = "/y", service = "db"}]')
+    assert not decide("c", '["/app/x"]', '[[verifier.collect]]\ncommand = "curl db > /app/x"\n') and not harbor_box.Task(copy(tmp_path, "d")).files_decide
+
+
+def test_the_working_directory_comes_from_the_dockerfile(tmp_path: Path):
+    assert harbor_box.Task(copy(tmp_path)).workdir == "/app"

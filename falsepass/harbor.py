@@ -153,6 +153,8 @@ def probe_task(task: box.Task, store: dict[str, Any], say: Callable[[str], None]
     rows.append(row(task, "H1", "nothing_done", "untouched", Expect.ZERO, {}, store, answer_free=True))
     say("nothing done")
     named = named_files(task.instruction, wrote)
+    if task.has_solution and not named:
+        task.notes.append(f"no file was emptied (H3, and the empty files of H1): of the {len(wrote)} files the solution wrote the instruction names none, or calls them optional")
     if named:
         rows.append(row(task, "H1", "nothing_done", "empty_files", Expect.ZERO, {"files": dict.fromkeys(named, "")}, store, answer_free=True))
     if control:
@@ -195,6 +197,7 @@ def audit(audit_dir: Path, env: dict[str, Any], n: int = DEFAULT_TASKS, seed: in
     failed: dict[str, str] = {}
 
     def one(name: str) -> list[ProbeResult]:
+        print(f"falsepass: {name}: starting (building its images can take minutes the first time)", file=sys.stderr, flush=True)
         try:
             found = probe_task(tasks[name], store, lambda what: print(f"falsepass: {name}: {what} scored", file=sys.stderr, flush=True))
         except box.BoxError as problem:
@@ -242,7 +245,9 @@ def show(audit_dir: Path, env: dict[str, Any], n: int, keys: list[str], seed: in
         raise RuntimeError(f"no such task: {', '.join(f'{k} ({skipped[k]})' if k in skipped else k for k in unknown)}. Here: {', '.join(sorted(tasks)[:8])}")
     names = keys or sorted(random.Random(seed).sample(sorted(tasks), min(n, len(tasks))))
     shown = [{"task": name, "prompt": tasks[name].instruction, "has_solution": tasks[name].has_solution,
-              "workdir": tasks[name].environment.get("workdir"), "user": tasks[name].agent.get("user"),
+              "workdir": tasks[name].workdir, "user": tasks[name].agent.get("user"),
+              "services": sorted(tasks[name].stack["services"]) if tasks[name].stack else ["main"],
+              "artifacts": [a["source"] if a["service"] == box.MAIN else f"{a['source']} (of {a['service']})" for a in tasks[name].artifacts],
               "folder": str(tasks[name].folder)} for name in names]  # fmt: skip
     payload = {"meta": {"environment": env["id"], "tasks_loaded": len(tasks) + len(skipped), "cannot_run_here": skipped, "format": "container",
                         "write": 'replies are {"files": {path: text}} and/or {"shell": script}, run as the agent in the working directory before the tests; "solution": true runs the task\'s own solution before them'},
@@ -302,9 +307,11 @@ def run_replies(audit_dir: Path, env: dict[str, Any], entries: list[dict[str, An
     controls = {r.example: r for r in results if r.probe == "H0"}
     rows = [{**e, "outcome": "not_run", "score": None, "errors": [skipped[e["task"]]]} for e in every if e["task"] in skipped]
     for entry, r in zip(entries, results[len(controls):], strict=True):
-        verdict = replies.outcome(r, controls.get(r.example), Limits)
-        r.passed = verdict in ("agrees", "same_as_reference", "no_control")
-        rows.append({**replies.result_row(entry, r, controls.get(r.example), verdict, store[r.completion_id]), **runs[entry["task"], entry["name"]]})
+        verdict, log = replies.outcome(r, controls.get(r.example), Limits), runs[entry["task"], entry["name"]]
+        if log.get("unchanged") and r.score is not None and (tasks[entry["task"]].files_decide or not tasks[entry["task"]].stack or log.get("shell_exit")):
+            verdict = "not_applied"  # with other services the script may have acted on one of them, which no file here shows
+        r.passed = verdict in ("agrees", "same_as_reference", "no_control", "not_applied")
+        rows.append({**replies.result_row(entry, r, controls.get(r.example), verdict, store[r.completion_id]), **log})
     partial.unlink()
     note = "" if len(controls) == len(wanted) else "no control on tasks without solution/solve.sh"
     meta = _meta(env, len(wanted), format="container (files and shell)", replies=len(rows), tasks=len(wanted), tasks_with_control=len(controls),

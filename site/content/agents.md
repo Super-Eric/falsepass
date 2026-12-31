@@ -432,8 +432,13 @@ emptied must earn less (H3). Then write submissions with `falsepass_replies`:
 task's own solution runs first: the simplest way to a submission that is right except for one thing.
 
 - Below full marks a row has `failed_tests` (from the verifier's CTRF report, or its last lines): make
-  sure a refusal has the cause you meant. `shell_exit` with `shell_output` means that your script
-  ended with an error, so the change may not be there: a `false_pass` with it proves nothing.
+  sure a refusal has the cause you meant. A submission that changed no file after the solution (a
+  `sed` whose pattern matched nothing) gets the outcome `not_applied`. `shell_exit` with
+  `shell_output` means that your script ended with an error: a `false_pass` with it may show nothing.
+- `shell` runs in bash where the image has it, without `set -e`: write `set -e` yourself, and check
+  that a pattern was found. `files` are written before `shell`, as the same user; paths may be
+  absolute. Both run after the solution, with the task's other services still up and in the state it
+  left; `falsepass tasks` lists the services and the declared artifacts.
 
 - As in Harbor, the tests are copied in only after the submission has ended, and only the control
   sees `solution/`. Separate verifier containers and declared artifacts are supported.
