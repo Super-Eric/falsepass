@@ -595,3 +595,14 @@ def test_failing_replies_are_lines_that_replies_can_read(tmp_path: Path):
     path.write_text("\n".join(json.dumps(x) for x in lines))
     assert [e["task"] for e in replies.read(path)] == ["row-1", "row-1"]
     assert report.failing_replies({**payload, "results": payload["results"][:1]}, {}) == ([], ["no probe row failed"])
+
+
+def test_the_most_misplaced_reward_comes_first():
+    """Full reward for a wrong reply on 2 of 4 tasks matters more than 0.05 on all of them; the same for correct replies refused."""
+    def group(probe, expected, scores):
+        return [{"probe": probe, "name": "n", "variant": "v", "expected": expected, "score": s, "example": f"t{i}", "completion": "x", "completion_id": "",
+                 "passed": s == (1.0 if expected == "full" else 0.0), "detail": "", "answer_free": False, "metrics": {}, "errors": []} for i, s in enumerate(scores)]  # fmt: skip
+    rows = [*group("P1", "full", [1.0] * 4), *group("P6", "zero", [0.05] * 4), *group("P15", "zero", [1.0, 1.0, 0.0, 0.0]),
+            *group("P2", "full", [0.9] * 4), *group("P14", "full", [0.0, 0.0, 1.0, 1.0]), *group("P10", "zero", [None, 0.0, 0.0, 0.0])]  # fmt: skip
+    payload = {"meta": {"environment": "t", "max_reward": 1.0, "adapter": {"validity": "ok"}}, "results": rows, "static": []}
+    assert [f["probe"] for f in report.digest(payload)["failing"]] == ["P15", "P6", "P10", "P14", "P2"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from collections import defaultdict
@@ -349,6 +350,20 @@ def failing_replies(payload: dict[str, Any], completions: dict[str, Any]) -> tup
     return lines, notes or ([] if lines else ["no probe row failed"])
 
 
+def misplaced_reward(rows: list[dict[str, Any]], maximum: float) -> float:
+    """Mean over the tasks of the reward a failed row gave to a wrong reply or withheld from a correct one,
+    as a share of the maximum. A row without a score (the grader raised) pays nothing; a failed row that is
+    about something else (repeatability, the dataset) counts in full."""
+    total = 0.0
+    for r in rows:
+        if r["passed"]:
+            continue
+        paid = r["score"] if isinstance(r["score"], (int, float)) and math.isfinite(r["score"]) else 0.0
+        paid = min(max(paid / maximum, 0.0), 1.0)
+        total += {"zero": paid, "full": 1.0 - paid}.get(r["expected"], 1.0)
+    return total / len(rows)
+
+
 def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[str, Any] | None = None) -> dict[str, Any]:
     """A compact, machine-readable view of a probe run for scripts and coding agents: the
     headline numbers, every probe variant that failed (with one failing completion), and
@@ -390,10 +405,13 @@ def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[
                 partial_credit_note(probe, bad, wrong, payload["meta"].get("max_reward", 1.0)),
             ) if n]) else {}),
         })  # fmt: skip
-    # False passes first (a known-bad completion paid), the most consistent ones on top; then false fails.
+    # False passes first (a known-bad completion paid), then false fails; in each, the most reward given or
+    # withheld by mistake per task on top, so that full reward on half the tasks goes before 0.05 on all of them.
     # T11 before all of them: it says the other rows are not what a real run does.
-    failing.sort(key=lambda f: (f["probe"] != "T11", f["expected"] != "zero", -f["failed"] / f["runs"]))
     meta = payload["meta"]
+    failing.sort(key=lambda f: (f["probe"] != "T11", f["expected"] != "zero",
+                                -misplaced_reward(groups[(f["probe"], f["name"], f["variant"], f["expected"])], meta.get("max_reward") or 1.0),
+                                -f["failed"] / f["runs"]))  # fmt: skip
     adapter = meta.get("adapter")
     validity = adapter.get("validity", "ok") if isinstance(adapter, dict) else "ok"
     extra: dict[str, Any] = {}

@@ -62,7 +62,8 @@ behaviour, and it takes someone who reads the task to see those.
 
 I also stopped thinking of the tool as something that makes a strong agent find more. What I'd use it for is the rest
 of the work: known-good and known-bad replies for many environments in one command, a repro that runs anywhere, and a check
-in CI that a fixed grader stays fixed, where no agent is reading along. I haven't measured whether it helps a weaker model.
+in CI that a fixed grader stays fixed, where no agent is reading along. I've started measuring whether it helps a weaker
+model. The first round showed no difference either, but my test harness had cut long outputs short, so I don't count it as an answer yet.
 
 ## Limits
 
