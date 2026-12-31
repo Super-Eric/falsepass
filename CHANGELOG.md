@@ -3,7 +3,7 @@
 ## Unreleased
 
 - When the control fails because the tasks' own stored answers earn (next to) nothing, the audit says that the grader may refuse correct answers, names one stored
-  answer to read, and `next` starts there. Before, the run only stopped or said "inconclusive", although that is what a grader that refuses right answers looks like.
+  answer to read; `next` of an inconclusive run starts there, and `replies` then measures against 1.0 instead of what the stored answer earned. Before, the run only stopped or said "inconclusive", although that is what a grader that refuses right answers looks like.
 - `falsepass guide` prints how to use falsepass on one screen (2,000 characters, offline). The same text opens the agents page.
 - `audit` with an option of another command (`--dataset`, `--name`, `--failing`, `--wait`) names the command it belongs to, before anything is installed; `--n 20` works like
   `-n 20` (it was read as `--no-hash-seed-check`). `init` with the name of an audit that exists says so.

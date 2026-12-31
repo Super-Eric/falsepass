@@ -609,7 +609,7 @@ def test_the_most_misplaced_reward_comes_first():
 
 
 def test_audit_names_the_command_an_option_belongs_to(tmp_path, monkeypatch, capsys):
-    """A small model guessed these in 15 of 36 sessions; the answer was a list of all options, after the install."""
+    """A small model guessed these in 16 of 36 sessions; the answer was a list of all options, after the install."""
     import pytest
 
     from falsepass import cli

@@ -478,8 +478,8 @@ Only merged fixes are listed; other environments are not named here.
   a model against the reward.
 - Container tasks are checked automatically in Harbor's format (`audit`) and, for verifiers v1 tasks that write a JSON or CSV file, by `falsepass container`. The fixed checks show whether outputs, steps
   and fields are looked at, not whether a requirement is tested: that takes someone who reads the task. In one controlled run (six container tasks, once
-  per group) a strong coding agent found about as many gaps without falsepass as with it, and in a second one (18 known mistakes, 72 sessions)
-  a small local model did not clearly find more with it (20 of 36 sessions against 16 of 36).
+  per group) a strong coding agent found about as many gaps without falsepass as with it.
+- A small local model did not clearly find more with it either: on 18 known mistakes in plain reward functions, 20 of 36 sessions found the mistake with falsepass and 16 of 36 without.
 - Environments on hosted sandboxes or with a paid LLM judge are not covered without credentials.
 - Supported frameworks: verifiers (v1 tool tasksets: generic tool policies automatically,
   task-aware ones written as policies), OpenEnv (environments whose `step()` grades a reply or a

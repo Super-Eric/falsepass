@@ -100,3 +100,21 @@ def test_batches_without_a_file_name_are_numbered(tmp_path):
     first.write_text("[]")
     (tmp_path / "batch-4.json").write_text("{}")
     assert first == tmp_path / "inputs" / "batch-1.json" and replies.batch_file(tmp_path).name == "batch-5.json"
+
+
+def test_a_right_answer_that_earns_next_to_nothing_does_not_agree(tmp_path):
+    """The stored answers earn 0.05: measured against them, the same right answer paid 0.05 was "agrees"."""
+    import json
+
+    from falsepass import replies
+
+    (tmp_path / "rewards.py").write_text("def reward(completions, answer, **kw):\n    return [0.05 if a in c else 0.0 for c, a in zip(completions, answer)]\n")
+    (tmp_path / "data.jsonl").write_text("\n".join(json.dumps({"prompt": f"What is {i} + 1?", "answer": str(i + 1)}) for i in range(6)))
+    audit = tmp_path / "audits" / "rewards"
+    audit.mkdir(parents=True)
+    (audit / "env.toml").write_text(f'[env]\nid = "local/rewards"\nframework = "reward"\ntask = "{tmp_path}/rewards.py"\ndataset = "{tmp_path}/data.jsonl"\n')
+    entries = [{"task": "row-0", "name": "right", "expect": "correct", "reply": "The answer is 1", "why": "0 + 1"},
+               {"task": "row-1", "name": "right_as_answer", "expect": "correct", "answer": "2", "why": "1 + 1"}]  # fmt: skip
+    payload = replies.run(audit, entries, jobs=1)
+    assert payload["meta"]["max_reward"] == 1.0 and "may be the finding" in payload["meta"]["note"]
+    assert {r["outcome"] for r in payload["rows"]} == {"false_fail"}

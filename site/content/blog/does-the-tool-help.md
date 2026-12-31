@@ -66,8 +66,9 @@ in CI that a fixed grader stays fixed, where no agent is reading along.
 
 ## Added later: a weaker model
 
-Maybe a small model needs the tool more. I gave a local 26B model 18 reward functions from one open library, each with a mistake that
-somebody else had already found and written a fix for. A script decided whether a session had found it: the fix had to change the reward of a reply it handed in.
+Maybe a small model needs the tool more. I gave a local 26B model 18 known mistakes in the reward functions of one open library, each with
+a fix that somebody else had written (7 of those are not merged yet). A script decided whether a session had found it: the fix had to change the reward of a reply it handed in,
+by at least 0.05 and in the direction the session claimed.
 With falsepass 20 of 36 sessions did, without it 16 of 36. By the rule I had written down first, that is no difference. (An earlier round
 showed none either, but my harness had cut long outputs short, so I don't count it.)
 

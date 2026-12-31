@@ -877,7 +877,7 @@ class AutoAdapter(Adapter):
         text = shown.answer if len(shown.answer) <= 120 else shown.answer[:120] + " ..."
         return (f"The grader may refuse correct answers: the tasks' own stored answers earned {paid:g} at best in every format tried. "
                 f"Read one task ({shown.key} stores {json.dumps(text, ensure_ascii=False)}): if that is a right answer in the form the prompt asks "
-                "for, this is the finding, and `falsepass replies` with it as an \"expect\": \"correct\" reply shows it")  # fmt: skip
+                "for, this is the finding, and `falsepass replies` shows it: send that answer in the prompt's form as the \"reply\" of a line with \"expect\": \"correct\"")  # fmt: skip
 
     async def _reference_inside(self, scorer: Scorer, examples: list[Example], trial: list[Example],
                                 tried: list[str]) -> tuple[dict[str, float], str] | None:  # fmt: skip

@@ -155,6 +155,11 @@ def _prepare(audit_dir: Path, adapter: Any, scorer: Any, examples: list[Example]
         return ("no control: the reference answer was not paid in any format tried, so nothing shows that this set-up can "
                 "earn the reward at all, and the maximum is assumed to be 1.0")  # fmt: skip
     _use_audit_format(audit_dir, adapter)
+    if "may refuse correct answers" in str((getattr(adapter, "inferred", None) or {}).get("validity", "")):
+        # Measured against a stored answer that is paid 0.05, a correct reply paid 0.05 would "agree".
+        paid, adapter.max_reward = adapter.max_reward, 1.0
+        return (f"no control: the stored answers themselves earn {paid:g} at best, which may be the finding; the maximum is assumed "
+                "to be 1.0")  # fmt: skip
     return ""
 
 
@@ -261,7 +266,8 @@ def run(audit_dir: Path, entries: list[dict[str, Any]], seed: int = 0, jobs: int
     controls: dict[str, ProbeResult] = {}
     try:
         note = _prepare(audit_dir, adapter, scorer, examples, loop, chosen, seed)
-        if note and (bare := next((e for e in entries if "answer" in e), None)):
+        unformatted = str((getattr(adapter, "inferred", None) or {}).get("format", "none")).startswith("none")
+        if note and unformatted and (bare := next((e for e in entries if "answer" in e), None)):
             raise RuntimeError(f'"answer" (task {bare["task"]}, {bare["name"]}) needs an answer format, and none is known here: {note}. '
                                'Give the whole text as "reply"')  # fmt: skip
         parallel = jobs > 1 and concurrent_ok(adapter, scorer)
