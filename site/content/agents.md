@@ -67,13 +67,13 @@ running audit is found again by `falsepass_audit_status`.
 |---|---|---|
 | `falsepass_scan` | `path` | static hints for a source folder or file; nothing is installed |
 | `falsepass_init` | `target` (Prime Hub id, OpenEnv Space `hf:owner/space` or folder, a file of reward functions with `dataset`, local folder, Inspect task, HUD folder, Harbor task folder); optional `name`, `version`, `framework`, `task`, `answers`, `extra`, `without`, `vars` (environment variables set on every run), `dataset`, `functions`, `weights`, `split`, `dataset_config`, `answer_column`, `prompt_column`, `map`, `path`, `abstain`, `env_class`, `action_class`, `env_args`, `host_commands`, `manual`, `policies`, `force` | `{"name": ..., "folder": ..., "framework": ..., "env": {...}, "next": ...}`: `name` is what the other tools take |
-| `falsepass_audit` | `env`, `n` (tasks, default 25), `search` (mutation budget), `wait` (seconds, default 45), `source` (a patched local copy), `time_limit` (seconds; stops and keeps the rows scored so far), `jobs` (tasks at once, 0 = default), `offline` (a cached Hugging Face dataset without the Hub check; also on reach, repro and verify_fix) | the results digest below with `"status": "finished"`, or `"status": "running"` if the audit needs longer |
+| `falsepass_audit` | `env`, `n` (tasks, default 25; 5 for Harbor), `search` (mutation budget), `wait` (seconds, default 45), `source` (a patched local copy), `time_limit` (seconds; stops and keeps the rows scored so far), `jobs` (tasks at once, 0 = default), `fields` (Harbor: output fields changed one at a time per task, default 12), `offline` (a cached Hugging Face dataset without the Hub check; also on reach, repro and verify_fix) | the results digest below with `"status": "finished"`, or `"status": "running"` if the audit needs longer |
 | `falsepass_audit_status` | `env`, `wait` | the same, for an audit already started: results, or `"running"` with the latest progress lines |
 | `falsepass_cancel` | `env` | stops the background job of `env` (audit, reach, repro or verify-fix); results stored earlier stay |
 | `falsepass_results` | `env` | the digest of the last finished run; while a job runs on that environment, also its progress under `job` (the progress alone when nothing has finished yet) |
 | `falsepass_completion` | `env`, `completion_id` | the full text of one completion; the digest shows only its start and end (an episode over 60,000 characters keeps the policy's replies and the first and last 10 messages, each cut to 1,000 characters: `transcript_shortened`; if the replies alone are too long they are cut too: `shortened`) |
 | `falsepass_tasks` | `env`, `n` (tasks, default 5), `tasks` (keys, e.g. `["row-17"]`), `seed`, `wait` | per task its key, prompt, reference, the reference as a reply in the format that is paid and what it earns, and the task's own data row; for a Harbor task the instruction and its folder |
-| `falsepass_replies` | `env`, `replies` (objects `{"task", "name", "expect": "wrong" or "correct", "reply" or "answer", "why"}`; for a Harbor task `files` and/or `shell`), `source` (a patched local copy), `wait` | `counts`, and `disagreements` with an outcome each (`false_pass`, `false_fail`, `partly_paid`, `no_control`, ...), the score and the reference's score on that task |
+| `falsepass_replies` | `env`, `replies` (objects `{"task", "name", "expect": "wrong" or "correct", "reply" or "answer", "why"}`; for a Harbor task `files` and/or `shell`), `source` (a patched local copy), `wait`, `jobs` | `counts`, and `disagreements` with an outcome each (`false_pass`, `false_fail`, `partly_paid`, `no_control`, ...), the score and the reference's score on that task |
 | `falsepass_reach` | `env`, `probe` (e.g. `["P15/denied"]`) and/or `templates` (completions of your own, e.g. `["\\boxed{{answer} \\text{ is wrong}}"]`), `expect` (`zero` or `full`, one value for all templates of the call), `tasks` (0 = every task), `source` (count on a patched local copy), `wait` | per probe row, per template and for the reference (P1) as a control: tasks counted, how many failed, full-reward and error counts, the failing task keys, up to three failing completions, and for a template the text it became on the first task; runs in the background like an audit |
 | `falsepass_repro` | `env`, `probe` (e.g. `["P5"]`), `replies` (true: the disagreements of the last `falsepass_replies` run); `run` (true: also run it twice), `script` (run an existing script instead), `script_args` (arguments for it), `source` (run against a patched local copy), `wait` | where the stand-alone repro script was written; with `run`, whether the two runs were identical, where the first is stored, and how many cases still fail (in the background like an audit) |
 | `falsepass_verify_fix` | `env`, `source` (a patched package, or a patched copy of the audit's `src/`), `known_good` (-1 off, 0 every task, N a sample), `script` (e.g. `repro_replies.py`), `wait` | `report`: the repro lines the patch changes and, with `known_good`, the tasks whose correct answer it stops paying; in the background like an audit |
@@ -124,6 +124,7 @@ falsepass audit environment --jobs 1      # one task at a time (default: up to 8
 falsepass audit environment --time-limit 1200   # stop after 20 minutes, keeping the rows scored so far
 falsepass audit environment --offline     # a cached Hugging Face dataset without the Hub check (also reach, repro --run, verify-fix)
 falsepass results environment --json      # compact digest, small enough for a context window
+falsepass overview --by-probe --json      # over all audits here: rows that failed, and your own replies that disagreed
 falsepass scan path/to/source --json      # static pre-scan only
 ```
 
@@ -427,7 +428,7 @@ in local Docker containers, not in a virtualenv, on 5 tasks by default (`-n`): t
 must be paid in full (H0) and earn the same in a second container (H2), an untouched container and
 empty output files must earn nothing (H1), and the solution with a file the instruction names
 emptied must earn less (H3). The fields of the JSON and CSV files among them are changed one at a
-time, in every record at once (H5: `out.json:rows[].id` paid means that nothing compares that field;
+time, in every record at once (H5: `out.json:rows[].id` paid is a lead: nothing reads that field, or the change made no difference;
 `every_field` paid that the data is not graded at all, perhaps because the verifier builds the file again;
 `--fields N` for more than 12 per task, 0 for none). Then write submissions with `falsepass_replies`:
 `{"task": "my-task", "name": "...", "expect": "wrong", "files": {"out.csv": "..."}}` and/or
@@ -452,7 +453,8 @@ task's own solution runs first: the simplest way to a submission that is right e
   and `setup.sh`, the submission, that step's tests; `min_reward` ends the run early; the reward is
   the mean of the graded steps, or the last one's. H4 leaves one step undone at a time. In a
   submission `"step": "NAME"` says which step `files` and `shell` belong to (default: the last), and
-  `"solution": ["NAME", ...]` solves only those steps. The result has the reward per step (`steps`).
+  `"solution": ["NAME", ...]` solves only those steps. The result has the reward per step (`steps`); a
+  wrong change to the whole solution counts as refused when the step it changes pays nothing.
 - Left out, with the reason in a load note: tasks with GPUs, Windows, a Compose file
   next to the tests or together with a closed network, and tasks that read a variable such as an API
   key from the environment. A Compose file that could reach your machine is left out too: host

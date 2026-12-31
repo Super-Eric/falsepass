@@ -94,7 +94,7 @@ def uv_command(audit_dir: Path, extra: list[str], module: str = "falsepass.runne
     settings = [*(f"{k}={v}" for k, v in OFFLINE_ENV.items() if OFFLINE), *env_vars(env)]
     if env.get("framework") == "harbor":  # falsepass itself drives Docker: no virtualenv
         what = "audit" if module == "falsepass.runner" else "tasks" if "--show" in extra else "replies"
-        words = [*(["env", f"FALSEPASS_SOURCE={Path(source).resolve()}"] if source else []), sys.executable, "-P", "-m", "falsepass.harbor"]
+        words = [*(["env", f"FALSEPASS_SOURCE={Path(source).resolve()}", f"FALSEPASS_AUDIT_SOURCE={Path(source).resolve()}"] if source else []), sys.executable, "-P", "-m", "falsepass.harbor"]  # both: what to read, and that the results say so
         return [*words, str(audit_dir), what, *extra]
     command = [
         *(["env", *settings] if settings else []),
@@ -1636,8 +1636,7 @@ def main(argv: list[str] | None = None) -> int:
         folder = audit_dir / replies.FOLDER
         try:  # a mistake in the file is said at once, before anything is installed
             if str(args.file) == "-":
-                folder.mkdir(exist_ok=True)
-                args.file = folder / "input.json"
+                args.file = replies.batch_file(folder)
                 args.file.write_text(sys.stdin.read())
             replies.read(args.file)
         except (RuntimeError, OSError) as problem:

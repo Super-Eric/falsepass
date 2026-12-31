@@ -93,3 +93,10 @@ def test_repro_of_replies_needs_a_run_first(tmp_path: Path, capsys):
     (folder / "env.toml").write_text('[env]\nid = "toy"\n')
     assert cli(["repro", str(folder), "--replies"]) == 1
     assert "no replies have been scored on toy yet" in capsys.readouterr().err
+
+
+def test_batches_without_a_file_name_are_numbered(tmp_path):
+    first = replies.batch_file(tmp_path)
+    first.write_text("[]")
+    (tmp_path / "batch-4.json").write_text("{}")
+    assert first == tmp_path / "inputs" / "batch-1.json" and replies.batch_file(tmp_path).name == "batch-5.json"

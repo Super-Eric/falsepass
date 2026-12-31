@@ -16,7 +16,7 @@ from falsepass import report
 from falsepass.replies import FOLDER
 
 DISAGREES = ("false_pass", "false_fail", "partly_paid")
-OWN = ("latest.json", "tasks.json", "completions.json")  # what falsepass itself names; the rest are copies per input file
+OWN = ("latest.json", "tasks.json", "completions.json", "input.json")  # what falsepass itself names; the rest are copies per input file
 SHOWN = 5
 
 
@@ -32,12 +32,15 @@ def folders(names: list[str], root: Path) -> list[Path]:
 
 
 def scored_replies(folder: Path) -> list[dict[str, Any]]:
-    """The caller's replies, each once: a file scored twice counts as it came out last, and `latest.json` only if no copy is there."""
+    """The caller's replies, each once: a file scored twice counts as it came out last, and `latest.json` only if no copy is there.
+    Batches scored on a patched copy (`--source`) are left out."""
     kept = sorted((p for p in (folder / FOLDER).glob("*.json") if p.name not in OWN), key=lambda p: p.stat().st_mtime)
     rows: dict[tuple[str, str, str], dict[str, Any]] = {}
     for path in kept or [p for p in [folder / FOLDER / "latest.json"] if p.is_file()]:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        for row in payload.get("rows") or [] if isinstance(payload, dict) else []:
+        if not isinstance(payload, dict) or payload.get("meta", {}).get("source"):  # a patched copy's: not what the release does
+            continue
+        for row in payload.get("rows") or []:
             rows[path.stem, str(row.get("task")), str(row.get("name"))] = {**row, "file": path.name}
     return list(rows.values())
 

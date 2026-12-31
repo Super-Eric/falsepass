@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.27.0 — 2026-12-31
 
 - Harbor tasks with several steps (`[[steps]]`) run, as in Harbor: one environment for all steps, each with its own instruction, files, `setup.sh`, healthcheck, settings and tests (laid over the shared ones); `min_reward` ends the run early, and the reward is the mean of the graded steps or the last one's (`multi_step_reward_strategy`). New check H4: the solution with one step left undone must earn less. In `replies`, `"step"` names the step a change belongs to and `"solution"` may be a list of steps; the result has the reward per step, and a change to a step that was not reached is `not_applied`. When a step cannot run at all, Harbor leaves it out of the mean, so a solution can earn 1 without it: the audit says so.
-- New check H5 for Harbor tasks: the solution's own JSON, JSON Lines or CSV output with one field changed in every record, and with every number NaN, must earn less than the solution. It lists the fields a verifier never compares, without a model. Up to 12 per task, `--fields N` for more or none; a task with such files takes longer than before.
+- New check H5 for Harbor tasks: the solution's own JSON, JSON Lines or CSV output with one field changed in every record, and with every number NaN, must earn less than the solution. What is still paid is a lead: a field nobody reads, or a change that makes no difference to what is graded. Up to 12 per task, `--fields N` for more or none; a task with such files takes longer than before.
+- Replies: every batch sent through MCP or standard input is kept under its own name (`replies/batch-1.json`, ...), so a later one no longer hides it. `draft` lists the replies that disagree; before, it said "every probe passed" when only they had shown something. Scoring a patched copy is marked in the results (`meta.source`), and `repro --replies` refuses to replay such a batch instead of overwriting the release's evidence.
+- Harbor tasks: `audit --source` keeps the release's results in `release-run/`, as for other environments. The audit names the fields and files it left out. A test that failed with an assertion shows it. In MCP, `falsepass_audit` has `fields`, `falsepass_replies` has `jobs`, and 5 Harbor tasks are the default there too.
 - `failed_tests` in more cases: when no test is listed as failed, the checks marked as not passed in another JSON file the verifier wrote, or the lines it printed with FAIL in them, instead of the end of its output.
 - `overview --by-probe [AUDIT ...] [--json]`: over many audits, which probe rows failed where, and the disagreements among your own replies.
 

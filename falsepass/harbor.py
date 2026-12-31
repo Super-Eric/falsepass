@@ -77,7 +77,7 @@ def load(env: dict[str, Any]) -> tuple[dict[str, box.Task], dict[str, str]]:
     values, root = {k: str(v) for k, v in (env.get("vars") or {}).items()}, Path(env["source"])
     tasks, skipped = {}, {}
     for folder in task_folders(root):
-        name = folder.name if folder == root else str(folder.relative_to(root))
+        name = Path(env.get("release") or root).name if folder == root else str(folder.relative_to(root))  # a patched copy may have any folder name
         try:
             task = box.Task(folder, values)
             task.check()
@@ -167,6 +167,8 @@ def changed_fields(task: box.Task, named: list[tuple[box.Task, str]], texts: dic
     rows, queues, tried = [], [], 0
     for step, path in named:
         text = texts.get((step.step, path), "")
+        if not text and path.lower().endswith(fields.SUFFIXES):
+            task.notes.append(f"{path}: over {fields.LIMIT // 1000} kB or no text, so its fields were not changed (H5)")
         same = fields.rewritten(path, text)
         if same is None or not (changes := fields.changes(path, text)):
             continue
@@ -190,7 +192,8 @@ def changed_fields(task: box.Task, named: list[tuple[box.Task, str]], texts: dic
                 rows.append(row(task, "H5", "field_changed", f"{short}:{label}", Expect.BELOW_REFERENCE, submission, store, control))
                 tried += 1
     if tried < total:
-        task.notes.append(f"H5 changed {tried} of {total} fields; `--fields {total}` for all")
+        left = [f"{short}:{label}" for queue in queues for short, label, _ in queue]
+        task.notes.append(f"H5 changed {tried} of {total} fields; `--fields {total}` for all. Not changed: {', '.join(left[:10])}" + (f" and {len(left) - 10} more" if len(left) > 10 else ""))
     return rows
 
 
@@ -238,6 +241,8 @@ def probe_task(task: box.Task, store: dict[str, Any], say: Callable[[str], None]
         for step, path in named[:EMPTIED]:
             submission = {**SOLUTION, "files": {path: ""}, **({"step": step.step} if step.step else {})}
             rows.append(row(task, "H3", "output_emptied", emptied(step, path), Expect.BELOW_REFERENCE, submission, store, control))
+        if rest := [path for _, path in named[EMPTIED:]]:
+            task.notes.append(f"H3 emptied {EMPTIED} of {len(named)} files; not emptied: {', '.join(rest[:10])}" + (f" and {len(rest) - 10} more" if len(rest) > 10 else ""))
         for step in [s for s in task.steps if matters(task, s)][:SKIPPED] if len(task.steps) > 1 else []:
             others = [s.step for s in task.steps if s is not step]
             rows.append(row(task, "H4", "step_skipped", step.step, Expect.BELOW_REFERENCE, {"solution": others}, store, control))
@@ -253,7 +258,8 @@ def _meta(env: dict[str, Any], examples: int, **more: Any) -> dict[str, Any]:
     return {
         "environment": env["id"], "date": date.today().isoformat(), "examples": examples, "python": platform.python_version(),
         "falsepass": falsepass.build_version(), "max_reward": FULL, "bad_tolerance": 0.0, "weights": {}, "versions": {"docker": version},
-        "loader": {"kind": "harbor", "source": env["source"], "vars": sorted(env.get("vars") or {})}, **more,
+        **({"source": env["source"]} if env.get("release") else {}),
+        "loader": {"kind": "harbor", "source": env.get("release", env["source"]), "vars": sorted(env.get("vars") or {})}, **more,
     }  # fmt: skip
 
 
@@ -267,8 +273,8 @@ def _none(skipped: dict[str, str]) -> RuntimeError:
     return RuntimeError("no task here can be run: " + "; ".join(f"{k}: {v}" for k, v in list(skipped.items())[:5]) if skipped else "no Harbor task found")
 
 
-def audit(audit_dir: Path, env: dict[str, Any], n: int = DEFAULT_TASKS, seed: int = 0, jobs: int = DEFAULT_JOBS, out: Path | None = None, limit: int = FIELDS) -> dict[str, Any]:
-    from falsepass import report, static
+def audit(audit_dir: Path, env: dict[str, Any], n: int = DEFAULT_TASKS, seed: int = 0, jobs: int = DEFAULT_JOBS, out: Path | None = None, limit: int = FIELDS, unused: list[str] | None = None) -> dict[str, Any]:
+    from falsepass import report, runner, static
 
     _daemon()
     began = time.monotonic()
@@ -298,6 +304,8 @@ def audit(audit_dir: Path, env: dict[str, Any], n: int = DEFAULT_TASKS, seed: in
         raise RuntimeError("no task could be scored: " + "; ".join(f"{k}: {v}" for k, v in list(failed.items())[:3]))
     notes = [f"{name}: not scored, {why}" for name, why in failed.items()]
     notes += [f"{len(skipped)} tasks cannot run here and were left out, e.g. {k}: {v}" for k, v in list(skipped.items())[:1]]
+    notes.append("the fixed checks do not read the task: whether the tests cover what the instruction asks needs submissions written for it (`falsepass tasks`, `falsepass replies`)")
+    notes += [f"not used for Harbor tasks: {' '.join(unused)}"] if unused else []
     notes += [f"{name}: {note}" for name in names for note in tasks[name].notes]
     if bare := [name for name in names if not tasks[name].has_solution]:
         notes.append(f"no solution/solve.sh, so no control, on {len(bare)} tasks ({', '.join(bare[:3])}): only H1 ran there")
@@ -313,6 +321,8 @@ def audit(audit_dir: Path, env: dict[str, Any], n: int = DEFAULT_TASKS, seed: in
     }  # fmt: skip
     out = out or audit_dir
     out.mkdir(parents=True, exist_ok=True)
+    if kept := runner.keep_release_run(out, bool(env.get("release"))):
+        notes.append(kept)
     (out / "completions.json").write_text(json.dumps(store, ensure_ascii=True))
     (out / "probe-results.json").write_text(json.dumps(payload, indent=1, ensure_ascii=True))
     (out / "summary.md").write_text(report.summary(payload))
@@ -403,6 +413,8 @@ def run_replies(audit_dir: Path, env: dict[str, Any], entries: list[dict[str, An
             verdict = "not_applied"  # with other services the script may have acted on one of them, which no file here shows
         if log.get("not_reached"):
             verdict = "not_applied"
+        elif verdict == "partly_paid" and entry.get("solution") is True and log.get("steps", {}).get(entry.get("step") or tasks[entry["task"]].steps[-1].step, 1) <= EPS:
+            verdict = "agrees"  # refused in the step it changes; the rest is the solution's own pay for the other steps
         r.passed = verdict in ("agrees", "same_as_reference", "no_control", "not_applied")
         rows.append({**replies.result_row(entry, r, controls.get(r.example), verdict, store[r.completion_id]), **log})
     partial.unlink()
@@ -467,10 +479,10 @@ def main(argv: list[str] | None = None) -> int:
     audit_dir = args.audit_dir.resolve()
     env = tomllib.loads((audit_dir / "env.toml").read_text())["env"]
     if source := falsepass_source():
-        env["source"] = source
+        env |= {"source": source, "release": env["source"]}  # a repro replays the release
     try:
         if args.what == "audit":
-            payload = audit(audit_dir, env, args.n or DEFAULT_TASKS, args.seed, args.jobs, args.out, args.fields)
+            payload = audit(audit_dir, env, args.n or DEFAULT_TASKS, args.seed, args.jobs, args.out, args.fields, ignored)
             print(report.summary(payload))
         elif args.what == "tasks":
             payload = show(audit_dir, env, args.n or DEFAULT_TASKS, args.task, args.seed)

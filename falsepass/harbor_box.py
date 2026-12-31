@@ -585,6 +585,12 @@ def unchanged(box: Box, before: dict[str, str] | None) -> bool:
     return not shipped.returncode and all(lines.get(path) == after[path] for path in other)
 
 
+def asserted(test: dict) -> str:
+    """Why a test failed: pytest's own lines from the trace (`E   assert 0.91 >= 0.98`), else the message."""
+    lines = [line[1:].strip() for line in str(test.get("trace") or "").splitlines() if re.match(r"E\s+\S", line)]
+    return " ".join(lines[:3]) or str(test.get("message") or "").strip()
+
+
 def not_passed(report: object, path: str = "") -> list[str]:
     """Entries of a verifier's own JSON report that say they did not pass: `{"name": ..., "passed": false}` or a plain `"check": false`."""
     if isinstance(report, list):
@@ -608,7 +614,7 @@ def failed_tests(box: Box) -> list[str]:
     printed with FAIL in them, else the last ones."""
     _, text = box.run("cat /logs/verifier/ctrf.json 2>/dev/null", user="root", check=False)
     with contextlib.suppress(ValueError, TypeError, KeyError, AttributeError):
-        if names := [f"{t['name']}: {str(t.get('message') or '').strip()[:200]}".rstrip(": ") for t in json.loads(text)["results"]["tests"] if t["status"] == "failed"]:
+        if names := [f"{t['name']}: {asserted(t)[:200]}".rstrip(": ") for t in json.loads(text)["results"]["tests"] if t["status"] == "failed"]:
             return names[:20]
     listed = box.run("find /logs/verifier -maxdepth 1 -name '*.json' ! -name ctrf.json ! -name reward.json -size -1000k | sort | head -5", user="root", check=False)[1]
     for name in listed.splitlines():

@@ -963,6 +963,9 @@ def generate(audit_dir: Path, probes: list[str] | None = None, per_group: int = 
         )
     completions = json.loads((stored / "completions.json").read_text())
     points = (payload["meta"].get("scale") or {}).get("points") or {}  # reference-relative rewards: floor and reference per task
+    if replies and payload["meta"].get("source"):
+        raise RuntimeError(f"the last replies were scored on a patched copy ({payload['meta']['source']}), and a repro replays the release: "
+                           "score them again without --source first; `falsepass verify-fix` compares a repro with and without a patch")  # fmt: skip
     cases = select(payload["results"], completions, probes, 10**6 if replies else per_group, points)  # the caller's replies: all of them
     if not cases:
         raise RuntimeError(why_none(payload["results"], completions, probes))

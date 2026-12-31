@@ -535,14 +535,16 @@ def build():
         return result
 
     @tool
-    def falsepass_audit(env: Env, n: Annotated[int, _arg("tasks sampled from the dataset (default 25)")] = 25,
+    def falsepass_audit(env: Env, n: Annotated[int, _arg("tasks sampled from the dataset (0 = the default: 25, or 5 for Harbor container tasks)")] = 0,
                         search: Annotated[int, _arg("mutation search: scorer calls per direction and task (0 = off; 120 is a good value)")] = 0,
                         wait: Wait = 45, workdir: Workdir = ".",
                         source: Annotated[str, _arg("install the environment from this local folder (a patched copy, relative to "
                                                     "workdir) instead of its release")] = "",
                         offline: Offline = False,
                         time_limit: Annotated[int, _arg("stop after this many seconds and keep the rows scored so far (0 = no limit)")] = 0,
-                        jobs: Annotated[int, _arg("tasks scored at once where safe (0 = the default, up to 8; 1 = one at a time)")] = 0) -> Any:  # fmt: skip
+                        jobs: Annotated[int, _arg("tasks scored at once where safe (0 = the default, up to 8; 1 = one at a time)")] = 0,
+                        fields: Annotated[int, _arg("Harbor tasks: fields of the solution's JSON or CSV output changed one at a time, per task "
+                                                    "(default 12; 0 = none)")] = -1) -> Any:  # fmt: skip
         """Probe one environment set up with falsepass_init: installs it in a throw-away
         virtualenv and scores known-good and known-bad completions with its own reward code.
 
@@ -556,8 +558,9 @@ def build():
         environment from a local folder (a patched copy, relative to `workdir`) instead of its
         release: the whole probe suite against a fix."""
         local = ["--source", str((Path(workdir).expanduser() / source).resolve())] if source else []
-        started = _start_audit(env, [*local, "-n", str(n), *(["--search", str(search)] if search else []), *(["--offline"] * offline),
-                                     *(["--time-limit", str(time_limit)] if time_limit > 0 else []), *(["--jobs", str(jobs)] if jobs > 0 else [])], workdir)
+        started = _start_audit(env, [*local, *(["-n", str(n)] if n > 0 else []), *(["--search", str(search)] if search else []), *(["--offline"] * offline),
+                                     *(["--time-limit", str(time_limit)] if time_limit > 0 else []), *(["--jobs", str(jobs)] if jobs > 0 else []),
+                                     *(["--fields", str(fields)] if fields >= 0 else [])], workdir)
         if started.get("status") == "error":
             raise RuntimeError(f"{started['error']}. {started['next']}")
         if started.get("command", "audit") != "audit":
@@ -696,8 +699,10 @@ def build():
                               'one object per reply: {"task": "row-3", "name": "wrong_unit", "expect": "wrong" or "correct", "reply": "the '
                               'whole reply" (or a list of assistant messages), "why": "one line"}; "answer" in place of "reply" gives only '
                               "the answer, put into the answer format. A Harbor container task takes \"files\" ({\"out.txt\": \"...\"}) "
-                              "and/or \"shell\" (a script) instead, and \"solution\": true to run the task's own solution before them")],
+                              "and/or \"shell\" (a script) instead, and \"solution\": true to run the task's own solution before them; "
+                              "in a task with steps \"step\" names the one they belong to (default: the last)")],
                           source: Annotated[str, _arg("score with this patched copy of the environment (relative to workdir)")] = "",
+                          jobs: Annotated[int, _arg("replies scored at once where safe (0 = the default; 1 = one at a time)")] = 0,
                           wait: Wait = 45, workdir: Workdir = ".", offline: Offline = False) -> Any:  # fmt: skip
         """Score replies you wrote for particular tasks with the environment's own grader. The
         probes of falsepass_audit change the reference in fixed ways; this finds what needs the
@@ -717,11 +722,10 @@ def build():
         folder = _audit_dir(workdir, env)
         if not (folder / "env.toml").is_file():
             raise RuntimeError(f"no audits/{env}/env.toml under {Path(workdir).expanduser().resolve()}. Call falsepass_init first")
-        (folder / written.FOLDER).mkdir(exist_ok=True)
-        file = folder / written.FOLDER / "input.json"
+        file = written.batch_file(folder / written.FOLDER)
         file.write_text(json.dumps(replies, indent=1))
         written.read(file)  # a mistake in a reply is a tool error now, not a failed job later
-        args = [str(file), *(["--offline"] * offline)]
+        args = [str(file), *(["--jobs", str(jobs)] if jobs > 0 else []), *(["--offline"] * offline)]
         if source:
             path = Path(source).expanduser()
             args += ["--source", str((path if path.is_absolute() else Path(workdir).expanduser() / path).resolve())]

@@ -8,7 +8,7 @@ def test_every_field_is_changed_in_every_record():
     found = dict(fields.changes("/app/out.json", text))
     assert list(found) == ["every_field", "numbers_nan", "total", "ok", "lines[].kg", "lines[].code"]
     assert [r["kg"] for r in json.loads(found["lines[].kg"])["lines"]] == [4.0, 5.0] and json.loads(found["lines[].kg"])["total"] == 3
-    assert [r["code"] for r in json.loads(found["lines[].code"])["lines"]] == ["A8", "B9"]
+    assert [r["code"] for r in json.loads(found["lines[].code"])["lines"]] == ["B8", "A7"]  # another value of the same field
     assert found["numbers_nan"].count("NaN") == 3 and json.loads(fields.rewritten("x.json", text)) == json.loads(text)
 
 
@@ -18,9 +18,9 @@ def test_a_dictionary_used_as_a_table_is_one_record_type():
 
 
 def test_csv_and_json_lines():
-    assert dict(fields.changes("a.csv", "id,price\n1,2.50\n2,3.00\n")) == {"every_field": "id,price\n2,3.50\n3,4.00\n", "numbers_nan": "id,price\n1,nan\n2,nan\n", "id": "id,price\n2,2.50\n3,3.00\n", "price": "id,price\n1,3.50\n2,4.00\n"}
+    assert dict(fields.changes("a.csv", "id,price\n1,2.50\n2,3.00\n")) == {"every_field": "id,price\n2,3.50\n3,4.00\n", "numbers_nan": "id,price\nnan,nan\nnan,nan\n", "id": "id,price\n2,2.50\n1,3.00\n", "price": "id,price\n1,3.00\n2,2.50\n"}
     assert fields.rewritten("a.csv", "id,price\r\n1,2\r\n") == "id,price\r\n1,2\r\n"
-    assert dict(fields.changes("a.jsonl", '{"a": "x"}\n{"a": "y"}\n')) == dict.fromkeys(["every_field", "a"], '{"a": "changed"}\n{"a": "changed"}\n')
+    assert dict(fields.changes("a.jsonl", '{"a": "x"}\n{"a": "y"}\n')) == {"every_field": '{"a": "changed"}\n{"a": "changed"}\n', "a": '{"a": "y"}\n{"a": "x"}\n'}
 
 
 def test_what_is_no_data_file_gives_nothing():

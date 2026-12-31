@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import os
 import re
 import sys
 from collections import Counter
@@ -327,8 +328,17 @@ def finish(folder: Path, meta: dict[str, Any], rows: list[dict[str, Any]], resul
     counted = Counter((r["expect"], r["outcome"]) for r in rows)
     counts = {said: {name: counted[said, name] for name in OUTCOMES if counted[said, name]} for said in EXPECT}
     folder.mkdir(parents=True, exist_ok=True)
+    if patched := os.environ.get("FALSEPASS_AUDIT_SOURCE"):
+        meta["source"] = patched
     (folder / "completions.json").write_text(json.dumps(completions, ensure_ascii=True, default=str))
     return _store({"meta": meta, "counts": counts, "rows": rows, "results": results}, folder, "latest.json")
+
+
+def batch_file(folder: Path) -> Path:
+    """Where a batch that came without a file name goes: its results are kept under the same name, `batch-N.json`."""
+    (folder / "inputs").mkdir(parents=True, exist_ok=True)
+    taken = [int(m[1]) for p in [*folder.glob("batch-*.json"), *(folder / "inputs").glob("batch-*.json")] if (m := re.fullmatch(r"batch-(\d+)", p.stem))]
+    return folder / "inputs" / f"batch-{max(taken, default=0) + 1}.json"
 
 
 def keep_as(payload: dict[str, Any], stem: str) -> None:

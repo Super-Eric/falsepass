@@ -416,7 +416,7 @@ def test_a_task_with_steps_from_audit_to_repro(tmp_path: Path):
     early = harbor.run_replies(tmp_path, env, [{"task": "stepped", "name": "no_first_step", "expect": "wrong", "files": {"total.txt": "17"}}], 1)
     assert early["rows"][0]["outcome"] == "not_applied" and early["rows"][0]["not_reached"] == "report" and "ended before the step report" in replies.describe(early)
     scored = {r["name"]: r for r in harbor.run_replies(tmp_path, env, entries, 3)["rows"]}
-    assert {n: r["outcome"] for n, r in scored.items()} == {"ignores_extra": "partly_paid", "data_changed": "false_pass", "same": "not_applied"}
+    assert {n: r["outcome"] for n, r in scored.items()} == {"ignores_extra": "agrees", "data_changed": "false_pass", "same": "not_applied"}
     assert scored["ignores_extra"]["steps"] == {"count": 1.0, "report": 0.0} and scored["ignores_extra"]["failed_tests"][0].startswith("report")
     from falsepass import repro
 
@@ -468,3 +468,51 @@ def test_a_field_nobody_checks_is_found(tmp_path):
     unread = harbor.audit(tmp_path, env, jobs=1)
     assert [(r["variant"], r["passed"]) for r in unread["results"] if r["probe"] == "H5"] == [("out.json:unchanged", True), ("out.json:every_field", False)]
     assert any("the data in it is not graded" in note for note in unread["meta"]["notes"])
+
+
+@pytest.mark.skipif(not _docker(), reason="needs a Docker daemon")
+def test_a_data_file_that_is_not_read_is_named(tmp_path, monkeypatch):
+    folder = tmp_path / "invoice"
+    for name, text in (("instruction.md", "Write /app/out.json."), ("solution/solve.sh", DATA), ("tests/test.sh", READS),
+                       ("environment/Dockerfile", "FROM python:3.13-slim-bookworm\nWORKDIR /app\n"), ("task.toml", 'version = "1.0"\n')):  # fmt: skip
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+    monkeypatch.setattr(harbor.fields, "LIMIT", 20)
+    found = harbor.audit(tmp_path, {"id": "local/invoice", "source": str(folder)}, jobs=1)
+    assert not [r for r in found["results"] if r["probe"] == "H5"] and any("/app/out.json: over" in note for note in found["meta"]["notes"])
+
+
+def test_the_assertion_is_shown_when_the_message_says_nothing():
+    from falsepass.harbor_box import asserted
+
+    assert asserted({"message": "The test failed in the call phase", "trace": "def t():\n>   assert x >= 0.98\nE   assert 0.91 >= 0.98\n\nt.py:3"}) == "assert 0.91 >= 0.98"
+    assert asserted({"message": " 11 != 12 "}) == "11 != 12" and asserted({}) == ""
+
+
+@pytest.mark.skipif(not _docker(), reason="needs a Docker daemon")
+def test_a_patched_copy_does_not_replace_the_release(tmp_path, monkeypatch):
+    import shutil
+
+    from falsepass import across, draft, repro
+
+    folder = tmp_path / "invoice"
+    for name, text in (("instruction.md", "Write /app/out.json."), ("solution/solve.sh", DATA), ("tests/test.sh", READS),
+                       ("environment/Dockerfile", "FROM python:3.13-slim-bookworm\nWORKDIR /app\n"), ("task.toml", 'version = "1.0"\n')):  # fmt: skip
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+    shutil.copytree(folder, tmp_path / "patched")
+    audit = tmp_path / "audits" / "invoice"
+    audit.mkdir(parents=True)
+    (audit / "env.toml").write_text(f'[env]\nid = "local/invoice"\nframework = "harbor"\nsource = "{folder}"\n')
+    batch = tmp_path / "mine.jsonl"
+    batch.write_text('{"task": "invoice", "name": "other_currency", "expect": "wrong", "solution": true, "shell": "sed -i s/EUR/USD/ /app/out.json"}\n')
+    assert harbor.main([str(audit), "audit", "--fields", "0"]) == 0 and harbor.main([str(audit), "replies", str(batch)]) == 0
+    assert [r["name"] for r in across.scored_replies(audit)] == ["other_currency"]
+    assert "false_pass: `invoice` other_currency, said wrong, earns 1.0" in draft.draft(audit).read_text()
+    monkeypatch.setenv("FALSEPASS_SOURCE", str(tmp_path / "patched"))
+    assert harbor.main([str(audit), "audit", "--fields", "0"]) == 0 and harbor.main([str(audit), "replies", str(batch)]) == 0
+    stored = json.loads((audit / "probe-results.json").read_text())["meta"]
+    assert stored["source"] == str(tmp_path / "patched") and stored["loader"]["source"] == str(folder)
+    assert (audit / "release-run" / "probe-results.json").is_file() and across.scored_replies(audit) == []
+    with pytest.raises(RuntimeError, match="scored on a patched copy"):
+        repro.generate(audit, replies=True)

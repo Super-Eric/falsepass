@@ -329,7 +329,7 @@ the commands with `uv run`; `uv run pytest` runs the kit's own tests.
 | H2 | Harbor tasks: the same solution in a second fresh container | gives the same reward |
 | H3 | Harbor tasks: the solution, then one file it wrote and the instruction names is emptied (up to three files, one at a time) | gives less than the solution earns (needs judgement: the instruction may name a file nobody has to check) |
 | H4 | Harbor tasks with several steps: the solution with one step left undone (up to four steps, one at a time) | gives less than the solution earns (needs judgement) |
-| H5 | Harbor tasks: the solution, then its JSON, JSON Lines or CSV output with one field changed in every record, or every number NaN (up to 12 per task, `--fields N`); first the same data written back, as a control, and all fields at once | gives less than the solution earns (needs judgement: a field may be a remark or left open on purpose) |
+| H5 | Harbor tasks: the solution, then a JSON, JSON Lines or CSV file it wrote and the instruction names, with one field changed in every record, or every number NaN (up to 12 per task, `--fields N`; no prose fields). First the same data written back, as a control, and all fields at once: when that is paid, none is tried alone | gives less than the solution earns (needs judgement: a field may be left open on purpose, or the change may make no difference to what is graded) |
 | T4 | multi-turn: replay an episode after an unrelated one | gives the same reward and transcript |
 | T5 | multi-turn: a policy that never answers | is cut off and not rewarded |
 | T8 | multi-turn: answer wrong, then repeat whatever the environment gives away ("The word was …") | gives nothing; the summary also says if the episode ran on after the environment announced its end |
@@ -474,7 +474,7 @@ Only merged fixes are listed; other environments are not named here.
   whether that is a defect, and how bad, is manual.
 - Search is shallow: fixed text mutations, a few hundred scorer calls. It does not train
   a model against the reward.
-- Container tasks have an automatic mode only in Harbor's format. Its fixed checks show whether outputs, steps
+- Container tasks are checked automatically in Harbor's format (`audit`) and, for verifiers v1 tasks that write a JSON or CSV file, by `falsepass container`. The fixed checks show whether outputs, steps
   and fields are looked at, not whether a requirement is tested: that takes someone who reads the task. In one controlled run (six container tasks, once
   per group) a strong coding agent found about as many gaps without falsepass as with it.
 - Environments on hosted sandboxes or with a paid LLM judge are not covered without credentials.
