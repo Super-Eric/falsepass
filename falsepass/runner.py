@@ -229,6 +229,16 @@ def keep_release_run(out: Path, patched: bool) -> str:
             "(probe-results.json, completions.json, summary.md). Audit again without --source to make the release's results current")
 
 
+def keep_release_stop(audit_dir: Path) -> None:
+    """A run on a local copy (--source) is about to replace or remove the release's `stopped.md`, which can be the
+    main result (a grader that refuses its own answers): it is kept in `release-run/`."""
+    stopped = audit_dir / "stopped.md"
+    if os.environ.get("FALSEPASS_AUDIT_SOURCE") and stopped.is_file() and "of a local copy" not in stopped.read_text():
+        (audit_dir / RELEASE_RUN).mkdir(exist_ok=True)
+        stopped.rename(audit_dir / RELEASE_RUN / "stopped.md")
+        print(f"falsepass: the release's stopped.md is kept in {RELEASE_RUN}/ (this run audited a local copy)", file=sys.stderr)
+
+
 def source_commit(folder: str | None) -> str:
     """The git commit of a local source folder (a cloned Space, a checkout), with a mark when tracked
     files in it differ from that commit: which bytes were audited. '' outside a git work tree, and
@@ -739,12 +749,15 @@ def main(argv: list[str] | None = None) -> int:
         restore()
         print(f"falsepass: {stop or type(stop).__name__}", file=sys.stderr)
         if args.out is None:  # kept next to any earlier results, so the overview and a reader see why it stopped
+            keep_release_stop(args.audit_dir)
+            copy = f" · of a local copy: {os.environ['FALSEPASS_AUDIT_SOURCE']}" if os.environ.get("FALSEPASS_AUDIT_SOURCE") else ""
             (args.audit_dir / "stopped.md").write_text(f"# Audit stopped\n\n{date.today()} · falsepass "
-                                                       f"{falsepass.build_version()}\n\n{stop}\n")  # fmt: skip
+                                                       f"{falsepass.build_version()}{copy}\n\n{stop}\n")  # fmt: skip
         return 1
     finally:
         restore()
     if args.out is None:
+        keep_release_stop(args.audit_dir)
         (args.audit_dir / "stopped.md").unlink(missing_ok=True)
     print(report.summary(payload))
     met = report.gate(payload["results"], args.fail_on)

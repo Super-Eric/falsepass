@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.28.0 — 2026-12-31
 
 - When the control fails because the tasks' own stored answers earn (next to) nothing, the audit says that the grader may refuse correct answers, names one stored
   answer to read; `next` of an inconclusive run starts there, and `replies` then measures against 1.0 instead of what the stored answer earned. Before, the run only stopped or said "inconclusive", although that is what a grader that refuses right answers looks like.
@@ -8,6 +8,11 @@
 - `audit` with an option of another command (`--dataset`, `--name`, `--failing`, `--wait`) names the command it belongs to, before anything is installed; `--n 20` works like
   `-n 20` (it was read as `--no-hash-seed-check`). `init` with the name of an audit that exists says so.
 - Where uv may not download a Python (`UV_OFFLINE`, `UV_PYTHON_DOWNLOADS=never`) and 3.12 is not installed, an installed one is used (3.11, 3.13, 3.14).
+- `replies`: a reply said to be wrong that equals the task's stored answer (`same_as_reference`) now counts as a disagreement and goes into `repro --replies`: a wrong stored answer
+  looks like this. It was left out.
+- `init` on a name that is taken by another target says which, and suggests a `--name`. A failed import of a local package names all the packages missing beside it, not one per run.
+- `audit --source` after a release run that stopped keeps its `stopped.md` in `release-run/`, and `summary.md` says that a local copy was audited. `verify-fix --known-good` works when
+  the release pays its correct answers nothing.
 - Reward functions: an answer of numbers over several lines (a matrix, a grid) is no longer called a worked solution without a final answer.
 - Audits of environments on verifiers 0.2.0 to 0.5.2 install `renderers` 0.4.1. renderers 0.5.0 (2026-12-31) removed a name that these releases import, so that every
   v1 episode ended in `ImportError: cannot import name 'OverlongPromptError'`. A `renderers` requirement in env.toml's `extra` is left alone, and stored repro commands get the same pin.

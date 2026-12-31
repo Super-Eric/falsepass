@@ -352,3 +352,28 @@ def test_a_worked_solution_in_words_is_still_told_from_an_answer(tmp_path):
     adapter = AutoAdapter({"id": "local/rewards", "framework": "reward", "task": str(tmp_path / "rewards.py"), "dataset": str(tmp_path / "data.jsonl")})
     adapter.load(4, 0)
     assert any("worked solutions" in note for note in adapter.load_notes)
+
+
+def test_every_package_missing_beside_the_file_is_named_at_once(tmp_path):
+    from falsepass import reward_support
+
+    (tmp_path / "graders").mkdir()
+    (tmp_path / "graders" / "__init__.py").write_text("import json\nimport no_such_one\nfrom no_such_two.x import y\ndef f():\n    import only_when_called\n")
+    (tmp_path / "rewards.py").write_text("import graders\ndef reward(completions, **kw):\n    return [0.0 for c in completions]\n")
+    with pytest.raises(RuntimeError, match=r"No module named 'no_such_one'.*not installed: no-such-two; one --with each"):
+        reward_support.import_target(str(tmp_path / "rewards.py"))
+
+
+def test_init_says_when_the_name_belongs_to_another_target(tmp_path, monkeypatch, capsys):
+    from falsepass import cli
+
+    monkeypatch.chdir(tmp_path)
+    for folder in ("sums", "puzzle"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "rewards.py").write_text("def reward(completions, answer, **kw):\n    return [0.0 for c in completions]\n")
+        (tmp_path / folder / "data.jsonl").write_text('{"prompt": "1 + 1?", "answer": "2"}\n')
+    assert cli.main(["init", "sums/rewards.py", "--dataset", "sums/data.jsonl"]) == 0
+    assert cli.main(["init", "puzzle/rewards.py", "--dataset", "puzzle/data.jsonl"]) == 1
+    said = capsys.readouterr().err
+    assert "set up for another target" in said and "sums/rewards.py" in said and "--name puzzle" in said
+    assert cli.main(["init", "puzzle/rewards.py", "--dataset", "puzzle/data.jsonl", "--name", "puzzle"]) == 0

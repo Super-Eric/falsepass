@@ -51,7 +51,7 @@ OUTCOMES = {
     "false_pass": "said to be wrong, and paid as much as the reference",
     "false_fail": "said to be correct, and paid less than the reference",
     "partly_paid": "said to be wrong, and paid something",
-    "same_as_reference": "said to be wrong, but identical to the reference reply",
+    "same_as_reference": "said to be wrong, and paid, but it is the task's own stored answer: the stored answer is wrong, or the reply is right (work it out again)",
     "not_applied": "a change to a container task's own solution that changed no file, or one for a step that was not reached: nothing was tested",
     "no_control": "said to be correct and not paid in full, but neither is the reference on this task",
     "error": "the reward code gave no score (it raised, or a container's tests wrote none): nothing was paid, and nothing was judged",
@@ -246,11 +246,13 @@ def outcome(row: ProbeResult, control: ProbeResult | None, adapter: Any) -> str:
     full = (getattr(adapter, "task_max", {}) or {}).get(row.example, adapter.max_reward) - probes.EPS
     paid = control.score if control is not None else None
     if row.expected is Expect.ZERO:
+        if row.passed:
+            return "agrees"
         if control is not None and row.completion_id and row.completion_id == control.completion_id:
             return "same_as_reference"
         if row.score >= full or (paid is not None and paid > max(adapter.bad_tolerance, 0.0) + probes.EPS and row.score >= paid - probes.EPS):
             return "false_pass"
-        return "agrees" if row.passed else "partly_paid"
+        return "partly_paid"
     if row.score >= full:
         return "agrees"
     if control is not None and (paid is None or paid < full):
@@ -301,8 +303,8 @@ def run(audit_dir: Path, entries: list[dict[str, Any]], seed: int = 0, jobs: int
             continue
         control_row = controls.get(entry["task"])
         verdict = outcome(row, control_row, adapter)
-        row.passed = verdict in ("agrees", "same_as_reference", "no_control")
-        row.no_control, row.same_as_good = verdict == "no_control", verdict == "same_as_reference"
+        row.passed = verdict in ("agrees", "no_control")  # same_as_reference is a disagreement: a wrong stored answer looks like this
+        row.no_control = verdict == "no_control"
         rows.append(result_row(entry, row, control_row, verdict, probes.STORE.get(row.completion_id, row.completion)))
     if hasattr(adapter, "keep_rows"):
         adapter.keep_rows(chosen)
@@ -411,7 +413,7 @@ def describe_tasks(payload: dict[str, Any]) -> str:
     if meta["note"]:
         lines.append(f"note: {meta['note']}")
     for t in payload["tasks"]:
-        reward = f" (earns {t['reference_reward']:g})" if t.get("reference_reward") is not None else ""
+        reward = f" (earns {t['reference_reward']:g})" if t.get("reference_reward") is not None else " (earns nothing in any format tried)" if meta["format"].startswith("none") and t["reference"] is not None else ""
         reply = t.get("reference_reply")
         lines += [f"\n== {t['task']}", t["prompt"], f"-- reference{reward}: {t['reference'] if t['reference'] is not None else 'none in the task data'}"]
         if reply is not None and reply != t["reference"]:

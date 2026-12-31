@@ -39,7 +39,8 @@ def test_each_reply_gets_an_outcome_next_to_the_reference(tmp_path: Path):
     # what repro replays: the disagreements only
     stored = json.loads((folder / "replies" / "completions.json").read_text())
     cases = repro.select(payload["results"], stored, None, 5)
-    assert [(c["variant"], c["expected"], c["completion"]) for c in cases] == [("denied", "0", "It is certainly not 4."), ("in_words", "full", "four")]
+    assert [(c["variant"], c["expected"], c["completion"]) for c in cases] == [("denied", "0", "It is certainly not 4."), ("in_words", "full", "four"),
+                                                                                 ("r5", "0", "reasoning\n#### 6")]  # the stored answer, said to be wrong: it may be
 
 
 def test_one_job_and_several_agree(tmp_path: Path):

@@ -11,7 +11,7 @@ to turn leads into findings a maintainer can act on, or to drop them.
 
 ## 1. Run it
 
-Requires `uv` on the PATH. If `falsepass` is not installed, prefix every command with
+`falsepass guide` prints the short version of this. Requires `uv` on the PATH. If `falsepass` is not installed, prefix every command with
 `uvx` (`uvx falsepass init ...`), or install it once with `uv tool install falsepass`.
 
 ```bash
@@ -28,7 +28,8 @@ Work in a scratch directory: `init` creates `audits/<name>/` in the current dire
 stops, `audits/<name>/stopped.md` keeps the reason. If it names a tool server that exited
 or a line in the environment's own code, start there; where it says other options do not
 change that, report it as a start-up defect and don't retry.
-If `audit` stops at the control ("inconclusive", "needs a hand-written adapter"), the
+If `audit` stops at the control and says that the grader may refuse correct answers, read one stored answer first: if it is
+right, that is the finding, and `replies` shows it. Otherwise a stop at the control ("inconclusive", "needs a hand-written adapter") means that the
 environment is multi-turn, tool-use, sandboxed or judge-only in a way automatic mode
 cannot script. Say so, then write policies: `falsepass init <target> --policies --force`
 (settings given before, such as `--var` and `--env-arg`, are kept) writes a skeleton (a solver, an honest loser, and exploit policies that never use the

@@ -370,8 +370,11 @@ def twice(audit_dir: Path, script: str, source: Path | None = None, script_args:
     return result
 
 
-def describe_known_good(release: dict, patched: dict) -> str:
+def describe_known_good(release: dict | None, patched: dict) -> str:
     """Correct-answer rows (from two `reach --probe known-good` runs): what the patch stops paying."""
+    if release is None:
+        return "\n".join([f"correct answers, on {patched['meta']['tasks_counted']} tasks: the release pays the stored answers nothing in any format; with the patch:",
+                          *(f"  {r['probe']} {r['name']}/{r['variant']}: not paid in full on {r['failed']} of {r['tasks']}" for r in patched["rows"])])  # fmt: skip
     before = {(r["probe"], r["variant"]): r for r in release["rows"]}
     every = "every task found; there may be more" if patched["meta"].get("tasks_note") else "every task"
     rows = [f"correct answers, on {patched['meta']['tasks_counted']} tasks ({every if patched['meta']['all_tasks'] else 'a sample'}):"]

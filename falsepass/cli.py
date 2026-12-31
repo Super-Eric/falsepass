@@ -1054,6 +1054,11 @@ def scaffold(args) -> int:
                 print(f"{audit_dir} is already set up for {info['id']}; next: falsepass audit {ref}")
             return 0
     if audit_dir.exists() and not args.force and not fresh_clone:
+        if old and not same_target:
+            beside = re.sub(r"[^a-z0-9]+", "-", Path(info.get("task") or info.get("source") or "other").resolve().parent.name.lower()).strip("-") or "other"
+            print(f"falsepass: {audit_dir} is set up for another target ({old.get('task') or old.get('source') or old.get('id')}). Give this one a name of its own: "
+                  f"add --name {beside if beside != name else name + '-2'}. (--force would rewrite the other one's env.toml.)", file=sys.stderr)  # fmt: skip
+            return 1
         print(f"falsepass: {audit_dir} already exists: `falsepass audit {ref}` runs it. Pass --force to rewrite its env.toml (stored results are kept "
               "until the next audit), or --name to set up a second audit next to it.", file=sys.stderr)  # fmt: skip
         return 1
@@ -1671,6 +1676,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"falsepass: verify-fix: scoring the correct-answer rows on {args.known_good} tasks, {label}", file=sys.stderr, flush=True)
                 extra = ["--probe", "known-good", "--tasks", args.known_good, "--json", "--out", str(audit_dir / "reach" / f"known-good-{label}")]
                 done = subprocess.run(source_command(audit_dir, extra, "falsepass.reach", patch), capture_output=True, text=True, check=False)
+                if patch is None and done.returncode == 2 and "no candidate format earned any reward" in done.stderr:
+                    counts[label] = None  # the release refuses every correct answer: that may be what the patch is for
+                    continue
                 if done.returncode != 0:
                     print(f"falsepass: scoring the correct answers ({label}) exited {done.returncode}:\n{done.stderr[-2000:]}", file=sys.stderr)
                     return 1

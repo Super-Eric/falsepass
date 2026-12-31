@@ -13,7 +13,7 @@ from falsepass.model import Completion, Example, Expect, ProbeResult, Score
 from falsepass import hygiene, probes, report  # noqa: E402,F401
 
 __all__ = ["Adapter", "Completion", "Example", "Expect", "ProbeResult", "Score"]
-__version__ = "0.27.0"
+__version__ = "0.28.0"
 
 if _started := __import__("os").environ.get("FALSEPASS_STARTED_FILE"):  # the CLI's run in an audit's virtualenv got as far as this import
     try:

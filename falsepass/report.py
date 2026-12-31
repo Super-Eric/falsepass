@@ -817,6 +817,7 @@ def summary(payload: dict[str, Any]) -> str:
         + (f" · source at commit {meta['commit'].split(' ', 1)[0][:12]}{meta['commit'].partition(' ')[1]}{meta['commit'].partition(' ')[2]}"
            if meta.get("commit") else ""),
         "",
+        *([f"- **A local copy was audited (--source), not the release:** {meta['source']}"] if meta.get("source") else []),
         *_adapter_lines(meta.get("adapter")),
         *([f"- **Time:** {timing_words(meta['timings'])}"] if meta.get("timings") else []),
         *([f"- **⚠ Result inconclusive: none of the {none_sent(results)} replies tried could be sent as an action** (the action "

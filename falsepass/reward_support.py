@@ -144,9 +144,50 @@ def import_target(spec: str, pythonpath: list[str] | None = None) -> types.Modul
             + ("It is part of a package: give the module name and the folder that holds the package, e.g. `falsepass init "
                "my_pkg.rewards --framework reward --path ./src --dataset ...` (the package is imported from there, its "
                "dependencies come from --with)." if relative else
-               "Add the missing package with `falsepass init ... --with <package> --force`.")
+               "Add the missing package with `falsepass init ... --with <package> --force`"
+               + (f" (also imported by the files next to it and not installed: {', '.join(others)}; one --with each)"
+                  if (others := missing_beside(path, (getattr(missing, "name", None) or "").split(".")[0])) else "") + ".")
         ) from missing
     return module
+
+
+def missing_beside(path: Path, named: str) -> list[str]:
+    """pip names for what the local packages that `path` imports load at the top of their files and that is not
+    installed here, without `named`: told at once, so that a run is not needed per package. A lead: a file that is
+    never imported counts too."""
+    import ast
+
+    folder, missing = path.parent, []
+    files = [f for name in local_imports(path) for f in ([folder / f"{name}.py"] if (folder / f"{name}.py").is_file() else sorted((folder / name).rglob("*.py")))]
+    own = {f.stem for f in files} | {f.parent.name for f in files}  # a file that reaches a neighbour through sys.path
+    for file in files[:500]:
+        try:
+            body = ast.parse(file.read_text(errors="replace")).body
+        except (SyntaxError, ValueError, OSError):
+            continue
+        for node in body:  # top level only: an import inside a function or a try may never be needed
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module] if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module else []
+            missing += [n.split(".")[0] for n in names]
+
+    def absent(name: str) -> bool:
+        try:
+            return importlib.util.find_spec(name) is None
+        except (ImportError, ValueError):
+            return False
+
+    return [PIP_NAMES.get(n, n.replace("_", "-")) for n in dict.fromkeys(missing)
+            if n != named and n not in STDLIB and n not in own and not (folder / n).is_dir() and not (folder / f"{n}.py").is_file() and absent(n)]
+
+
+def local_imports(path: Path) -> list[str]:
+    """The modules and packages next to the file that it imports."""
+    import ast
+
+    names: list[str] = []
+    for node in ast.walk(ast.parse(path.read_text(errors="replace"))):
+        names += ([a.name.split(".")[0] for a in node.names] if isinstance(node, ast.Import)
+                  else [node.module.split(".")[0]] if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module else [])  # fmt: skip
+    return [n for n in dict.fromkeys(names) if (path.parent / f"{n}.py").is_file() or (path.parent / n).is_dir()]
 
 
 def import_advice(spec: str, missing: ImportError, pythonpath: list[str]) -> str:

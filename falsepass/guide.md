@@ -26,7 +26,7 @@ falsepass replies NAME mine.jsonl                # score replies of your own
 
 1. `audit`, then `results NAME --failing`. For each check that fails, decide on one reply: is it really wrong (or correct) for its question?
 2. Read the scoring code and write replies for what the checks cannot know: an answer that breaks a rule of the question, a correct answer
-   written another way, an answer to another question. Score them with `replies`. That is quicker and safer than calling the reward function yourself.
+   written another way, an answer to another question. Work out two or three stored answers yourself: they can be wrong too. Score them with `replies`. That is quicker and safer than calling the reward function yourself.
 3. If the audit stops, or says "inconclusive", read its reason first. If it says that the stored answers themselves earn nothing, look at one:
    a grader that refuses the right answer is a mistake, not a failed run. Show it with `replies`, the whole reply given as `reply`.
 4. `falsepass repro NAME --run` writes a script that shows the failing rows without falsepass, and runs it twice.

@@ -556,3 +556,26 @@ def test_renderers_is_pinned_for_the_verifiers_releases_it_broke(tmp_path: Path)
     assert healed[2:6] == ["--with", "verifiers==0.3.1", "--with", pin] and verify.repinned(healed) == healed
     raised = [p.replace("verifiers==0.3.1", "verifiers==0.6.0") for p in healed]
     assert verify.repinned(raised) == [p.replace("verifiers==0.3.1", "verifiers==0.6.0") for p in old]
+
+
+def test_the_releases_stop_survives_an_audit_of_a_patched_copy(tmp_path, monkeypatch):
+    from falsepass import runner
+
+    (tmp_path / "stopped.md").write_text("# Audit stopped\n\nthe grader may refuse correct answers\n")
+    monkeypatch.delenv("FALSEPASS_AUDIT_SOURCE", raising=False)
+    runner.keep_release_stop(tmp_path)
+    assert (tmp_path / "stopped.md").is_file()
+    monkeypatch.setenv("FALSEPASS_AUDIT_SOURCE", "/patched")
+    runner.keep_release_stop(tmp_path)
+    assert "refuse" in (tmp_path / "release-run" / "stopped.md").read_text() and not (tmp_path / "stopped.md").exists()
+    (tmp_path / "stopped.md").write_text("# Audit stopped\n\nx · of a local copy: /patched\n\nother\n")
+    runner.keep_release_stop(tmp_path)  # the copy's own stop does not replace the release's
+    assert "refuse" in (tmp_path / "release-run" / "stopped.md").read_text()
+
+
+def test_known_good_when_the_release_pays_no_correct_answer():
+    from falsepass import verify
+
+    patched = {"meta": {"tasks_counted": 5, "all_tasks": True}, "rows": [{"probe": "P1", "name": "ground_truth", "variant": "reference", "failed": 0, "tasks": 5, "failed_tasks": []}]}
+    text = verify.describe_known_good(None, patched)
+    assert "the release pays the stored answers nothing" in text and "not paid in full on 0 of 5" in text
