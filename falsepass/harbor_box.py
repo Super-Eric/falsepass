@@ -585,12 +585,39 @@ def unchanged(box: Box, before: dict[str, str] | None) -> bool:
     return not shipped.returncode and all(lines.get(path) == after[path] for path in other)
 
 
+def not_passed(report: object, path: str = "") -> list[str]:
+    """Entries of a verifier's own JSON report that say they did not pass: `{"name": ..., "passed": false}` or a plain `"check": false`."""
+    if isinstance(report, list):
+        return [line for i, item in enumerate(report) for line in not_passed(item, f"{path}[{i}]")]
+    if not isinstance(report, dict):
+        return []
+    found, verdict = [], next((report[k] for k in ("passed", "pass", "ok", "success") if isinstance(report.get(k), bool)), None)
+    if verdict is False:
+        named = next((str(report[k]) for k in ("name", "id", "check", "case", "title") if report.get(k)), path)
+        told = next((str(report[k]) for k in ("detail", "message", "reason", "error", "errors", "failures") if report.get(k)), "")
+        found.append(f"{named}: {told[:200]}".strip(": ") or "not passed")
+    for key, value in report.items():
+        if value is False and verdict is None:
+            found.append(f"{path}.{key}".lstrip("."))
+        found += not_passed(value, f"{path}.{key}".lstrip("."))
+    return found
+
+
 def failed_tests(box: Box) -> list[str]:
-    """What the verifier says failed: names from its CTRF report, else the last lines it printed."""
+    """What the verifier says failed: names from its CTRF report, else from another JSON file it wrote, else the lines it
+    printed with FAIL in them, else the last ones."""
     _, text = box.run("cat /logs/verifier/ctrf.json 2>/dev/null", user="root", check=False)
     with contextlib.suppress(ValueError, TypeError, KeyError, AttributeError):
         if names := [f"{t['name']}: {str(t.get('message') or '').strip()[:200]}".rstrip(": ") for t in json.loads(text)["results"]["tests"] if t["status"] == "failed"]:
             return names[:20]
+    listed = box.run("find /logs/verifier -maxdepth 1 -name '*.json' ! -name ctrf.json ! -name reward.json -size -1000k | sort | head -5", user="root", check=False)[1]
+    for name in listed.splitlines():
+        with contextlib.suppress(ValueError):
+            if lines := list(dict.fromkeys(not_passed(json.loads(box.run(f"cat {shlex.quote(name)}", user="root", check=False)[1])))):
+                return [f"{PurePosixPath(name).name}: {line}" for line in lines[:20]]
+    printed = box.run("grep -aE '(^|[^A-Za-z])(FAIL|FAILED)([^A-Za-z]|$)' /logs/verifier/test-stdout.txt | cut -c1-300 | head -10", user="root", check=False)[1]
+    if lines := [line.strip() for line in printed.splitlines() if line.strip()]:
+        return lines
     tail = box.run("tail -c 600 /logs/verifier/test-stdout.txt", user="root", check=False)[1].strip()
     return [tail] if tail else []
 

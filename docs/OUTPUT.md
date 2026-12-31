@@ -254,7 +254,7 @@ and `stderr` instead, and nothing is stored.
 Written by `falsepass replies`; `falsepass tasks` writes `replies/tasks.json` next to it. The
 same result is kept as `replies/<name of the input file>.json`, since the next run overwrites
 `latest.json`. Rows of a Harbor task also have `seconds`; below full marks `failed_tests` (names and
-messages from the verifier's CTRF report, or its last lines); and, where the submission's script
+messages from the verifier's CTRF report, another JSON file it wrote, or the lines it printed); and, where the submission's script
 ended with an error or changed nothing, `shell_exit` or `unchanged`, with `shell_output`. While such a run lasts, `replies/partial.jsonl`
 holds one line per scored submission.
 

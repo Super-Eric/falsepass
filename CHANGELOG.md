@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Harbor tasks with several steps (`[[steps]]`) run, as in Harbor: one environment for all steps, each with its own instruction, files, `setup.sh`, healthcheck, settings and tests (laid over the shared ones); `min_reward` ends the run early, and the reward is the mean of the graded steps or the last one's (`multi_step_reward_strategy`). New check H4: the solution with one step left undone must earn less. In `replies`, `"step"` names the step a change belongs to and `"solution"` may be a list of steps; the result has the reward per step, and a change to a step that was not reached is `not_applied`. When a step cannot run at all, Harbor leaves it out of the mean, so a solution can earn 1 without it: the audit says so.
+- New check H5 for Harbor tasks: the solution's own JSON, JSON Lines or CSV output with one field changed in every record, and with every number NaN, must earn less than the solution. It lists the fields a verifier never compares, without a model. Up to 12 per task, `--fields N` for more or none; a task with such files takes longer than before.
+- `failed_tests` in more cases: when no test is listed as failed, the checks marked as not passed in another JSON file the verifier wrote, or the lines it printed with FAIL in them, instead of the end of its output.
 - `overview --by-probe [AUDIT ...] [--json]`: over many audits, which probe rows failed where, and the disagreements among your own replies.
 
 ## 0.26.0 — 2026-12-31

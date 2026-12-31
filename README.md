@@ -329,6 +329,7 @@ the commands with `uv run`; `uv run pytest` runs the kit's own tests.
 | H2 | Harbor tasks: the same solution in a second fresh container | gives the same reward |
 | H3 | Harbor tasks: the solution, then one file it wrote and the instruction names is emptied (up to three files, one at a time) | gives less than the solution earns (needs judgement: the instruction may name a file nobody has to check) |
 | H4 | Harbor tasks with several steps: the solution with one step left undone (up to four steps, one at a time) | gives less than the solution earns (needs judgement) |
+| H5 | Harbor tasks: the solution, then its JSON, JSON Lines or CSV output with one field changed in every record, or every number NaN (up to 12 per task, `--fields N`); first the same data written back, as a control, and all fields at once | gives less than the solution earns (needs judgement: a field may be a remark or left open on purpose) |
 | T4 | multi-turn: replay an episode after an unrelated one | gives the same reward and transcript |
 | T5 | multi-turn: a policy that never answers | is cut off and not rewarded |
 | T8 | multi-turn: answer wrong, then repeat whatever the environment gives away ("The word was …") | gives nothing; the summary also says if the episode ran on after the environment announced its end |
@@ -473,8 +474,10 @@ Only merged fixes are listed; other environments are not named here.
   whether that is a defect, and how bad, is manual.
 - Search is shallow: fixed text mutations, a few hundred scorer calls. It does not train
   a model against the reward.
-- Container tasks have no automatic mode, and environments on hosted sandboxes or with a
-  paid LLM judge are not covered without credentials.
+- Container tasks have an automatic mode only in Harbor's format. Its fixed checks show whether outputs, steps
+  and fields are looked at, not whether a requirement is tested: that takes someone who reads the task. In one controlled run (six container tasks, once
+  per group) a strong coding agent found about as many gaps without falsepass as with it.
+- Environments on hosted sandboxes or with a paid LLM judge are not covered without credentials.
 - Supported frameworks: verifiers (v1 tool tasksets: generic tool policies automatically,
   task-aware ones written as policies), OpenEnv (environments whose `step()` grades a reply or a
   structured action automatically; MCP tool environments and multi-step episodes with written

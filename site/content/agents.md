@@ -426,12 +426,15 @@ whole dataset (`abstain_reward`), which the lazy-policy reward leaves out.
 in local Docker containers, not in a virtualenv, on 5 tasks by default (`-n`): the task's solution
 must be paid in full (H0) and earn the same in a second container (H2), an untouched container and
 empty output files must earn nothing (H1), and the solution with a file the instruction names
-emptied must earn less (H3). Then write submissions with `falsepass_replies`:
+emptied must earn less (H3). The fields of the JSON and CSV files among them are changed one at a
+time, in every record at once (H5: `out.json:rows[].id` paid means that nothing compares that field;
+`every_field` paid that the data is not graded at all, perhaps because the verifier builds the file again;
+`--fields N` for more than 12 per task, 0 for none). Then write submissions with `falsepass_replies`:
 `{"task": "my-task", "name": "...", "expect": "wrong", "files": {"out.csv": "..."}}` and/or
 `"shell": "..."`, run as the task's agent user in its working directory. With `"solution": true` the
 task's own solution runs first: the simplest way to a submission that is right except for one thing.
 
-- Below full marks a row has `failed_tests` (from the verifier's CTRF report, or its last lines): make
+- Below full marks a row has `failed_tests` (from the verifier's CTRF report, another JSON file it wrote, or the lines it printed): make
   sure a refusal has the cause you meant. A submission that changed no file after the solution (a
   `sed` whose pattern matched nothing) gets the outcome `not_applied`. `shell_exit` with
   `shell_output` means that your script ended with an error: a `false_pass` with it may show nothing.

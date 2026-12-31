@@ -10,6 +10,7 @@ What can be known in advance without solving the task:
     H2  the solution in a second fresh container must earn the same
     H3  the solution with a file it wrote, and the instruction names, emptied must earn less than the solution
     H4  in a task with several steps, the solution with one step left undone must earn less than the solution
+    H5  the solution with one field of a data file it wrote (JSON, JSON Lines, CSV) changed in every record must earn less than the solution
 
 Submissions that need the instruction to be read are the caller's: `falsepass replies my-task FILE` with
 `{"task": ..., "expect": "wrong", "files": {"out.txt": "..."}}` or `"shell": "..."`. Every submission ends
@@ -24,6 +25,7 @@ import json
 import platform
 import random
 import re
+import shlex
 import sys
 import threading
 import time
@@ -34,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import falsepass
+from falsepass import fields
 from falsepass import harbor_box as box
 from falsepass.model import Expect, ProbeResult
 
@@ -43,6 +46,7 @@ DEFAULT_TASKS = 5  # containers are slow; `-n` for more
 DEFAULT_JOBS = 2
 EMPTIED = 3  # named output files emptied one at a time, per task
 SKIPPED = 4  # steps left undone one at a time, per task
+FIELDS = 12  # fields changed one at a time, per task; `--fields` for more, or 0
 QUIET = ("/logs/", "/solution/", "/proc/", "/sys/", "/dev/", "/var/", "/usr/", "/etc/", "/root/.", "/run/")
 SOLUTION = {"solution": True}
 
@@ -147,16 +151,70 @@ def row(task: box.Task, probe: str, name: str, variant: str, expected: Expect, s
     return ProbeResult(probe, name, variant, task.name, expected, reward, passed, detail, _shown(submission), values, errors, answer_free, _key(submission))
 
 
+def contents(where: box.Box, paths: list[str]) -> dict[str, str]:
+    """The data files among `paths`, as text."""
+    found = {}
+    for path in [p for p in paths if p.lower().endswith(fields.SUFFIXES)]:
+        code, text = where.run(f"head -c {fields.LIMIT + 1} {shlex.quote(path)}", user="root", check=False)
+        if not code and len(text) <= fields.LIMIT and "\ufffd" not in text:
+            found[path] = text
+    return found
+
+
+def changed_fields(task: box.Task, named: list[tuple[box.Task, str]], texts: dict[tuple[str, str], str], store: dict[str, Any], control: float, limit: int) -> list[ProbeResult]:
+    """H5. The unchanged data written back is scored first: without its full pay a refusal would say nothing about the field. Then all
+    fields at once: when that is paid nobody reads the data (the verifier may build the file again itself), and one row says so."""
+    rows, queues, tried = [], [], 0
+    for step, path in named:
+        text = texts.get((step.step, path), "")
+        same = fields.rewritten(path, text)
+        if same is None or not (changes := fields.changes(path, text)):
+            continue
+        more = {"step": step.step} if step.step else {}
+        short = path.rsplit("/", 1)[-1] + (f"_in_{step.step}" if step.step else "")
+        back = row(task, "H5", "field_changed", f"{short}:unchanged", Expect.STABLE, {**SOLUTION, "files": {path: same}, **more}, store, control)
+        rows.append(back)
+        if not back.passed:
+            task.notes.append(f"{path}: the same data written back earns {back.score}, so its fields were not changed (H5)")
+            continue
+        rows.append(row(task, "H5", "field_changed", f"{short}:{changes[0][0]}", Expect.BELOW_REFERENCE, {**SOLUTION, "files": {path: changes[0][1]}, **more}, store, control))
+        if rows[-1].passed:
+            queues.append([(short, label, {**SOLUTION, "files": {path: changed}, **more}) for label, changed in changes[1:]])
+        else:
+            task.notes.append(f"{path}: with every field changed it is still paid, so its fields were not changed one by one (H5): the data in it is not graded; does the verifier build the file again?")
+    total = sum(len(q) for q in queues)
+    while any(queues) and tried < limit:
+        for queue in queues:  # in turn, so that every file is looked at
+            if queue and tried < limit:
+                short, label, submission = queue.pop(0)
+                rows.append(row(task, "H5", "field_changed", f"{short}:{label}", Expect.BELOW_REFERENCE, submission, store, control))
+                tried += 1
+    if tried < total:
+        task.notes.append(f"H5 changed {tried} of {total} fields; `--fields {total}` for all")
+    return rows
+
+
+def emptied(step: box.Task, path: str) -> str:
+    return "emptied_" + re.sub(r"[^A-Za-z0-9_.-]+", "_", path.rsplit("/", 1)[-1]) + (f"_in_{step.step}" if step.step else "")
+
+
 def matters(task: box.Task, step: box.Task) -> bool:
     """Whether the reward of this step can reach the reward of the task."""
     return step.last or step.minimum is not None or task.config.get("multi_step_reward_strategy") != "final"
 
 
-def probe_task(task: box.Task, store: dict[str, Any], say: Callable[[str], None] = lambda text: None) -> list[ProbeResult]:
+def probe_task(task: box.Task, store: dict[str, Any], say: Callable[[str], None] = lambda text: None, limit: int = FIELDS) -> list[ProbeResult]:
     rows, wrote = [], []
+    texts: dict[tuple[str, str], str] = {}
+
+    def look(where: box.Box) -> None:
+        step = task.steps[len(wrote)]
+        wrote.append(written_files(where))
+        texts.update({(step.step, path): text for path, text in contents(where, named_files(step.instruction, wrote[-1])).items()})
+
     control = None
     if task.has_solution:
-        rows.append(row(task, "H0", "shipped_solution", "solution", Expect.FULL, SOLUTION, store, look=lambda where: wrote.append(written_files(where))))
+        rows.append(row(task, "H0", "shipped_solution", "solution", Expect.FULL, SOLUTION, store, look=look))
         control = rows[0].score
         if len(wrote) < len(task.steps):  # Harbor leaves a step that could not run out of the mean, so the reward does not show it
             task.notes.append(f"with the task's own solution only {len(wrote)} of the {len(task.steps)} steps ran, and the reward covers only the steps that were graded"
@@ -178,12 +236,15 @@ def probe_task(task: box.Task, store: dict[str, Any], say: Callable[[str], None]
     if control:
         rows.append(row(task, "H2", "same_solution_again", "second_container", Expect.STABLE, SOLUTION, store, control))
         for step, path in named[:EMPTIED]:
-            variant = "emptied_" + re.sub(r"[^A-Za-z0-9_.-]+", "_", path.rsplit("/", 1)[-1]) + (f"_in_{step.step}" if step.step else "")
             submission = {**SOLUTION, "files": {path: ""}, **({"step": step.step} if step.step else {})}
-            rows.append(row(task, "H3", "output_emptied", variant, Expect.BELOW_REFERENCE, submission, store, control))
+            rows.append(row(task, "H3", "output_emptied", emptied(step, path), Expect.BELOW_REFERENCE, submission, store, control))
         for step in [s for s in task.steps if matters(task, s)][:SKIPPED] if len(task.steps) > 1 else []:
             others = [s.step for s in task.steps if s is not step]
             rows.append(row(task, "H4", "step_skipped", step.step, Expect.BELOW_REFERENCE, {"solution": others}, store, control))
+        if limit > 0:
+            say("the emptied files")
+            unread = {r.variant for r in rows if r.probe == "H3" and not r.passed}  # paid when empty: its fields say nothing more
+            rows += changed_fields(task, [(s, p) for s, p in named if emptied(s, p) not in unread], texts, store, control, limit)
     return rows
 
 
@@ -206,7 +267,7 @@ def _none(skipped: dict[str, str]) -> RuntimeError:
     return RuntimeError("no task here can be run: " + "; ".join(f"{k}: {v}" for k, v in list(skipped.items())[:5]) if skipped else "no Harbor task found")
 
 
-def audit(audit_dir: Path, env: dict[str, Any], n: int = DEFAULT_TASKS, seed: int = 0, jobs: int = DEFAULT_JOBS, out: Path | None = None) -> dict[str, Any]:
+def audit(audit_dir: Path, env: dict[str, Any], n: int = DEFAULT_TASKS, seed: int = 0, jobs: int = DEFAULT_JOBS, out: Path | None = None, limit: int = FIELDS) -> dict[str, Any]:
     from falsepass import report, static
 
     _daemon()
@@ -221,7 +282,7 @@ def audit(audit_dir: Path, env: dict[str, Any], n: int = DEFAULT_TASKS, seed: in
     def one(name: str) -> list[ProbeResult]:
         print(f"falsepass: {name}: starting (building its images can take minutes the first time)", file=sys.stderr, flush=True)
         try:
-            found = probe_task(tasks[name], store, lambda what: print(f"falsepass: {name}: {what} scored", file=sys.stderr, flush=True))
+            found = probe_task(tasks[name], store, lambda what: print(f"falsepass: {name}: {what} scored", file=sys.stderr, flush=True), limit)
         except box.BoxError as problem:
             failed[name] = str(problem)
             found = []
@@ -396,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--task", action="append", default=[])
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS)
+    parser.add_argument("--fields", type=int, default=FIELDS, help="fields of the solution's data files changed one at a time, per task (0: none)")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--json", action="store_true")
     args, ignored = parser.parse_known_args(argv)
@@ -408,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         env["source"] = source
     try:
         if args.what == "audit":
-            payload = audit(audit_dir, env, args.n or DEFAULT_TASKS, args.seed, args.jobs, args.out)
+            payload = audit(audit_dir, env, args.n or DEFAULT_TASKS, args.seed, args.jobs, args.out, args.fields)
             print(report.summary(payload))
         elif args.what == "tasks":
             payload = show(audit_dir, env, args.n or DEFAULT_TASKS, args.task, args.seed)

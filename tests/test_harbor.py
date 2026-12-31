@@ -422,3 +422,49 @@ def test_a_task_with_steps_from_audit_to_repro(tmp_path: Path):
 
     printed = subprocess.run([sys.executable, "-I", str(repro.generate(tmp_path, replies=True))], capture_output=True, text=True, check=True).stdout
     assert " 1.000000  expected 0     U2 reply/data_changed on stepped" in printed
+
+
+def test_the_reason_comes_from_the_verifiers_own_report():
+    from falsepass.harbor_box import not_passed
+
+    report = {"reward": 0, "checks": [{"name": "totals", "passed": True}, {"name": "memo", "passed": False, "detail": "row 3 is missing"}, {"id": "dates", "ok": False}]}
+    assert not_passed(report) == ["memo: row 3 is missing", "dates"]
+    assert not_passed({"cases": {"a": {"action": True, "amount": False}}, "score": 0.5}) == ["cases.a.amount"]
+    assert not_passed([{"passed": False}]) == ["[0]"] and not_passed("text") == [] and not_passed({"passed": True, "optional": False}) == []
+
+
+DATA = """#!/bin/sh
+cd /app
+cat > out.json <<'EOF'
+{"total": 17, "currency": "EUR", "rows": [{"id": "a", "sum": 12.0}, {"id": "b", "sum": 5.0}]}
+EOF
+"""
+READS = """#!/bin/sh
+python3 - <<'EOF'
+import json
+d = json.load(open("/app/out.json"))
+off = abs(sum(r["sum"] for r in d["rows"]) - 17) > 0.01 or d["total"] != 17
+open("/logs/verifier/reward.txt", "w").write("0" if off else "1")
+EOF
+"""
+
+
+@pytest.mark.skipif(not _docker(), reason="needs a Docker daemon")
+def test_a_field_nobody_checks_is_found(tmp_path):
+    folder = tmp_path / "invoice"
+    for name, text in (("instruction.md", "Write /app/out.json with total, currency and rows."), ("solution/solve.sh", DATA), ("tests/test.sh", READS),
+                       ("environment/Dockerfile", "FROM python:3.13-slim-bookworm\nWORKDIR /app\n"), ("task.toml", 'version = "1.0"\n')):  # fmt: skip
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+    env = {"id": "local/invoice", "source": str(folder)}
+    rows = {r["variant"]: r for r in harbor.audit(tmp_path, env, jobs=1)["results"] if r["probe"] == "H5"}
+    paid = {name for name, r in rows.items() if not r["passed"]}
+    assert set(rows) == {f"out.json:{f}" for f in ("unchanged", "every_field", "numbers_nan", "total", "currency", "rows[].id", "rows[].sum")}
+    assert paid == {"out.json:currency", "out.json:rows[].id"}  # total != 17 catches the NaN
+    few = harbor.audit(tmp_path, env, jobs=1, limit=1)
+    assert [r["variant"] for r in few["results"] if r["probe"] == "H5"] == ["out.json:unchanged", "out.json:every_field", "out.json:numbers_nan"]
+    assert any("H5 changed 1 of 5 fields" in note for note in few["meta"]["notes"])
+    (folder / "tests" / "test.sh").write_text("#!/bin/sh\n[ -s /app/out.json ] && echo 1 > /logs/verifier/reward.txt || echo 0 > /logs/verifier/reward.txt\n")
+    unread = harbor.audit(tmp_path, env, jobs=1)
+    assert [(r["variant"], r["passed"]) for r in unread["results"] if r["probe"] == "H5"] == [("out.json:unchanged", True), ("out.json:every_field", False)]
+    assert any("the data in it is not graded" in note for note in unread["meta"]["notes"])
