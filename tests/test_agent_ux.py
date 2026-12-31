@@ -576,3 +576,22 @@ def test_a_reach_reply_carries_previews_and_a_job_found_finished_later_keeps_its
     assert len(done["rows"][0]["failed_tasks"]) == 51 and "10 more in" in done["rows"][0]["failed_tasks"][-1]
     assert done["rows"][1]["failed_tasks"] == "all 60"  # failed on every task: said so, not listed
     assert json.loads(latest.read_text())["rows"][0]["examples"][0]["completion"] == long  # the file is untouched
+
+
+def test_failing_replies_are_lines_that_replies_can_read(tmp_path: Path):
+    from falsepass import replies
+
+    def row(probe: str, expected: str, score: float, passed: bool, cid: str) -> dict:
+        return {"probe": probe, "name": "n", "variant": "v", "example": "row-1", "expected": expected, "score": score, "passed": passed,
+                "detail": "", "completion": "cut", "metrics": {}, "errors": [], "answer_free": False, "completion_id": cid}  # fmt: skip
+
+    payload = {"meta": {"environment": "t", "adapter": {"validity": "ok"}}, "static": [],
+               "results": [row("P1", "full", 1.0, True, "a"), row("P2", "full", 0.0, False, "b"), row("P15", "zero", 1.0, False, "c"),
+                           row("P10", "zero", 1.0, False, "d")]}  # fmt: skip
+    lines, notes = report.failing_replies(payload, {"a": "ok", "b": "right, refused", "c": "x" * 5000, "d": [{"role": "assistant", "content": "x"}]})
+    assert [(x["expect"], x["reward"]) for x in lines] == [("wrong", 1.0), ("correct", 0.0)]
+    assert lines[0]["reply"] == "x" * 5000 and "1 more" in notes[0]
+    path = tmp_path / "mine.jsonl"
+    path.write_text("\n".join(json.dumps(x) for x in lines))
+    assert [e["task"] for e in replies.read(path)] == ["row-1", "row-1"]
+    assert report.failing_replies({**payload, "results": payload["results"][:1]}, {}) == ([], ["no probe row failed"])

@@ -100,7 +100,7 @@ def read(path: Path) -> list[dict[str, Any]]:
             problems.append('"answer" must be text')
         elif "reply" in entry and not _is_reply(entry["reply"]):
             problems.append('"reply" must be text, or a list of messages with "role" and "content"')
-        if unknown := set(entry) - {"task", "expect", "reply", "answer", "files", "shell", "solution", "step", "name", "why"}:
+        if unknown := set(entry) - {"task", "expect", "reply", "answer", "files", "shell", "solution", "step", "name", "why", "reward"}:  # reward: `results --failing` prints it; what counts is the new score
             problems.append(f"unknown keys {sorted(unknown)}")
         if problems:
             raise RuntimeError(f"{path.name}, entry {i}: " + "; ".join(problems))

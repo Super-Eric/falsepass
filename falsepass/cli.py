@@ -1382,6 +1382,9 @@ def main(argv: list[str] | None = None) -> int:
     res = sub.add_parser("results", help="print the last probe run of an environment (summary, or --json for scripts and agents)")
     res.add_argument("env")
     res.add_argument("--json", action="store_true", help="headline numbers, failing probes and hints as JSON")
+    res.add_argument("--failing", action="store_true",
+                     help="one reply per failed row, as JSON lines with the task, what it is (wrong or correct), its reward and the full "
+                          "text; `falsepass replies` reads the same lines")
     res.add_argument("--completion", metavar="ID", help="print the full text of one completion (a completion_id from --json)")
     trial = sub.add_parser("demo", help="audit a bundled toy environment with one planted defect (about a minute)")
     trial.add_argument("--dir", type=Path, default=Path("falsepass-demo"), help="where to write the toy environment")
@@ -1458,6 +1461,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         payload = json.loads((audit_dir / "probe-results.json").read_text())
         later = report.stopped_since(audit_dir)  # these are the results of an earlier run, then
+        if args.failing:
+            if later:
+                print(f"falsepass: a later run stopped; these are the results of the run before it. {later['reason']}", file=sys.stderr)
+            lines, notes = report.failing_replies(payload, completions)
+            for line in lines:
+                print(json.dumps(line, ensure_ascii=False))
+            for note in notes:
+                print(f"falsepass: {note}", file=sys.stderr)
+            return 0
         if args.json:
             print(json.dumps({**({"latest_run": later} if later else {}), **report.digest(payload, completions=completions)}, indent=1))
         else:

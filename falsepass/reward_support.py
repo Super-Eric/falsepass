@@ -434,22 +434,25 @@ def _take(data: Any, limit: int) -> list[dict[str, Any]]:
 
 
 def answer_column(rows: list[dict[str, Any]], funcs: dict[str, Any], given: str = "") -> str:
-    """The reference column: the one given, else a column a function names in its signature,
-    else the usual names."""
+    """The reference column: the one given, else a column a function names in its signature (one
+    with a usual name first, then one that differs between the rows), else the usual names."""
     columns = set(rows[0]) if rows else set()
     if given:
         if given not in columns:
             raise RuntimeError(f"no column {given!r} in the dataset; columns: {sorted(columns)}")
         return given
+    named: list[str] = []
     for func in funcs.values():
         try:
-            named = [p for p in inspect.signature(func).parameters if p not in TRAINER_ARGS]
+            named += [p for p in inspect.signature(func).parameters if p in columns and p not in TRAINER_ARGS and p not in PROMPT_COLUMNS[:1]]
         except (TypeError, ValueError):
             continue
-        for name in named:
-            if name in columns and name not in PROMPT_COLUMNS[:1]:
-                return name
-    return next((c for c in ANSWER_COLUMNS if c in columns), "")
+
+    def varies(name: str) -> bool:  # a task type or a source name, the same on every row, is no answer
+        return len(rows) < 2 or any(row.get(name) != rows[0].get(name) for row in rows)
+
+    usual = next((c for c in ANSWER_COLUMNS if c in columns), "")
+    return next((n for n in named if n in ANSWER_COLUMNS), "") or next((n for n in named if varies(n)), "") or usual or (named[0] if named else "")
 
 
 def load(spec: str, max_rows: int, dataset: str, functions: list[str] | None = None, weights: list[float] | None = None,

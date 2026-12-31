@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `falsepass results <env> --failing` prints one reply per failed row as a JSON line: the task, whether it is wrong or correct, the reward it got and its full text.
+  `falsepass replies` reads the same lines.
+- Reward functions: a column that a function names but that is the same on every row (a task type, a source) is no longer taken for the reference
+  answer, and a column with a usual name (`solution`, `answer`, ...) goes before one without.
+
 ## 0.27.0 — 2026-12-31
 
 - Harbor tasks with several steps (`[[steps]]`) run, as in Harbor: one environment for all steps, each with its own instruction, files, `setup.sh`, healthcheck, settings and tests (laid over the shared ones); `min_reward` ends the run early, and the reward is the mean of the graded steps or the last one's (`multi_step_reward_strategy`). New check H4: the solution with one step left undone must earn less. In `replies`, `"step"` names the step a change belongs to and `"solution"` may be a list of steps; the result has the reward per step, and a change to a step that was not reached is `not_applied`. When a step cannot run at all, Harbor leaves it out of the mean, so a solution can earn 1 without it: the audit says so.

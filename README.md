@@ -262,6 +262,7 @@ falsepass audit environment --time-limit 1200   # stop after 20 minutes; the row
 falsepass audit environment --offline     # a cached Hugging Face dataset without the Hub check (also reach, repro --run, verify-fix)
 falsepass audit environment --fail-on 'ceiling>0.1' --fail-on 'errors>0'   # CI gate, exit 1 when met
 falsepass results environment [--json]    # the last run: summary.md, or a compact JSON digest
+falsepass results environment --failing   # only the replies that failed, one JSON line each; `falsepass replies` reads them
 falsepass results environment --completion ID   # one completion in full (IDs are in the JSON digest)
 falsepass scan path/to/source [--json]    # static pre-scan only, nothing is installed or run
 falsepass discover --days 90 --limit 160  # recently maintained Hub environments and what each needs

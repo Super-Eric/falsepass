@@ -164,6 +164,7 @@ falsepass audit environment --offline     # 已缓存的 Hugging Face 数据集�
 falsepass audit environment --time-limit 1200   # 20 分钟后停下，已评分的结果留在 partial-results.jsonl
 falsepass audit environment --fail-on 'ceiling>0.1' --fail-on 'errors>0'   # CI 门槛，满足时退出码为 1
 falsepass results environment [--json]    # 上一次的结果：summary.md，或精简的 JSON
+falsepass results environment --failing   # 只看没通过的回答，每行一个 JSON，可直接交给 falsepass replies
 falsepass results environment --completion ID   # 某个回答的全文（ID 在 JSON 摘要里）
 falsepass scan path/to/source [--json]    # 只做静态扫描，不安装也不运行任何东西
 falsepass discover --days 90 --limit 160  # 最近有人维护的 Hub 环境，以及每个需要什么条件

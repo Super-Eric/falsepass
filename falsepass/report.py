@@ -329,6 +329,26 @@ def solver_failed(results: list[dict[str, Any]]) -> tuple[int, int] | None:
     return (len(rows), failed) if rows and failed * 2 >= len(rows) else None
 
 
+def failing_replies(payload: dict[str, Any], completions: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """One reply per failed row of the table, in the form `falsepass replies` reads (the task,
+    what the reply is, its full text) with its reward, and notes on what is left out. False
+    passes first, as in the digest. For a reader who wants the replies and not the statistics."""
+    view = digest(payload, completions=completions)
+    if view.get("status") == "inconclusive":
+        return [], [f"the last run is inconclusive, so its failed rows are not shown: {view['reason']}"]
+    lines, other = [], 0
+    for row in view["failing"]:
+        text = completions.get(row["completion_id"] or "")
+        if row["expected"] not in ("zero", "full") or not isinstance(text, str):
+            other += 1
+            continue
+        lines.append({"task": row["example"], "name": f"{row['probe']} {row['name']}/{row['variant']}",
+                      "expect": "wrong" if row["expected"] == "zero" else "correct", "reward": row["scores"][0], "reply": text,
+                      "why": f"failed on {row['failed']} of {row['runs']} tasks"})  # fmt: skip
+    notes = [f"{other} more failed rows are not single text replies (a transcript, a tool call, a very long text): see --json"] if other else []
+    return lines, notes or ([] if lines else ["no probe row failed"])
+
+
 def digest(payload: dict[str, Any], example_chars: int = 400, completions: dict[str, Any] | None = None) -> dict[str, Any]:
     """A compact, machine-readable view of a probe run for scripts and coding agents: the
     headline numbers, every probe variant that failed (with one failing completion), and

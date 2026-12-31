@@ -290,3 +290,19 @@ def boxed_reward(completions, answer, **kwargs):
     assert fixed["mean_over_all_tasks"] == 0.25 and "without_reference" not in filled
     shown = replies.show(tmp_path, 4)["tasks"]
     assert [bool(t["reference"]) for t in shown] == [True, True, True, False]
+
+
+def test_a_column_that_is_the_same_on_every_row_is_not_the_reference():
+    def by_kind(completions, kind, target_text, **kwargs):
+        return [0.0 for _ in completions]
+
+    def by_difficulty(completions, level, solution, **kwargs):
+        return [0.0 for _ in completions]
+
+    rows = [{"prompt": f"q{i}", "kind": "sum", "level": i, "target_text": str(i), "solution": str(i)} for i in range(3)]
+    assert reward_support.answer_column(rows, {"f": by_kind}) == "target_text"
+    assert reward_support.answer_column(rows, {"f": by_difficulty}) == "solution"
+    only_kind = [{k: r[k] for k in ("prompt", "kind")} for r in rows]
+    assert reward_support.answer_column(only_kind, {"f": by_kind}) == "kind"  # nothing better: what it named
+    with_answer = [{**r, "answer": str(i)} for i, r in enumerate(only_kind)]
+    assert reward_support.answer_column(with_answer, {"f": by_kind}) == "answer"
