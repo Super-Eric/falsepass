@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Audits of environments on verifiers 0.2.0 to 0.5.2 install `renderers` 0.4.1. renderers 0.5.0 (2026-12-31) removed a name that these releases import, so that every
+  v1 episode ended in `ImportError: cannot import name 'OverlongPromptError'`. A `renderers` requirement in env.toml's `extra` is left alone, and stored repro commands get the same pin.
 - `falsepass results <env> --failing` prints one reply per failed row as a JSON line: the task, whether it is wrong or correct, the reward it got and its full text.
   `falsepass replies` reads the same lines.
 - Reward functions: a column that a function names but that is the same on every row (a task type, a source) is no longer taken for the reference

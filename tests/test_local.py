@@ -542,3 +542,17 @@ def test_the_build_version_takes_no_commit_from_another_repository(tmp_path: Pat
     (tmp_path / "server.json").write_text('{"name": "io.github.someone/falsepass"}')
     head = subprocess.run([*git, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     assert build_version(tmp_path) == f"{__version__}+{head}"
+
+
+def test_renderers_is_pinned_for_the_verifiers_releases_it_broke(tmp_path: Path):
+    env = {"package": "my-env", "version": "0.2.0"}
+    pin = "renderers==0.4.1"
+    assert all(pin in cli.install_args({**env, "verifiers": v}) for v in ("0.2.0", "0.4.0", "0.5.2"))
+    assert not any(pin in cli.install_args({**env, "verifiers": v}) for v in ("0.1.14", "0.5.3", "0.6.0"))
+    chosen = cli.install_args({**env, "verifiers": "0.4.0", "extra": ["renderers==0.3.0"]})
+    assert pin not in chosen and "renderers==0.3.0" in chosen
+    old = ["uv", "run", "--with", "verifiers==0.3.1", "--with", "my-env==0.2.0", "python", "r.py"]
+    healed = verify.repinned(old)
+    assert healed[2:6] == ["--with", "verifiers==0.3.1", "--with", pin] and verify.repinned(healed) == healed
+    raised = [p.replace("verifiers==0.3.1", "verifiers==0.6.0") for p in healed]
+    assert verify.repinned(raised) == [p.replace("verifiers==0.3.1", "verifiers==0.6.0") for p in old]

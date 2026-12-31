@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -19,6 +20,17 @@ import tomllib
 import urllib.error
 from pathlib import Path
 from typing import Any
+
+
+def renderers_pin(verifiers: str, extra: list[str] | None = None) -> list[str]:
+    """verifiers 0.2.0 to 0.5.2 ask for renderers without an upper bound, and renderers 0.5.0 (2026-12-31)
+    dropped a name their v1 episodes import: every such run ends in an ImportError. Those releases get the
+    last one that works, unless env.toml's `extra` names a renderers version itself."""
+    from falsepass.hub import newer
+
+    if any(re.match(r"renderers\b", r) for r in extra or []) or newer("0.2.0", verifiers) or newer(verifiers, "0.5.2"):
+        return []
+    return ["--with", "renderers==0.4.1"]
 
 
 def install_args(env: dict, source: str | Path | None = None) -> list[str]:
@@ -47,6 +59,8 @@ def install_args(env: dict, source: str | Path | None = None) -> list[str]:
     else:
         args = ["--with", str(env["verifiers_source"]) if env.get("verifiers_source") else f"verifiers=={env['verifiers']}"]
         args += ["--with", str(source) if source else f"{env['package']}=={env['version']}"]
+        if not env.get("verifiers_source"):
+            args += renderers_pin(str(env["verifiers"]), env.get("extra"))
     if source and Path(source).is_dir() and str(source) in args:
         # uv caches the environment built from a folder and does not notice edits to its code
         # (not even with --reinstall-package): install it editable, so every run sees the folder as it is

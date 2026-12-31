@@ -110,6 +110,25 @@ def patched(command: list[str], env: dict, source: Path) -> list[str]:
     return out
 
 
+def repinned(command: list[str]) -> list[str]:
+    """A stored command with the renderers release its verifiers version needs (see `cli.renderers_pin`): one written before
+    renderers 0.5.0 has none, and one whose verifiers was raised by `patched` may no longer want it."""
+    from falsepass.cli import renderers_pin
+
+    version = next((p.removeprefix("verifiers==") for p in command if p.startswith("verifiers==")), None)
+    if version is None:
+        return command
+    pin = renderers_pin(version)
+    out = list(command)
+    if "renderers==0.4.1" in out and not pin:
+        at = out.index("renderers==0.4.1")
+        del out[at - 1 : at + 1]
+    elif pin and not any(p.startswith("renderers") for p in out):
+        at = out.index(f"verifiers=={version}") + 1
+        out[at:at] = pin
+    return out
+
+
 def default_script(audit_dir: Path) -> str:
     """`repro.py` (hand-written) if there is one, else what `falsepass repro` or `falsepass repro --replies` wrote."""
     return next((name for name in ("repro.py", "repro_auto.py", "repro_replies.py") if (audit_dir / name).is_file()), "repro.py")
@@ -168,7 +187,7 @@ def command_for(audit_dir: Path, script: str, source: Path | None) -> list[str]:
     openenv = env.get("framework") in ("openenv", "reward")  # read in place, not installed: FALSEPASS_SOURCE names the patched copy
     package = None if source is None or overlay(source) or openenv else source
     if stored:
-        command = _absolute_script(patched(stored, env, package) if package else stored, audit_dir, script)
+        command = _absolute_script(repinned(patched(stored, env, package) if package else stored), audit_dir, script)
     else:
         from falsepass.hub import newer
 
