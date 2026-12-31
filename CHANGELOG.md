@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.26.0 — 2026-12-31
 
 - Harbor tasks with several containers: `environment/docker-compose.yaml` is run with all its services, in a project of its own per submission, and `[[verifier.collect]]` commands and artifacts of other services are read in Harbor's order (`main` first, then stopped). A Compose file is checked first, setting by setting: what could reach the machine (host folders outside the task or writable, devices, privileged mode, the host's network, unknown settings) leaves the task out with the reason, `${NAME}` is filled only from `--var`, and published ports are dropped.
 - Harbor tasks: `exclude` patterns of an artifact are followed, and an artifact that is a folder replaces what the verifier's image has there, as in Harbor; it was merged into it.
