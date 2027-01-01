@@ -103,13 +103,12 @@ def test_batches_without_a_file_name_are_numbered(tmp_path):
     assert first == tmp_path / "inputs" / "batch-1.json" and replies.batch_file(tmp_path).name == "batch-5.json"
 
 
-def test_a_right_answer_that_earns_next_to_nothing_does_not_agree(tmp_path):
-    """The stored answers earn 0.05: measured against them, the same right answer paid 0.05 was "agrees"."""
+def _replies_where_stored_answers_earn_little(tmp_path, reward: str) -> dict:
     import json
 
     from falsepass import replies
 
-    (tmp_path / "rewards.py").write_text("def reward(completions, answer, **kw):\n    return [0.05 if a in c else 0.0 for c, a in zip(completions, answer)]\n")
+    (tmp_path / "rewards.py").write_text(f"def reward(completions, answer, **kw):\n    return [{reward} for c, a in zip(completions, answer)]\n")
     (tmp_path / "data.jsonl").write_text("\n".join(json.dumps({"prompt": f"What is {i} + 1?", "answer": str(i + 1)}) for i in range(6)))
     audit = tmp_path / "audits" / "rewards"
     audit.mkdir(parents=True)
@@ -118,4 +117,16 @@ def test_a_right_answer_that_earns_next_to_nothing_does_not_agree(tmp_path):
                {"task": "row-1", "name": "right_as_answer", "expect": "correct", "answer": "2", "why": "1 + 1"}]  # fmt: skip
     payload = replies.run(audit, entries, jobs=1)
     assert payload["meta"]["max_reward"] == 1.0 and "may be the finding" in payload["meta"]["note"]
-    assert {r["outcome"] for r in payload["rows"]} == {"false_fail"}
+    return payload
+
+
+def test_a_right_answer_paid_as_little_as_the_stored_one_has_no_control(tmp_path):
+    """0.1 may be this grader's full marks: neither "agrees" nor, as in 0.28.0, a mistake of the grader."""
+    payload = _replies_where_stored_answers_earn_little(tmp_path, "0.1 if a in c else 0.0")
+    assert [(r["outcome"], r["score"], r["reference_score"]) for r in payload["rows"]] == [("no_control", 0.1, 0.1)] * 2
+    assert all(r["passed"] for r in payload["results"])  # nothing for `repro --replies`
+
+
+def test_a_right_answer_refused_like_the_stored_ones_is_a_false_fail(tmp_path):
+    payload = _replies_where_stored_answers_earn_little(tmp_path, "0.5 if a == '6' and a in c else 0.0")
+    assert [(r["outcome"], r["score"], r["reference_score"]) for r in payload["rows"]] == [("false_fail", 0.0, 0.0)] * 2

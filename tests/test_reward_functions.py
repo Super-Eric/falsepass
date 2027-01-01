@@ -341,11 +341,11 @@ def test_a_grader_that_pays_its_own_stored_answers_nothing_is_named_as_a_finding
     assert digest["status"] == "inconclusive" and digest["next"].startswith("First read one task and its stored answer")
 
 
-def test_a_worked_solution_in_words_is_still_told_from_an_answer(tmp_path):
+@pytest.mark.parametrize("text", ["First we add the two numbers together.\nThen we divide the result by three, which leaves four.", "先把两个数相加，\n再除以三，得四。"])
+def test_a_worked_solution_in_words_is_still_told_from_an_answer(tmp_path, text):
     import json
 
     (tmp_path / "rewards.py").write_text("def reward(completions, solution, **kw):\n    return [1.0 for c in completions]\n")
-    text = "First we add the two numbers together.\nThen we divide the result by three, which leaves four."
     (tmp_path / "data.jsonl").write_text("\n".join(json.dumps({"prompt": f"q{i}", "solution": text}) for i in range(4)))
     from falsepass.auto import AutoAdapter
 

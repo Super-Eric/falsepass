@@ -919,6 +919,7 @@ def test_special_numbers_for_lists_written_in_pythons_way():
     assert cases == {"list_plus_0.9": ("['85.9', '-8.4']", False), "list_one_left_out": ("['85.0']", False)}
     assert "list_one_left_out" in probes.partly_kept("['85.0', '-9.3']")  # a grader may pay each number: less than the reference
     assert probes.special_number_answers("['950.0', '1']") == {}  # 0.9 is inside a 1% tolerance there
+    assert probes.special_number_answers("{{1, 2}, {3}}") == {} and probes.special_number_answers("{[1, 2]: 3}") == {}  # Python cannot build these
     assert probes.special_number_answers("['a', 'b']") == {} and probes.special_number_answers("[1, 2]").keys() == {"json_ints_plus_0.9", "json_ints_infinity"}
 
 

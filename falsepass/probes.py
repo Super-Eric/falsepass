@@ -485,7 +485,7 @@ def number_list_answers(answer: str) -> dict[str, tuple[str, bool]]:
 
     try:
         value = ast.literal_eval(answer.strip())
-    except (ValueError, SyntaxError, MemoryError, RecursionError):
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):  # TypeError: `{{1, 2}, {3}}`, a set of sets
         return {}
     if not isinstance(value, (list, tuple)) or len(value) < 2:
         return {}

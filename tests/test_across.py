@@ -26,7 +26,7 @@ def view(capsys, *more: str) -> dict:
 def test_failing_rows_are_grouped_by_probe_over_all_audits(tmp_path: Path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     audit(tmp_path, "one", [("P1", "a", "zero", 1.0, False), ("P1", "b", "zero", 0.0, True), ("P2", "c", "full", 0.0, False)])
-    audit(tmp_path, "two", [("P1", "a", "zero", 1.0, False)], {"latest": [("x", "false_pass")], "mine": [("x", "false_pass"), ("y", "agrees")]})
+    audit(tmp_path, "two", [("P1", "a", "zero", 1.0, False)], {"latest": [("x", "false_pass")], "mine": [("x", "false_pass"), ("y", "agrees"), ("w", "same_as_reference")]})
     audit(tmp_path, "three", [], {"latest": [("z", "false_fail")]})
     (tmp_path / "audits" / "notes").mkdir()
     found = view(capsys)
@@ -34,7 +34,7 @@ def test_failing_rows_are_grouped_by_probe_over_all_audits(tmp_path: Path, monke
     assert [(g["probe"], [(a["audit"], a["failed"], a["runs"]) for a in g["audits"]]) for g in found["failing"]] == [
         ("P1", [("one", 1, 2), ("two", 1, 1)]), ("P2", [("one", 1, 1)])]  # fmt: skip
     replies = {a["audit"]: a["replies"] for a in found["audits"] if "replies" in a}
-    assert replies["two"]["scored"] == 2 and [d["name"] for d in replies["two"]["disagreements"]] == ["x"]  # latest.json is the same run again
+    assert replies["two"]["scored"] == 3 and [d["name"] for d in replies["two"]["disagreements"]] == ["x", "w"]  # latest.json is the same run again
     assert replies["three"]["outcomes"] == {"false_fail": 1}
     assert [a["audit"] for a in view(capsys, "two")["audits"]] == ["two"]
     assert cli(["overview", "--by-probe"]) == 0 and "P1 probe (expected zero): 2 audits" in capsys.readouterr().out

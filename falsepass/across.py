@@ -15,7 +15,7 @@ from typing import Any
 from falsepass import report
 from falsepass.replies import FOLDER
 
-DISAGREES = ("false_pass", "false_fail", "partly_paid")
+DISAGREES = ("false_pass", "false_fail", "partly_paid", "same_as_reference")
 OWN = ("latest.json", "tasks.json", "completions.json", "input.json")  # what falsepass itself names; the rest are copies per input file
 SHOWN = 5
 

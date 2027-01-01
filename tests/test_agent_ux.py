@@ -655,3 +655,21 @@ def test_the_guide_is_short_and_its_replies_can_be_read(capsys):
     assert len(text) < 4000 and "falsepass replies NAME" in text
     rows = [json.loads(line) for line in text.split("```json\n")[1].split("```")[0].splitlines()]
     assert {r["expect"] for r in rows} == {"wrong", "correct"} and all(r["task"] == "row-0" for r in rows)
+
+
+def test_failing_rows_can_be_cut_off_by_head(tmp_path):
+    """The guide says `results NAME --failing | head -n 5`; a long output ended in a BrokenPipeError."""
+    import json
+    import subprocess
+    import sys
+
+    folder = tmp_path / "audits" / "t"
+    folder.mkdir(parents=True)
+    rows = [{"probe": f"P{i}", "name": "n", "variant": "v", "expected": "zero", "score": 1.0, "example": "a", "completion": "x", "completion_id": str(i),
+             "passed": False, "detail": "", "answer_free": False, "metrics": {}, "errors": []} for i in range(2, 22)]  # fmt: skip
+    (folder / "probe-results.json").write_text(json.dumps({"meta": {"environment": "t", "max_reward": 1.0, "adapter": {"validity": "ok"}}, "results": rows, "static": []}))
+    (folder / "completions.json").write_text(json.dumps({str(i): "x" * 50_000 for i in range(2, 22)}))
+    with subprocess.Popen([sys.executable, "-m", "falsepass.cli", "results", "t", "--failing"], cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+        assert json.loads(run.stdout.readline())["reward"] == 1.0
+        run.stdout.close()
+        assert run.wait(60) == 0 and "Traceback" not in run.stderr.read()

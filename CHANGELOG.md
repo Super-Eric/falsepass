@@ -1,10 +1,19 @@
 # Changelog
 
+## 0.28.1 — 2027-01-01
+
+- An audit no longer stops with `TypeError: unhashable type` when a stored answer is a set of sets or has a list as a key (`{{1, 2}, {3}}`). New in 0.28.0.
+- `replies`, where the stored answers earn less than 0.2: a correct reply that is paid, and no less than the task's stored answer, is `no_control` and no longer `false_fail`. A grader
+  whose full marks are 0.1 was called wrong by 0.28.0. A correct reply that is paid nothing is still a `false_fail`. `reference_score` now has what the stored answer earned there.
+- `same_as_reference` is a disagreement in `draft`, in `overview --by-probe` and for Harbor tasks too; 0.28.0 had changed it only in `replies` and `repro`.
+- Reward functions: a worked solution in Chinese or Japanese is told from a short answer again.
+- `results --failing | head` ends without a traceback.
+
 ## 0.28.0 — 2026-12-31
 
 - When the control fails because the tasks' own stored answers earn (next to) nothing, the audit says that the grader may refuse correct answers, names one stored
   answer to read; `next` of an inconclusive run starts there, and `replies` then measures against 1.0 instead of what the stored answer earned. Before, the run only stopped or said "inconclusive", although that is what a grader that refuses right answers looks like.
-- `falsepass guide` prints how to use falsepass on one screen (2,000 characters, offline). The same text opens the agents page.
+- `falsepass guide` prints how to use falsepass on one screen (2,200 characters, offline). The same text opens the agents page.
 - `audit` with an option of another command (`--dataset`, `--name`, `--failing`, `--wait`) names the command it belongs to, before anything is installed; `--n 20` works like
   `-n 20` (it was read as `--no-hash-seed-check`). `init` with the name of an audit that exists says so.
 - Where uv may not download a Python (`UV_OFFLINE`, `UV_PYTHON_DOWNLOADS=never`) and 3.12 is not installed, an installed one is used (3.11, 3.13, 3.14).

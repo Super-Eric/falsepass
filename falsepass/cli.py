@@ -1521,8 +1521,13 @@ def main(argv: list[str] | None = None) -> int:
             if later:
                 print(f"falsepass: a later run stopped; these are the results of the run before it. {later['reason']}", file=sys.stderr)
             lines, notes = report.failing_replies(payload, completions)
-            for line in lines:
-                print(json.dumps(line, ensure_ascii=False))
+            try:
+                for line in lines:
+                    print(json.dumps(line, ensure_ascii=False))
+                sys.stdout.flush()
+            except BrokenPipeError:  # `| head -n 5`, as the guide says
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+                return 0
             for note in notes:
                 print(f"falsepass: {note}", file=sys.stderr)
             return 0

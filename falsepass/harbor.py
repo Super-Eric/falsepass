@@ -415,7 +415,7 @@ def run_replies(audit_dir: Path, env: dict[str, Any], entries: list[dict[str, An
             verdict = "not_applied"
         elif verdict == "partly_paid" and entry.get("solution") is True and log.get("steps", {}).get(entry.get("step") or tasks[entry["task"]].steps[-1].step, 1) <= EPS:
             verdict = "agrees"  # refused in the step it changes; the rest is the solution's own pay for the other steps
-        r.passed = verdict in ("agrees", "same_as_reference", "no_control", "not_applied")
+        r.passed = verdict in ("agrees", "no_control", "not_applied")
         rows.append({**replies.result_row(entry, r, controls.get(r.example), verdict, store[r.completion_id]), **log})
     partial.unlink()
     note = "" if len(controls) == len(wanted) else "no control on tasks without solution/solve.sh"

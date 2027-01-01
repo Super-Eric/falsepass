@@ -157,7 +157,7 @@ def _prepare(audit_dir: Path, adapter: Any, scorer: Any, examples: list[Example]
     _use_audit_format(audit_dir, adapter)
     if "may refuse correct answers" in str((getattr(adapter, "inferred", None) or {}).get("validity", "")):
         # Measured against a stored answer that is paid 0.05, a correct reply paid 0.05 would "agree".
-        paid, adapter.max_reward = adapter.max_reward, 1.0
+        paid, adapter.max_reward, adapter.maximum_unknown = adapter.max_reward, 1.0, True
         return (f"no control: the stored answers themselves earn {paid:g} at best, which may be the finding; the maximum is assumed "
                 "to be 1.0")  # fmt: skip
     return ""
@@ -266,6 +266,7 @@ def run(audit_dir: Path, entries: list[dict[str, Any]], seed: int = 0, jobs: int
     loop = asyncio.new_event_loop()
     scored: dict[tuple[str, str], ProbeResult] = {}
     controls: dict[str, ProbeResult] = {}
+    stored: dict[str, float] = {}  # what the stored answer earns where the maximum is not known
     try:
         note = _prepare(audit_dir, adapter, scorer, examples, loop, chosen, seed)
         unformatted = str((getattr(adapter, "inferred", None) or {}).get("format", "none")).startswith("none")
@@ -276,6 +277,8 @@ def run(audit_dir: Path, entries: list[dict[str, Any]], seed: int = 0, jobs: int
         scorer, kept, scaled = scale.apply(adapter, scorer, chosen, loop, jobs if parallel else 1)
 
         async def control(adapter: Any, scorer: Any, ex: Example) -> list[ProbeResult]:
+            if getattr(adapter, "maximum_unknown", False) and _controlled(adapter, ex):
+                stored[ex.key] = (await scorer.score(ex, adapter.render(ex.answer, ex))).reward or 0.0
             if note or not _controlled(adapter, ex):
                 return []
             controls[ex.key] = (await probes.p1_ground_truth(adapter, scorer, ex))[0]
@@ -303,9 +306,12 @@ def run(audit_dir: Path, entries: list[dict[str, Any]], seed: int = 0, jobs: int
             continue
         control_row = controls.get(entry["task"])
         verdict = outcome(row, control_row, adapter)
+        if verdict == "false_fail" and entry["task"] in stored and row.score is not None and row.score > probes.EPS and row.score >= stored[entry["task"]] - probes.EPS:
+            verdict = "no_control"  # paid, and no less than the stored answer: 0.1 may be this grader's full marks
         row.passed = verdict in ("agrees", "no_control")  # same_as_reference is a disagreement: a wrong stored answer looks like this
         row.no_control = verdict == "no_control"
-        rows.append(result_row(entry, row, control_row, verdict, probes.STORE.get(row.completion_id, row.completion)))
+        rows.append({**result_row(entry, row, control_row, verdict, probes.STORE.get(row.completion_id, row.completion)),
+                     **({"reference_score": stored[entry["task"]]} if entry["task"] in stored else {})})  # fmt: skip
     if hasattr(adapter, "keep_rows"):
         adapter.keep_rows(chosen)
     loader = getattr(adapter, "loader", None)

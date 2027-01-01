@@ -550,8 +550,8 @@ def load(spec: str, max_rows: int, dataset: str, functions: list[str] | None = N
         # A column of worked solutions without a marked final answer cannot give the probes a value;
         # a short answer column next to it can (OpenR1-Math: `solution` and `answer`).
         sample = [final_answer(r.get(reference)) for r in rows[:200]]
-        # (words, so that a matrix or a grid over several lines is not taken for one)
-        unmarked = sum(1 for value, how in sample if not how and (len(value) > 60 or "\n" in value) and len(re.findall(r"[^\W\d_]{3,}", value)) >= 5)
+        # (words, so that a matrix or a grid over several lines is not taken for one; Chinese and Japanese put no space between them)
+        unmarked = sum(1 for value, how in sample if not how and (len(value) > 60 or "\n" in value) and len(re.findall(r"[\u3040-\u30ff\u4e00-\u9fff]|[^\W\d_]{3,}", value)) >= 5)
         alternative = next((c for c in ANSWER_COLUMNS if c in rows[0] and c != reference), "")
         if unmarked > len(sample) / 2 and alternative:
             probe_column = alternative

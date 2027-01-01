@@ -273,7 +273,8 @@ paid something), `same_as_reference` (said to be wrong, and paid, but it is the 
 a disagreement since 0.28.0, so `repro --replies` includes it),
 `not_applied` (a Harbor submission with `"solution": true` that changed no file, or a change to a step
 that was not reached, `not_reached`: nothing was tested),
-`no_control` (said to be correct, not paid, but neither is the reference), `error` (no score: the
+`no_control` (said to be correct, not paid in full, but neither is the reference; also where the stored answers earn next to
+nothing, so that the maximum is not known, and the reply is paid no less than the stored answer: compare `score` with `reference_score`), `error` (no score: the
 reward code raised, or a container's tests wrote none), `not_run` (a container task that cannot run
 here) and `agrees`. `replies --json` and the MCP tool return `counts` and `disagreements` (every row that does
 not agree, the reply cut to 600 characters) without `results`. `replies` exits 0 whatever the
