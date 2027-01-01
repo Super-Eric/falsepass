@@ -103,7 +103,7 @@ def test_batches_without_a_file_name_are_numbered(tmp_path):
     assert first == tmp_path / "inputs" / "batch-1.json" and replies.batch_file(tmp_path).name == "batch-5.json"
 
 
-def _replies_where_stored_answers_earn_little(tmp_path, reward: str) -> dict:
+def _replies_where_stored_answers_earn_little(tmp_path, reward: str, entries: list[dict] | None = None) -> dict:
     import json
 
     from falsepass import replies
@@ -113,10 +113,10 @@ def _replies_where_stored_answers_earn_little(tmp_path, reward: str) -> dict:
     audit = tmp_path / "audits" / "rewards"
     audit.mkdir(parents=True)
     (audit / "env.toml").write_text(f'[env]\nid = "local/rewards"\nframework = "reward"\ntask = "{tmp_path}/rewards.py"\ndataset = "{tmp_path}/data.jsonl"\n')
-    entries = [{"task": "row-0", "name": "right", "expect": "correct", "reply": "The answer is 1", "why": "0 + 1"},
-               {"task": "row-1", "name": "right_as_answer", "expect": "correct", "answer": "2", "why": "1 + 1"}]  # fmt: skip
+    entries = entries or [{"task": "row-0", "name": "right", "expect": "correct", "reply": "The answer is 1", "why": "0 + 1"},
+                          {"task": "row-1", "name": "right_as_answer", "expect": "correct", "answer": "2", "why": "1 + 1"}]  # fmt: skip
     payload = replies.run(audit, entries, jobs=1)
-    assert payload["meta"]["max_reward"] == 1.0 and "may be the finding" in payload["meta"]["note"]
+    assert payload["meta"]["max_reward"] == 1.0 and payload["meta"]["note"].startswith("no control")
     return payload
 
 
@@ -125,6 +125,14 @@ def test_a_right_answer_paid_as_little_as_the_stored_one_has_no_control(tmp_path
     payload = _replies_where_stored_answers_earn_little(tmp_path, "0.1 if a in c else 0.0")
     assert [(r["outcome"], r["score"], r["reference_score"]) for r in payload["rows"]] == [("no_control", 0.1, 0.1)] * 2
     assert all(r["passed"] for r in payload["results"])  # nothing for `repro --replies`
+
+
+def test_a_right_answer_in_a_format_that_was_not_found_has_no_control(tmp_path):
+    """The stored answers earn 0 in every format tried; 0.1 may still be full marks. Paid nothing, it is a false_fail as before."""
+    entries = [{"task": "row-0", "name": "marked", "expect": "correct", "reply": "@@1@@", "why": "0 + 1"},
+               {"task": "row-0", "name": "plain", "expect": "correct", "reply": "1", "why": "0 + 1"}]  # fmt: skip
+    payload = _replies_where_stored_answers_earn_little(tmp_path, "0.1 if c == f'@@{a}@@' else 0.0", entries)
+    assert [(r["name"], r["outcome"], r["score"]) for r in payload["rows"]] == [("marked", "no_control", 0.1), ("plain", "false_fail", 0.0)]
 
 
 def test_a_right_answer_refused_like_the_stored_ones_is_a_false_fail(tmp_path):

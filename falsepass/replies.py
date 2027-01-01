@@ -306,7 +306,7 @@ def run(audit_dir: Path, entries: list[dict[str, Any]], seed: int = 0, jobs: int
             continue
         control_row = controls.get(entry["task"])
         verdict = outcome(row, control_row, adapter)
-        if verdict == "false_fail" and entry["task"] in stored and row.score is not None and row.score > probes.EPS and row.score >= stored[entry["task"]] - probes.EPS:
+        if verdict == "false_fail" and note and row.score is not None and row.score > probes.EPS and row.score >= stored.get(entry["task"], 0.0) - probes.EPS:
             verdict = "no_control"  # paid, and no less than the stored answer: 0.1 may be this grader's full marks
         row.passed = verdict in ("agrees", "no_control")  # same_as_reference is a disagreement: a wrong stored answer looks like this
         row.no_control = verdict == "no_control"
